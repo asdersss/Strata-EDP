@@ -329,3 +329,8 @@ top-k per verify row, where vLLM's `index_share_for_mtp_iteration` reuses the an
 (a speed/accuracy trade-off to measure, not a correctness fix).  Per-slot DFlash2 drafts on a layer split still
 need serial windows (`--batch-groups 1`), where a draft-carrying window holds 8 rows: at 16 slots every row is a
 slot's token, so nothing is left to draft with - the reason `--batch-mtp` reads the same there.
+
+## 14. Prefill and decode on two workers (EDP)
+
+Opt-in, and only on the `strata-q4-lite` program. A normal launch on this page is unchanged. The runbook,
+the limits, and what a later GPU run still has to check are in [EDP.md](EDP.md).

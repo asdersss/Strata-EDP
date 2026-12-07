@@ -80,6 +80,7 @@ struct Opts {
     bool spec_host = false, spec_eager = false, info = false, version = false, capture = false, nan_check = true, profile = false;
     // --serve (q4_serve.hpp) and the flags of features that are not built yet (accepted, ignored, noted on stderr)
     bool serve = false;
+    int edp_role = 0;            // --edp-role off|prefill|decode (0 / 1 / 2). Off leaves the single-engine path unchanged.
     std::string eos_csv, bench_win;
     int reps = 20;
     std::vector<std::string> ignored;   // "--flag [value]" words that were accepted and ignored
@@ -146,6 +147,13 @@ bool parse_args(int argc, char** argv, Opts& o) {
         if (a == "--model" || a == "--native") o.model = next();
         else if (a == "--ple-gguf") o.ple = next();
         else if (a == "--serve") o.serve = true;
+        else if (a == "--edp-role") {
+            const std::string v = next();
+            if (v == "off") o.edp_role = 0;
+            else if (v == "prefill") o.edp_role = 1;
+            else if (v == "decode") o.edp_role = 2;
+            else { std::fprintf(stderr, "--edp-role must be off, prefill or decode\n"); return false; }
+        }
         else if (a == "--chunk") { o.max_tokens = std::atoi(next()); o.chunk_set = true; }
         else if (a == "--max-context") o.max_ctx = std::atoi(next());
         else if (a == "--gpu") o.device = std::atoi(next());
@@ -630,6 +638,20 @@ int main(int argc, char** argv) {
         sc.slots = eng.slots();
         sc.n_embd = model.cfg.D;
         if (vision_on && eng.mm_enabled()) sc.vision = &vision;
+        if (o.edp_role != 0) {
+            int nfull = 0;
+            for (uint8_t bit : model.cfg.is_full) nfull += bit ? 1 : 0;
+            if (sc.slots > 1) { std::fprintf(stderr, "q4-lite: EDP does not run with --parallel (one sequence per worker in this version)\n"); return 1; }
+            if (use_mtp) { std::fprintf(stderr, "q4-lite: EDP does not run with --mtp (start the worker without a drafter)\n"); return 1; }
+            if (eo.loop_passes >= 2) { std::fprintf(stderr, "q4-lite: EDP does not run with the Loop file\n"); return 1; }
+            if (model.cfg.n_layers != 40 || nfull != 10 || model.cfg.n_kv != 2 || model.cfg.head_dim != 256) {
+                std::fprintf(stderr, "q4-lite: EDP in this version is Qwen4-35B-A3B only (40 layers, 10 full-attention, 2 KV heads, head dim 256)\n");
+                return 1;
+            }
+            sc.edp_role = o.edp_role;
+            sc.extra_info += o.edp_role == 1 ? " edp=prefill" : " edp=decode";
+            std::fprintf(stderr, "q4-lite: EDP %s worker for Qwen4-35B-A3B (localhost TCP hand-off; omit --edp-role for the normal single engine)\n", o.edp_role == 1 ? "prefill" : "decode");
+        }
         // After an "ERR ..." line the serve loop returns 1, but the reader thread of LineInput is still blocked in getline(std::cin) on the Control's open pipe and holds the stdin lock; the libc exit() that
         // follows a return from main takes that lock and never returns (glibc: the process sits in futex_wait for ever, GPU idle, no exit code).  Leave at once instead; the OS frees the card.
         const int serve_rc = sc.slots > 1 ? q4_serve_batch(eng, sc) : q4_serve(eng, sc);   // --parallel N: continuous batching (q4_serve_batch.hpp)

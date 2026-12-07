@@ -119,6 +119,11 @@ public:
     const float* streams_dev() const;
     cudaStream_t stream() const;
 
+    // EDP (opt-in, --edp-role): copy the resident Qwen4 state to a host blob, or install one. The default forward path does not call these.
+    // The blob is the cache after `pos()` tokens and before the next token is fed. first_token is stored in the header and is not run.
+    bool edp_export(std::vector<uint8_t>& blob, int first_token, std::string& err);
+    bool edp_import(const uint8_t* data, size_t n, int& pos_out, int& token_out, std::string& err);
+
     // test hook: named intermediates "L<il>.<tag>" of the last forward() when opt.capture: [N][width] floats
     const std::map<std::string, std::vector<float>>& captures() const { return cap_; }
     std::string profile_report(bool reset = true);

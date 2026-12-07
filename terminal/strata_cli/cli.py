@@ -87,6 +87,19 @@ def parser() -> argparse.ArgumentParser:
     serve.add_argument("--json", action="store_true", help="alias for --plan --output json")
     serve.add_argument("--quiet", action="store_true", help="suppress human informational output")
 
+    edp = sp.add_parser("edp", help="Qwen4-35B-A3B prefill-decode split (opt-in; docs/EDP.md)")
+    edp_sp = edp.add_subparsers(dest="edp_command", required=True)
+    for _edp_name, _edp_help in (("plan", "print the router settings and stop"), ("serve", "run the router in the foreground")):
+        edp_item = edp_sp.add_parser(_edp_name, help=_edp_help)
+        edp_item.add_argument("--prefill-cmd", required=True, help="strata-q4-lite command, including --serve --edp-role prefill")
+        edp_item.add_argument("--decode-cmd", required=True, help="strata-q4-lite command, including --serve --edp-role decode")
+        edp_item.add_argument("--host", default="127.0.0.1", help="HTTP listen address (localhost only)")
+        edp_item.add_argument("--port", type=int, default=8090)
+        edp_item.add_argument("--api-key", default="", help="optional bearer token for the HTTP API")
+        edp_item.add_argument("--eos", default="248046,248044", help="token ids that end an answer, comma-separated")
+        edp_item.add_argument("--ready-timeout", type=float, default=1800, help="seconds to wait for each worker to print READY")
+        edp_item.add_argument("--kv", default="", help="optional check: fp16, int8, fp8, k8v4 or q4_0, must match the hand-off")
+
     profile = sp.add_parser("profile", help="edit saved serving overrides outside setup's run config")
     profile_sp = profile.add_subparsers(dest="profile_command", required=True)
     profile_create = profile_sp.add_parser("create", help="save a named profile from an installed run config")
@@ -2285,6 +2298,9 @@ def _run(a: argparse.Namespace) -> int:
     try:
         if a.command == "serve":
             return _serve(a)
+        if a.command == "edp":
+            from serve.edp_router import main as edp_main
+            return edp_main(a)
         if a.command == "install":
             return _install(a)
         if a.command == "repair-access":

@@ -13,6 +13,7 @@
 #pragma once
 
 #include "q4_engine.hpp"
+#include "strata/q4lite/q4_edp_format.hpp"
 
 namespace strata::q4lite {
 
@@ -75,6 +76,11 @@ public:
     virtual bool attn_window(int il, const float* x, const float* xr, int n, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)n; (void)y; (void)s; err = "windows: not supported"; return false; }
     virtual bool commit_window(int n, const int32_t* keep_dev, cudaStream_t s, std::string& err) { (void)n; (void)keep_dev; (void)s; err = "windows: not supported"; return false; }
     virtual void window_committed(int pos0, int n_keep) { (void)pos0; (void)n_keep; }
+    // EDP: device spans of the current slot (GDN state, attention KV prefix of `pos` tokens, indexer state). Default mixers cannot hand state off.
+    virtual bool edp_spans(int pos, std::vector<EdpSpan>& out, uint32_t& gdn_s, uint32_t& gdn_hist, std::string& err) {
+        (void)pos; (void)out; (void)gdn_s; (void)gdn_hist; err = "edp: this mixer cannot export state"; return false;
+    }
+    virtual void edp_set_pos(int pos) { (void)pos; }
 };
 
 // Defined by the implementation (q4_mixers_fn.cu): a new instance of the production mixers

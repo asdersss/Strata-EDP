@@ -327,13 +327,21 @@ int main(int argc, char** argv) {
         o.ids_csv = buf.str();
     }
 #if !defined(STRATA_USE_HIP)
-    if (!o.chunk_set) {
+    {
         // CUDA prefill chunk by card size (0.2.27): a bigger chunk is much faster (16K prompt, int8 path: 256 -> 1024 tokens = 4830 -> 6995 tok/s on a 4090, 925 -> 1223 on a 3060) but its buffers come out of the
         // experts' VRAM: on a 12 GB RTX 3060 chunk 1024 keeps 82 % of the experts resident (decode 62.4 -> 53.4 tok/s), 512 keeps 95 %.  So: >= 20 GiB cards 1024, 14..20 GiB 512, smaller cards 256.
-        size_t fr = 0, tot = 0;
-        if (cudaSetDevice(o.device) == cudaSuccess && cudaMemGetInfo(&fr, &tot) == cudaSuccess) {
-            const double gib = static_cast<double>(tot) / (1024.0 * 1024.0 * 1024.0);
-            o.max_tokens = gib >= 20.0 ? 1024 : gib >= 14.0 ? 512 : 256;
+        cudaError_t set_dev = cudaSetDevice(o.device);
+        if (set_dev != cudaSuccess) {
+            std::fprintf(stderr,
+                "strata-q4-lite: note: CUDA device %d is not usable (%s). If /dev/nvidia* is present, open() is being refused; this process is not allowed to use the GPU (device policy, or /dev/nvidia-caps was not mounted).\n",
+                o.device, cudaGetErrorString(set_dev));
+            cudaGetLastError();
+        } else if (!o.chunk_set) {
+            size_t fr = 0, tot = 0;
+            if (cudaMemGetInfo(&fr, &tot) == cudaSuccess) {
+                const double gib = static_cast<double>(tot) / (1024.0 * 1024.0 * 1024.0);
+                o.max_tokens = gib >= 20.0 ? 1024 : gib >= 14.0 ? 512 : 256;
+            }
         }
     }
 #endif

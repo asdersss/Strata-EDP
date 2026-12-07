@@ -96,6 +96,50 @@ No GPU run was done for this change. A useful first check, temperature 0, same f
 
 Build the worker before that: CUDA or HIP, the same way [QWEN4_35B.md](QWEN4_35B.md) builds `strata-q4-lite`. The layout test `q4_edp_format_test` does not need a GPU. The Python tests under `terminal/serve/test_edp.py` do not either.
 
+On a CUDA 13 machine the short build is [tools/edp/build_q4lite_cuda.sh](../tools/edp/build_q4lite_cuda.sh). The temperature-0 comparison is [tools/edp/parity_temp0.py](../tools/edp/parity_temp0.py). What that script did and did not run on a 2× RTX 5090 host is the next section.
+
+## Deploy on CUDA 13 (RTX 5090)
+
+Checked on a 2× RTX 5090 host (driver 595.112.07, CUDA 13.0.88, sm_120), engine 0.1.75.2. The durable tree used there is a checkout of this branch. `build*/` stays untracked.
+
+```sh
+tools/edp/build_q4lite_cuda.sh
+# Q4LITE_CUDA_ARCH=120 by default. JOBS=24 is enough; the link is build-q4lite/strata-q4-lite.
+```
+
+That configure is the q4lite project, not the main `engine/` CMake that builds `strata`:
+
+```sh
+cmake -G Ninja -S engine/src/q4lite -B build-q4lite -DCMAKE_BUILD_TYPE=Release \
+  -DQ4LITE_CUDA_ARCH=120 -DQ4LITE_VENDORED_ZSTD=ON \
+  -DCMAKE_CXX_FLAGS=-DSTRATA_GGUF_MAIN_DISABLED=1
+cmake --build build-q4lite --target strata-q4-lite q4_edp_format_test -j 24
+```
+
+`q4_edp_format_test` prints `q4_edp_format_test ok`. `strata-q4-lite --version` prints `strata-q4-lite 0.1.75.2`. The router is the checkout's `terminal/bin/strata` (Python 3.10+ on `PATH`).
+
+What this host could not run, and the commands that record it:
+
+- **The GPU nodes are visible and CUDA still has no device.** `/dev/nvidia2`, `/dev/nvidia3`, and `/dev/nvidiactl` are mounted (kernel minors 2 and 3, both RTX 5090). `open()` on them returns `EPERM` (errno 1), including a device node made for a minor that does not exist, so the block is the container policy rather than a wrong minor. `/proc/driver/nvidia` in that container is a tmpfs with the per-GPU directories bind-mounted under it and **without** `/proc/driver/nvidia/capabilities` or `/dev/nvidia-caps`. `nvidia-smi` then reports `Failed to initialize NVML: Unknown Error`, and `cuInit` returns `CUDA_ERROR_NO_DEVICE` (100). `strata-q4-lite` prints the same fact when `cudaSetDevice` fails. Fixing it is a container change (allow character devices 195, 505, and 508, and mount the nvidia capability files). It cannot be fixed from inside the process.
+- **The NVFP4 tree is not this engine's weights.** A directory of `model-*-of-*.safetensors` plus `config.json` (`model_type: qwen4_moe`, RadixArk NVFP4) is the SGLang checkpoint. `strata-q4-lite` reads a `.strata` v1.1 file (magic `STRATA\x00\x01`) and the PLE GGUF. Those files are the Compact / Balanced / Ultra packs at [strata-engine/Qwen4-35B-A3B-Strata](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata). Do not point `--model` at the safetensors directory.
+
+Until both are true, parity is this command and it exits 2 without starting a worker:
+
+```sh
+python3 tools/edp/parity_temp0.py \
+  --model /path/to/Qwen4-35B-A3B-Compact.strata \
+  --ple-gguf /path/to/Qwen4-35B-A3B-PLE-Q4.gguf \
+  --kv int8 --max-tokens 8 --prompt 1,2,3,4
+```
+
+When the binary, the `.strata` file, and `open("/dev/nvidiactl")` all succeed, that script runs one `strata-q4-lite --serve` (no `--edp-role`) and then `strata edp serve` with prefill on `--gpu 0` and decode on `--gpu 1`, and diffs the temperature-0 ids. A mismatch is exit 1 and the logs under `build-q4lite/edp-parity/`. Launching the router by hand is the same shape as the [Start](#start) section, with `build-q4lite/strata-q4-lite` as the worker program.
+
+```sh
+terminal/bin/strata edp plan \
+  --prefill-cmd "build-q4lite/strata-q4-lite --serve --edp-role prefill --gpu 0 --model Qwen4-35B-A3B-Compact.strata --ple-gguf Qwen4-35B-A3B-PLE-Q4.gguf --kv int8 --max-context 32768" \
+  --decode-cmd "build-q4lite/strata-q4-lite --serve --edp-role decode --gpu 1 --model Qwen4-35B-A3B-Compact.strata --ple-gguf Qwen4-35B-A3B-PLE-Q4.gguf --kv int8 --max-context 32768"
+```
+
 ## Limits
 
 - One request at a time. A second HTTP call waits.
@@ -132,6 +176,6 @@ curl -s http://127.0.0.1:8090/v1/completions \
 
 `temperature` 为 0 时，第一个 token 在 prefill 上取，后面的在 decode 上取，两边都是贪心，才有机会和单进程的 id 一致。温度大于 0 时，decode 自己重新抽样，后面的 id 不会和单进程逐个相同。
 
-GPU 上的对照还没有做。机器就绪后：同一份模型、同一个 `--kv`、温度 0，先跑一个不带 `--edp-role` 的引擎，再跑上面的拆分，比较答案 id。对不上就留下 `ERR`、commit 和两条命令。这里没有速度数字，请不要把某一次运行写成已经测过的 tok/s。
+CUDA 13、RTX 5090（sm_120）上，`tools/edp/build_q4lite_cuda.sh` 能编出 `build-q4lite/strata-q4-lite`，`q4_edp_format_test` 通过。若容器里 `/dev/nvidiactl` 能看见但 `open` 返回 EPERM，并且没有挂上 `/dev/nvidia-caps` 和 `/proc/driver/nvidia/capabilities`，CUDA 仍然没有设备，进程里改不了。RadixArk 的 NVFP4 safetensors 目录不是这个程序要的 `.strata` 文件。权重和 GPU 都能用之后，温度 0 的对照是 `python3 tools/edp/parity_temp0.py --model 模型.strata --ple-gguf PLE.gguf --kv int8`。对不上就留下 `ERR`、commit 和两条命令。这里没有速度数字，请不要把某一次运行写成已经测过的 tok/s。
 
 注意力 K/V 的每 token 字节数仍以 [QWEN4_35B.md](QWEN4_35B.md) 为准（int8 为每 token 10560 字节，10 层合计）。30 层 GDN 另有 62,914,560 字节循环状态和 2,949,120 字节卷积历史，与提示长度无关，再加上 indexer 和 PLE。这是缓冲区大小，不是速度。

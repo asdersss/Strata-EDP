@@ -72,7 +72,8 @@ def model_block_reason(path: str) -> str | None:
 class LineProc:
     def __init__(self, argv: list[str], log_path: str):
         self.log = open(log_path, "wb")
-        self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log)
+        # bufsize=0: a buffered read(4096) waits until 4096 bytes or EOF, so the short READY line never returns.
+        self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, bufsize=0)
         self.buf = b""
 
     def send(self, line: str) -> None:

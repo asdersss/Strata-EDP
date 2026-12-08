@@ -275,7 +275,8 @@ def plan(prefill_cmd: str, decode_cmd: str, host: str, port: int) -> dict:
 
 class SubprocessEngine(LineEngine):
     def __init__(self, argv: list[str]):
-        self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        # bufsize=0: a buffered read(4096) waits for 4096 bytes or EOF, so a short READY line never returns.
+        self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
         self._buf = b""
         self._err = threading.Thread(target=self._drain_stderr, daemon=True)
         self._err.start()

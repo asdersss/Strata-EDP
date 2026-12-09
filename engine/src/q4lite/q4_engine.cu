@@ -1,6 +1,8 @@
 // src/q4lite/q4_engine.cu - see q4_engine.hpp
 #include "q4_engine.hpp"
 #include "q4_elastic.hpp"
+#include "strata/q4lite/q4_edp_format.hpp"
+#include "strata/q4lite/q4_edp_format.hpp"
 
 #include "q4_glue.hpp"
 #include "q4_mixers.hpp"
@@ -1172,6 +1174,115 @@ bool Q4Engine::spec_commit(int n_keep, std::string& err) {
     }
     pos_ = I.spec_pos0 + n_keep;
     I.gdn_pos_dirty = true;   // the next graph decode re-syncs the mixers' host position counters
+    return true;
+}
+
+namespace {
+bool edp_d2h(cudaStream_t s, const void* dev, size_t n, std::vector<uint8_t>& host, std::string& err) {
+    host.resize(n);
+    if (n == 0) return true;
+    if (!cu_ok(cudaMemcpyAsync(host.data(), dev, n, cudaMemcpyDeviceToHost, s), "edp export copy", err)) return false;
+    return cu_ok(cudaStreamSynchronize(s), "edp export sync", err);
+}
+bool edp_h2d(cudaStream_t s, void* dev, const uint8_t* host, size_t n, std::string& err) {
+    if (n == 0) return true;
+    if (!cu_ok(cudaMemcpyAsync(dev, host, n, cudaMemcpyHostToDevice, s), "edp import copy", err)) return false;
+    return cu_ok(cudaStreamSynchronize(s), "edp import sync", err);
+}
+}  // namespace
+
+bool Q4Engine::edp_export(std::vector<uint8_t>& blob, int first_token, std::string& err) {
+    if (!p_ || !m_ || !p_->mix) { err = "edp: engine is not initialised"; return false; }
+    Impl& I = *p_;
+    if (I.nslots != 1 || I.cur != 0) { err = "edp: one sequence per worker in this version"; return false; }
+    if (pos_ < 1) { err = "edp: nothing has been read"; return false; }
+    if (!cu_ok(cudaStreamSynchronize(I.s), "edp export sync", err)) return false;
+    std::vector<EdpSpan> spans;
+    uint32_t gdn_s = 0, gdn_h = 0;
+    if (!I.mix->edp_spans(pos_, spans, gdn_s, gdn_h, err)) return false;
+    const size_t ple_n = I.ple_hist ? sizeof(float) * static_cast<size_t>(m_->cfg.hcD()) * static_cast<size_t>(m_->cfg.ple_conv_k - 1) * static_cast<size_t>(m_->cfg.ngram) : 0;
+    if (ple_n > 0xffffffffu) { err = "edp: PLE history does not fit one section"; return false; }
+    EdpInfo info;
+    info.flags = opt.kv_elastic ? kEdpFlagElastic : 0;
+    info.kv_format = static_cast<uint32_t>(opt.kv_format);
+    info.n_layers = static_cast<uint32_t>(m_->cfg.n_layers);
+    info.pos = static_cast<uint32_t>(pos_);
+    info.max_ctx = static_cast<uint32_t>(opt.max_ctx);
+    info.first_token = first_token;
+    info.ple0 = I.ple_ctx[0];
+    info.ple1 = I.ple_ctx[1];
+    info.n_sections = static_cast<uint32_t>(spans.size() + (ple_n ? 1 : 0));
+    info.gdn_s_bytes = gdn_s;
+    info.gdn_hist_bytes = gdn_h;
+    info.ple_hist_bytes = static_cast<uint32_t>(ple_n);
+    try { edp_begin(blob); }
+    catch (const std::bad_alloc&) { err = "edp: not enough host RAM for the hand-off"; return false; }
+    std::vector<uint8_t> chunk;
+    for (const EdpSpan& sp : spans) {
+        if (!edp_d2h(I.s, sp.dev, sp.bytes, chunk, err)) return false;
+        if (!edp_add(blob, sp.kind, sp.layer, sp.aux, chunk.empty() ? nullptr : chunk.data(), static_cast<uint32_t>(chunk.size()), err)) return false;
+    }
+    if (ple_n) {
+        if (!edp_d2h(I.s, I.ple_hist, ple_n, chunk, err)) return false;
+        if (!edp_add(blob, kEdpPleHist, -1, 0, chunk.data(), static_cast<uint32_t>(chunk.size()), err)) return false;
+    }
+    return edp_finish(blob, info, err);
+}
+
+bool Q4Engine::edp_import(const uint8_t* data, size_t n, int& pos_out, int& token_out, std::string& err) {
+    if (!p_ || !m_ || !p_->mix) { err = "edp: engine is not initialised"; return false; }
+    Impl& I = *p_;
+    if (I.nslots != 1 || I.cur != 0) { err = "edp: one sequence per worker in this version"; return false; }
+    EdpInfo info;
+    size_t body = 0, end = 0;
+    if (!edp_open(data, n, info, body, end, err)) return false;
+    if (info.n_layers != static_cast<uint32_t>(m_->cfg.n_layers)) { err = "edp: layer count does not match this model"; return false; }
+    if (info.kv_format != static_cast<uint32_t>(opt.kv_format)) { err = "edp: --kv does not match the hand-off"; return false; }
+    if (info.pos < 1 || info.pos > static_cast<uint32_t>(opt.max_ctx)) { err = "edp: hand-off position does not fit this context"; return false; }
+    if (opt.kv_elastic && !I.mix->ensure_ctx(static_cast<int>(info.pos), err)) return false;
+    std::vector<EdpSpan> spans;
+    uint32_t gdn_s = 0, gdn_h = 0;
+    if (!I.mix->edp_spans(static_cast<int>(info.pos), spans, gdn_s, gdn_h, err)) return false;
+    if (info.gdn_s_bytes != gdn_s || info.gdn_hist_bytes != gdn_h) { err = "edp: GDN state size does not match this model"; return false; }
+    const size_t ple_n = I.ple_hist ? sizeof(float) * static_cast<size_t>(m_->cfg.hcD()) * static_cast<size_t>(m_->cfg.ple_conv_k - 1) * static_cast<size_t>(m_->cfg.ngram) : 0;
+    if (info.ple_hist_bytes != ple_n) { err = "edp: PLE history size does not match this model"; return false; }
+    size_t index = 0;
+    bool ple_seen = false;
+    const bool walked = edp_walk(data, n, info, [&](uint16_t kind, int16_t layer, uint16_t aux, const uint8_t* payload, uint32_t nbytes, std::string& e) {
+        if (index < spans.size()) {
+            const EdpSpan& sp = spans[index];
+            if (kind != sp.kind || layer != sp.layer || aux != sp.aux || static_cast<size_t>(nbytes) != sp.bytes) {
+                e = "edp: section " + std::to_string(index) + " does not match this model";
+                return false;
+            }
+            if (!edp_h2d(I.s, sp.dev, payload, sp.bytes, e)) return false;
+            ++index;
+            return true;
+        }
+        if (kind != kEdpPleHist || layer != -1 || ple_seen || static_cast<size_t>(nbytes) != ple_n) {
+            e = "edp: unexpected section after the mixer state";
+            return false;
+        }
+        ple_seen = true;
+        return edp_h2d(I.s, I.ple_hist, payload, ple_n, e);
+    }, err);
+    if (!walked || index != spans.size() || ple_seen != (ple_n != 0)) {
+        reset();
+        if (err.empty()) err = "edp: the hand-off did not match this model";
+        return false;
+    }
+    pos_ = static_cast<int>(info.pos);
+    I.ple_ctx[0] = info.ple0;
+    I.ple_ctx[1] = info.ple1;
+    I.ids_hist.clear();
+    I.hint.clear();
+    I.pre_ids.clear();
+    I.pre_valid = false;
+    I.spec_open = false;
+    I.gdn_pos_dirty = true;
+    I.mix->edp_set_pos(pos_);
+    pos_out = pos_;
+    token_out = info.first_token;
     return true;
 }
 

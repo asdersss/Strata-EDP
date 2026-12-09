@@ -9,6 +9,7 @@
 #include "q4_mixers.hpp"
 #include "q4_router.hpp"
 #include "q4_kv_elastic.hpp"
+#include "strata/q4lite/q4_edp_format.hpp"
 
 #include "ling32_kernels.hpp"
 
@@ -561,6 +562,68 @@ public:
 
     size_t state_bytes() const override { return arena_bytes_; }
     bool ensure_ctx(int cells, std::string& err) override { KvElastic* k = slot_ < static_cast<int>(kes_.size()) ? kes_[slot_] : nullptr; return !k || k->ensure(cells, err); }   // the current slot's pools
+
+    // Device spans for an EDP hand-off of the current slot. Order is the blob order: every layer, GDN state then history,
+    // or attention KV pools (attn_kv_pool_specs order) then the indexer tail, dead key, pooled prefix and block position.
+    bool edp_spans(int pos, std::vector<EdpSpan>& out, uint32_t& gdn_s, uint32_t& gdn_hist, std::string& err) override {
+        out.clear();
+        if (!m_) { err = "edp: mixers are not initialised"; return false; }
+        if (T_ != 1 || S_ != 1) { err = "edp: Loop and parallel slots are not part of this hand-off"; return false; }
+        if (pos < 0 || pos > max_ctx_) { err = "edp: position " + std::to_string(pos) + " is outside 0.." + std::to_string(max_ctx_); return false; }
+        const size_t s_bytes = gdn_state_bytes(gs_), h_bytes = gdn_hist_bytes(gs_);
+        if (s_bytes > 0xffffffffu || h_bytes > 0xffffffffu) { err = "edp: GDN state does not fit one section"; return false; }
+        gdn_s = static_cast<uint32_t>(s_bytes);
+        gdn_hist = static_cast<uint32_t>(h_bytes);
+        const Q4Cfg& c = m_->cfg;
+        if (static_cast<int>(c.is_full.size()) < nl_) { err = "edp: the model has no per-layer attention map"; return false; }
+        KvPoolSpec sp[4];
+        const int np = attn_kv_pool_specs(as_, max_ctx_, sp);
+        for (int il = 0; il < nl_; ++il) {
+            if (!c.is_full[static_cast<size_t>(il)]) {
+                G& g = gdn_[static_cast<size_t>(il)];
+                if (!g.st.S || !g.st.hist) { err = "edp: GDN state is missing at layer " + std::to_string(il); return false; }
+                out.push_back(EdpSpan{kEdpGdnS, static_cast<int16_t>(il), 0, g.st.S, s_bytes});
+                out.push_back(EdpSpan{kEdpGdnHist, static_cast<int16_t>(il), 0, g.st.hist, h_bytes});
+                continue;
+            }
+            A& a = attn_[static_cast<size_t>(il)];
+            if (!attn_state_present(a.st)) { err = "edp: attention state is missing at layer " + std::to_string(il); return false; }
+            void* pools[4] = {};
+            int n = 0;
+            if (a.st.kv_fmt == kKvFp16) { pools[0] = a.st.k_pool; pools[1] = a.st.v_pool; n = 2; }
+            else if (a.st.kv_fmt == kKvInt8 || a.st.kv_fmt == kKvFp8) { pools[0] = a.st.k_q; pools[1] = a.st.v_q; pools[2] = a.st.k_scale; pools[3] = a.st.v_scale; n = 4; }
+            else if (a.st.kv_fmt == kKvQ4) { pools[0] = a.st.k_q4; pools[1] = a.st.v_q4; n = 2; }
+            else { pools[0] = a.st.k_q; pools[1] = a.st.k_scale; pools[2] = a.st.v_q4; n = 3; }
+            if (n != np) { err = "edp: KV pool count does not match the format at layer " + std::to_string(il); return false; }
+            for (int j = 0; j < n; ++j) {
+                if (!pools[j]) { err = "edp: KV pool " + std::to_string(j) + " is missing at layer " + std::to_string(il); return false; }
+                const size_t nbytes = static_cast<size_t>(sp[j].per_cell) * static_cast<size_t>(pos);
+                if (nbytes > 0xffffffffu) { err = "edp: one KV pool is larger than 4 GiB"; return false; }
+                out.push_back(EdpSpan{kEdpAttnKv, static_cast<int16_t>(il), static_cast<uint16_t>(j), pools[j], nbytes});
+            }
+            if (!a.st.ix_tail || !a.st.ix_dead || !a.st.ix_pooled || !a.st.ix_block_pos) { err = "edp: indexer state is missing at layer " + std::to_string(il); return false; }
+            const int group = as_.ixb > 0 ? as_.ixb : 1;
+            const size_t tail = static_cast<size_t>(group - 1) * static_cast<size_t>(as_.ixd) * sizeof(float);
+            const size_t dead = static_cast<size_t>(as_.ixd) * sizeof(float);
+            const int cap = max_ctx_ / group + 1;
+            const int use = std::min(pos / group + 1, cap);
+            const size_t pooled = static_cast<size_t>(use) * static_cast<size_t>(as_.ixd) * sizeof(float);
+            out.push_back(EdpSpan{kEdpIxTail, static_cast<int16_t>(il), 0, a.st.ix_tail, tail});
+            out.push_back(EdpSpan{kEdpIxDead, static_cast<int16_t>(il), 0, a.st.ix_dead, dead});
+            out.push_back(EdpSpan{kEdpIxPooled, static_cast<int16_t>(il), 0, a.st.ix_pooled, pooled});
+            out.push_back(EdpSpan{kEdpIxBlock, static_cast<int16_t>(il), 0, a.st.ix_block_pos, sizeof(int32_t)});
+        }
+        return true;
+    }
+
+    void edp_set_pos(int pos) override {
+        verify_mode_ = false;
+        for (size_t i = 0; i < pos_.size(); ++i) {
+            pos_[static_cast<size_t>(i)] = pos;
+            if (i < gdn_.size()) gdn_[i].pending = false;
+            if (i < attn_.size()) attn_[i].pending = false;
+        }
+    }
 
 private:
     struct G { GdnWeights w; GdnState st; GdnVerifyBuf vb; bool pending = false; };

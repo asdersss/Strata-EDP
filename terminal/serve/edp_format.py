@@ -1,0 +1,228 @@
+"""EDP snapshot bytes for Qwen4-35B-A3B. Same layout as include/strata/q4lite/q4_edp_format.hpp.
+
+The blob is the state after the prompt has been read and before the first answer token is fed.
+A TCP frame around the blob lives in edp_wire.py. This module does not talk to a GPU.
+"""
+
+from __future__ import annotations
+
+import struct
+import zlib
+
+MAGIC = b"EDP1"
+MODEL = b"Q4A3"
+VERSION = 1
+HEADER_BYTES = 64
+FLAG_ELASTIC = 1
+
+KIND_GDN_S = 1
+KIND_GDN_HIST = 2
+KIND_ATTN_KV = 3
+KIND_IX_TAIL = 4
+KIND_IX_DEAD = 5
+KIND_IX_POOLED = 6
+KIND_IX_BLOCK = 7
+KIND_PLE_HIST = 8
+
+KV_NAME = {0: "fp16", 1: "int8", 2: "fp8", 3: "k8v4", 4: "q4_0"}
+KV_ID = {name: num for num, name in KV_NAME.items()}
+
+
+class EdpError(ValueError):
+    pass
+
+
+def crc32(data: bytes) -> int:
+    return zlib.crc32(data) & 0xFFFFFFFF
+
+
+def pack(info: dict, sections: list[tuple]) -> bytes:
+    """info keys match EdpInfo. sections are (kind, layer, aux, payload)."""
+    body = bytearray(HEADER_BYTES)
+    for kind, layer, aux, payload in sections:
+        raw = bytes(payload)
+        if len(raw) > 0xFFFFFFFF:
+            raise EdpError("section is larger than 4 GiB")
+        body += struct.pack("<HhHH I", kind, layer, aux, 0, len(raw))
+        body += raw
+    header = struct.pack(
+        "<4sHH4s IIIII i ii I III I",
+        MAGIC,
+        VERSION,
+        HEADER_BYTES,
+        MODEL,
+        int(info.get("flags", 0)),
+        int(info["kv_format"]),
+        int(info["n_layers"]),
+        int(info["pos"]),
+        int(info["max_ctx"]),
+        int(info.get("first_token", -1)),
+        int(info.get("ple0", 0)),
+        int(info.get("ple1", 0)),
+        len(sections),
+        int(info.get("gdn_s_bytes", 0)),
+        int(info.get("gdn_hist_bytes", 0)),
+        int(info.get("ple_hist_bytes", 0)),
+        0,
+    )
+    if len(header) != HEADER_BYTES:
+        raise EdpError(f"header is {len(header)} bytes, not {HEADER_BYTES}")
+    body[:HEADER_BYTES] = header
+    return bytes(body) + struct.pack("<I", crc32(body))
+
+
+def unpack(blob: bytes) -> tuple[dict, list[tuple]]:
+    if len(blob) < HEADER_BYTES + 4:
+        raise EdpError("blob is too short")
+    if blob[:4] != MAGIC:
+        raise EdpError("bad magic")
+    version, header_bytes = struct.unpack_from("<HH", blob, 4)
+    if version != VERSION:
+        raise EdpError("unsupported version")
+    if header_bytes != HEADER_BYTES:
+        raise EdpError("bad header size")
+    if blob[8:12] != MODEL:
+        raise EdpError("blob is not Qwen4-35B-A3B")
+    fields = struct.unpack_from("<IIIII iii I III I", blob, 12)
+    (flags, kv_format, n_layers, pos, max_ctx, first_token, ple0, ple1, n_sections,
+     gdn_s, gdn_hist, ple_hist, reserved) = fields
+    if reserved != 0:
+        raise EdpError("reserved header field is not zero")
+    end = len(blob) - 4
+    got = struct.unpack_from("<I", blob, end)[0]
+    if got != crc32(blob[:end]):
+        raise EdpError("CRC mismatch")
+    at = HEADER_BYTES
+    sections = []
+    while at < end:
+        if end - at < 12:
+            raise EdpError("truncated section header")
+        kind, layer, aux, pad, nbytes = struct.unpack_from("<HhHHI", blob, at)
+        if pad != 0:
+            raise EdpError("section pad is not zero")
+        if nbytes > end - (at + 12):
+            raise EdpError("section overruns the blob")
+        payload = blob[at + 12:at + 12 + nbytes]
+        sections.append((kind, layer, aux, payload))
+        at += 12 + nbytes
+    if at != end:
+        raise EdpError("blob length does not match its sections")
+    if len(sections) != n_sections:
+        raise EdpError("section count does not match the header")
+    info = {
+        "flags": flags, "kv_format": kv_format, "n_layers": n_layers, "pos": pos, "max_ctx": max_ctx,
+        "first_token": first_token, "ple0": ple0, "ple1": ple1, "n_sections": n_sections,
+        "gdn_s_bytes": gdn_s, "gdn_hist_bytes": gdn_hist, "ple_hist_bytes": ple_hist,
+    }
+    return info, sections
+
+
+# Qwen4-35B-A3B geometry the engine uses when the manifest does not override it
+# (include/strata/q4lite/q4_manifest.hpp defaults, full attention every 4th layer).
+N_LAYERS = 40
+N_KV = 2
+HEAD_DIM = 256
+N_HEAD = 16
+GDN_K_HEADS = 16
+GDN_V_HEADS = 32
+GDN_DIM = 128
+CONV_K = 4
+IX_DIM = 128
+IX_GROUP = 4
+HC = 4
+HIDDEN = 2048
+PLE_CONV_K = 4
+NGRAM = 3
+
+
+def full_layers(n_layers: int = N_LAYERS, interval: int = 4) -> tuple[int, ...]:
+    return tuple(i for i in range(n_layers) if (i + 1) % interval == 0)
+
+
+def q4_bytes_per_head(head_dim: int = HEAD_DIM) -> int:
+    """block_q4_0 is 18 bytes per 32 values (include/strata/kernels/kv_q4.hpp)."""
+    if head_dim % 32 != 0:
+        raise EdpError("head dim is not a multiple of 32")
+    return (head_dim // 32) * 18
+
+
+def kv_bytes_per_cell(kv_format: int, n_kv: int = N_KV, head_dim: int = HEAD_DIM) -> int:
+    """Bytes of one token in one attention layer, every KV pool of that format added together."""
+    scale = n_kv * (head_dim // 64) * 2
+    q4 = n_kv * q4_bytes_per_head(head_dim)
+    if kv_format == 0:
+        return n_kv * head_dim * 2 * 2
+    if kv_format in (1, 2):
+        return n_kv * head_dim * 2 + scale * 2
+    if kv_format == 4:
+        return q4 * 2
+    if kv_format == 3:
+        return n_kv * head_dim + scale + q4
+    raise EdpError(f"unknown kv format {kv_format}")
+
+
+def gdn_bytes() -> tuple[int, int]:
+    """Recurrent S and conv history of one GDN layer, in bytes."""
+    conv_dim = 2 * GDN_K_HEADS * GDN_DIM + GDN_V_HEADS * GDN_DIM
+    state = GDN_V_HEADS * GDN_DIM * GDN_DIM * 4
+    hist = conv_dim * (CONV_K - 1) * 4
+    return state, hist
+
+
+def ple_hist_bytes() -> int:
+    return HC * HIDDEN * (PLE_CONV_K - 1) * NGRAM * 4
+
+
+def section_plan(pos: int, kv_format: int, n_full_layers: int | None = None) -> list[tuple]:
+    """(kind, layer, aux, nbytes) for a Qwen4-35B-A3B hand-off of `pos` resident tokens.
+
+    Payloads are not built. The engine copies these sizes from the live device buffers
+    (q4_mixers_fn.cu edp_spans); this list is the contract a GPU-free test can check.
+    """
+    if pos < 0:
+        raise EdpError("pos is negative")
+    layers = full_layers()
+    if n_full_layers is not None and len(layers) != n_full_layers:
+        raise EdpError("full-layer count does not match Qwen4-35B-A3B")
+    per = _pool_per_cell(kv_format)
+    gdn_s, gdn_h = gdn_bytes()
+    tail = (IX_GROUP - 1) * IX_DIM * 4
+    dead = IX_DIM * 4
+    pooled = (pos // IX_GROUP + 1) * IX_DIM * 4
+    out = []
+    for il in range(N_LAYERS):
+        if il not in layers:
+            out.append((KIND_GDN_S, il, 0, gdn_s))
+            out.append((KIND_GDN_HIST, il, 0, gdn_h))
+            continue
+        for aux, each in enumerate(per):
+            out.append((KIND_ATTN_KV, il, aux, each * pos))
+        out.append((KIND_IX_TAIL, il, 0, tail))
+        out.append((KIND_IX_DEAD, il, 0, dead))
+        out.append((KIND_IX_POOLED, il, 0, pooled))
+        out.append((KIND_IX_BLOCK, il, 0, 4))
+    out.append((KIND_PLE_HIST, -1, 0, ple_hist_bytes()))
+    return out
+
+
+def _pool_per_cell(kv_format: int) -> tuple[int, ...]:
+    """Per-token size of each KV pool, in attn_kv_pool_specs order."""
+    n_kv, hd = N_KV, HEAD_DIM
+    scale = n_kv * (hd // 64) * 2
+    q4 = n_kv * q4_bytes_per_head(hd)
+    if kv_format == 0:
+        cell = n_kv * hd * 2
+        return (cell, cell)
+    if kv_format in (1, 2):
+        cell = n_kv * hd
+        return (cell, cell, scale, scale)
+    if kv_format == 4:
+        return (q4, q4)
+    if kv_format == 3:
+        return (n_kv * hd, scale, q4)
+    raise EdpError(f"unknown kv format {kv_format}")
+
+
+def attention_kv_bytes(pos: int, kv_format: int) -> int:
+    """All 10 full-attention layers, KV pools only (the figure docs/QWEN4_35B.md quotes per token, times pos)."""
+    return kv_bytes_per_cell(kv_format) * len(full_layers()) * pos

@@ -12,6 +12,11 @@
 //                          STAT prefetch_hit=0 h2d_mb_per_tok=<x> ssd_mb_per_tok=0 decode_tps=<x> prefill_tps=<x>
 //                          DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel|nonfinite> 0 0 <reused> 0 0
 //   stdin, any time:       STOP (end the running request at the next token / chunk boundary: DONE ... cancel)     QUIT (or EOF: free the GPU and exit)
+//   EDP (--edp-role, off unless set): a prefill worker's GEN carries edp_push=127.0.0.1:PORT. It reads the prompt, samples one token,
+//                          pushes the snapshot (q4_edp_format.hpp) to that localhost port, then `T <id>`, `EDP_KV <bytes> <pos> <token>`, DONE, and does not decode.
+//                          A decode worker takes `EDP_PULL <host> <port>` (connects and reads the frame), replies `EDP_NEED_ARM <pos> <token>`,
+//                          then `EDP_ARM <prompt ids>` (the ids that are resident), replies `EDP_OK <pos> <token>`, and a following GEN of those ids plus
+//                          the first answer token continues in the normal decode loop. Role off never reads these lines as a hand-off.
 //   errors:                ERR <text>   (a bad request line: the engine stays up; a failed forward: ERR forward: ... and exit 1)
 //
 // Only protocol lines go to stdout; everything else (the loader's reports, notes about ignored flags) goes to stderr.
@@ -21,6 +26,7 @@
 #pragma once
 
 #include "q4_engine.hpp"
+#include "q4_edp_xfer.hpp"
 #include "q4_mtp.hpp"
 #include "q4_vision.hpp"
 
@@ -59,6 +65,7 @@ struct ServeCfg {
     int slots = 1;                                    // --parallel N: batch slots (q4_serve_batch.hpp); 1 = the single-request loop below
     LookupCfg lookup;                                 // host draft sources (--lookup / --num-draft); off by default
     Q4Vision* vision = nullptr;                       // --vision: the picture reader (header checked, weights on the card at the first picture); null = pictures are off (ERR image)
+    int edp_role = 0;                                 // --edp-role: 0 off (the single engine), 1 prefill, 2 decode. Qwen4-35B-A3B only; see docs/EDP.md
 };
 
 namespace serve_detail {
@@ -145,6 +152,9 @@ struct GenReq {
     bool has_image = false;
     std::vector<std::string> images;   // image=<path> keys (percent-decoded), in prompt order
     int loop_passes = 0;       // GEN loop_passes=N (0: not given)
+    bool has_edp_push = false; // edp_push=127.0.0.1:PORT on a prefill worker
+    std::string edp_host;
+    int edp_port = 0;
     std::vector<int> ids;
     bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
 };
@@ -205,6 +215,15 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         else if (key == "penalty_last_n") r.pen_last_n = static_cast<int>(d);
         else if (key == "pen_from") r.pen_from = static_cast<int>(d);
         else if (key == "loop_passes") r.loop_passes = static_cast<int>(d);
+        else if (key == "edp_push") {
+            const size_t colon = val.rfind(':');
+            char* ee = nullptr;
+            const long port = colon == std::string::npos ? 0 : std::strtol(val.c_str() + colon + 1, &ee, 10);
+            if (colon == 0 || colon == std::string::npos || !ee || *ee || port <= 0 || port > 65535) { err = "edp_push needs host:port"; return false; }
+            r.edp_host = val.substr(0, colon);
+            r.edp_port = static_cast<int>(port);
+            r.has_edp_push = true;
+        }
         else if (key == "loop_cd_omega" || key == "loop_cd_thinking") continue;   // the owner's Loop has its own </think> gate: nothing to set per request
         else if (key == "thinking" || key == "pcie_frac" || key == "spec_min_p" || key == "prefill_pipe") continue;   // not ours (the template is Python-side) / tuning keys of other engines
         else {
@@ -349,6 +368,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     bool res_bypass = false;   // the Loop mode the resident state was built in (a request of the other mode reads its prompt again)
     std::vector<int> tok;      // the tokens of the resident state (the last request's prompt and what it generated)
     int fed = 0;               // positions of tok whose KV / state is resident (== E.pos() when valid)
+    bool edp_armed = false;    // decode role: EDP_ARM has named the tokens that match the imported cache
+    int edp_pos = 0, edp_token = -1;
     std::vector<float> lg;
     std::vector<int> cnt;
     std::unique_ptr<SpecDecoder> spec;
@@ -363,12 +384,67 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     while (in.next(line)) {
         if (line == "QUIT") break;
         if (line.empty()) continue;
+        if (line.rfind("EDP_PULL ", 0) == 0) {
+            if (cfg.edp_role != 2) { proto("ERR EDP_PULL: this engine was not started with --edp-role decode"); continue; }
+            std::string host;
+            int port = 0;
+            {
+                const std::string rest = line.substr(9);
+                const size_t sp = rest.find(' ');
+                char* ee = nullptr;
+                const long p = sp == std::string::npos ? 0 : std::strtol(rest.c_str() + sp + 1, &ee, 10);
+                if (sp == 0 || sp == std::string::npos || !ee || *ee || p <= 0 || p > 65535) { proto("ERR EDP_PULL needs host port"); continue; }
+                host = rest.substr(0, sp);
+                port = static_cast<int>(p);
+            }
+            std::vector<uint8_t> blob;
+            if (!edp_tcp_recv(host, port, blob, err)) { proto("ERR EDP pull: %s", err.c_str()); continue; }
+            int got_pos = 0, got_token = -1;
+            if (!E.edp_import(blob.data(), blob.size(), got_pos, got_token, err)) {
+                proto("ERR EDP import: %s", err.c_str());
+                tok.clear();
+                fed = 0;
+                edp_armed = false;
+                continue;
+            }
+            tok.clear();
+            fed = 0;
+            edp_armed = false;
+            edp_pos = got_pos;
+            edp_token = got_token;
+            std::fprintf(stderr, "q4-lite: EDP imported %zu bytes at position %d\n", blob.size(), got_pos);
+            proto("EDP_NEED_ARM %d %d", edp_pos, edp_token);
+            continue;
+        }
+        if (line.rfind("EDP_ARM ", 0) == 0 || line == "EDP_ARM") {
+            if (cfg.edp_role != 2) { proto("ERR EDP_ARM: this engine was not started with --edp-role decode"); continue; }
+            if (edp_pos < 1) { proto("ERR EDP_ARM: pull a hand-off first"); continue; }
+            std::vector<int> ids;
+            const char* s = line.size() > 8 ? line.c_str() + 8 : "";
+            while (*s) {
+                char* ee = nullptr;
+                const long v = std::strtol(s, &ee, 10);
+                if (ee == s) { ids.clear(); break; }
+                ids.push_back(static_cast<int>(v));
+                s = ee;
+                if (*s == ',') ++s;
+            }
+            if (static_cast<int>(ids.size()) != edp_pos || E.pos() != edp_pos) { proto("ERR EDP_ARM: need %d prompt ids for this hand-off", edp_pos); continue; }
+            tok.swap(ids);
+            fed = edp_pos;
+            edp_armed = true;
+            proto("EDP_OK %d %d", edp_pos, edp_token);
+            continue;
+        }
         GenReq q;
         std::string perr;
         if (!parse_gen(line, q, perr)) {
             proto("ERR %s", perr.c_str());
             continue;
         }
+        if (q.has_edp_push && cfg.edp_role != 1) { proto("ERR edp_push: start this engine with --edp-role prefill"); continue; }
+        if (cfg.edp_role == 1 && !q.has_edp_push) { proto("ERR EDP prefill needs edp_push=host:port on the GEN line"); continue; }
+        if (cfg.edp_role != 0 && q.has_image) { proto("ERR EDP: pictures are not handed over in this version"); continue; }
         in.stop.store(false);
         // ---- pictures: one image=<path> key per <|image_pad|> placeholder (inside <|vision_start|> ... <|vision_end|>); the engine encodes them, expands the run, builds the M-RoPE table.  No prefix reuse, no MTP for such a request.
         const double t_pic0 = now_s();
@@ -405,6 +481,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         int start = 0;
         if (!mm_req && fed > 0 && E.pos() == fed && common >= fed && fed < T0) start = fed;   // the resident state is a prefix of this prompt (never for a picture request)
         if (start > 0 && bypass != res_bypass) start = 0;
+        if (cfg.edp_role == 2 && (!edp_armed || start == 0)) { proto("ERR EDP decode worker will not prefill; EDP_PULL and EDP_ARM a hand-off that is a prefix of this prompt"); continue; }
         if (start == 0) {
             E.reset();
             fed = 0;
@@ -447,6 +524,48 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         if (cancelled) {
             proto("STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=0 prefill_tps=%.1f", (fed - start) / std::max(1e-9, prompt_ms / 1000.0));
             proto("DONE 0 %d %.1f 0.0 cancel 0 0 %d 0 0", T0, prompt_ms, start);
+            continue;
+        }
+
+        // ---- EDP prefill: one sampled token, then the cache leaves for the decode worker. The single-engine loop below is not entered.
+        if (cfg.edp_role == 1) {
+            int token = -1;
+            const char* finish = "length";
+            int made = 0;
+            if (limit >= 1) {
+                if (lg.size() < static_cast<size_t>(V) || !finite_row(lg.data(), V)) finish = "nonfinite";
+                else {
+                    apply_penalties(lg.data(), V, q, tok, cnt);
+                    token = pick(lg.data(), V, q, rng);
+                    made = 1;
+                    proto("T %d", token);
+                    if (is_eos(token)) finish = "stop";
+                }
+            }
+            if (std::string(finish) == "nonfinite") {
+                tok.clear();
+                fed = 0;
+                E.reset();
+                proto("STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=0 prefill_tps=%.1f", (T0 - start) / std::max(1e-9, prompt_ms / 1000.0));
+                proto("DONE 0 %d %.1f 0.0 nonfinite 0 0 %d 0 0", T0, prompt_ms, start);
+                continue;
+            }
+            std::vector<uint8_t> blob;
+            if (!E.edp_export(blob, token, err) || !edp_tcp_send(q.edp_host, q.edp_port, blob, err)) {
+                proto("ERR EDP push: %s", err.c_str());
+                tok.clear();
+                fed = 0;
+                E.reset();
+                continue;
+            }
+            const int at = E.pos();
+            std::fprintf(stderr, "q4-lite: EDP pushed %zu bytes at position %d\n", blob.size(), at);
+            proto("EDP_KV %zu %d %d", blob.size(), at, token);
+            tok.clear();
+            fed = 0;
+            E.reset();   // the next prompt is read from the start; the decode worker holds this one
+            proto("STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=0 prefill_tps=%.1f", (T0 - start) / std::max(1e-9, prompt_ms / 1000.0));
+            proto("DONE %d %d %.1f 0.0 %s 0 0 %d 0 0", made, T0, prompt_ms, finish, start);
             continue;
         }
 

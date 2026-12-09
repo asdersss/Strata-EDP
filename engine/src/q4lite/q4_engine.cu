@@ -2584,7 +2584,7 @@ bool edp_h2d(cudaStream_t s, void* dev, const uint8_t* host, size_t n, std::stri
 }
 }  // namespace
 
-bool Q4Engine::edp_export(std::vector<uint8_t>& blob, int first_token, std::string& err) {
+bool Q4Engine::edp_export(std::vector<uint8_t>& blob, int first_token, std::string& err, const EdpAppend& extra) {
     if (!p_ || !m_ || !p_->mix) { err = "edp: engine is not initialised"; return false; }
     Impl& I = *p_;
     if (I.nslots != 1 || I.cur != 0) { err = "edp: one sequence per worker in this version"; return false; }
@@ -2619,10 +2619,13 @@ bool Q4Engine::edp_export(std::vector<uint8_t>& blob, int first_token, std::stri
         if (!edp_d2h(I.s, I.ple_hist, ple_n, chunk, err)) return false;
         if (!edp_add(blob, kEdpPleHist, -1, 0, chunk.data(), static_cast<uint32_t>(chunk.size()), err)) return false;
     }
+    uint32_t added = 0;
+    if (extra && !extra(blob, added, err)) return false;
+    info.n_sections += added;
     return edp_finish(blob, info, err);
 }
 
-bool Q4Engine::edp_import(const uint8_t* data, size_t n, int& pos_out, int& token_out, std::string& err) {
+bool Q4Engine::edp_import(const uint8_t* data, size_t n, int& pos_out, int& token_out, std::string& err, const EdpAccept& accept) {
     if (!p_ || !m_ || !p_->mix) { err = "edp: engine is not initialised"; return false; }
     Impl& I = *p_;
     if (I.nslots != 1 || I.cur != 0) { err = "edp: one sequence per worker in this version"; return false; }
@@ -2652,12 +2655,13 @@ bool Q4Engine::edp_import(const uint8_t* data, size_t n, int& pos_out, int& toke
             ++index;
             return true;
         }
-        if (kind != kEdpPleHist || layer != -1 || ple_seen || static_cast<size_t>(nbytes) != ple_n) {
-            e = "edp: unexpected section after the mixer state";
-            return false;
+        if (kind == kEdpPleHist && layer == -1 && !ple_seen && static_cast<size_t>(nbytes) == ple_n && ple_n != 0) {
+            ple_seen = true;
+            return edp_h2d(I.s, I.ple_hist, payload, ple_n, e);
         }
-        ple_seen = true;
-        return edp_h2d(I.s, I.ple_hist, payload, ple_n, e);
+        if (accept && kind >= kEdpMtpPrime) return accept(kind, layer, aux, payload, nbytes, e);
+        e = "edp: unexpected section after the mixer state";
+        return false;
     }, err);
     if (!walked || index != spans.size() || ple_seen != (ple_n != 0)) {
         reset();

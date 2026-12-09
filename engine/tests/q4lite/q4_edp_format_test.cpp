@@ -82,6 +82,69 @@ int main(int argc, char** argv) {
     edp_store_u32(other.data() + other.size() - 4, crc);
     check(!edp_walk(other.data(), other.size(), info, [](uint16_t, int16_t, uint16_t, const uint8_t*, uint32_t, std::string&) { return true; }, err), "other model rejected");
 
+    // Optional drafter records. A blob that does not carry them is the fixture above (version stays 1).
+    check(kEdpVersion == 1 && kEdpMtpPrime == 12 && kEdpMtpKv == 13 && kEdpMtpIx == 14 && kEdpDf2Kv == 15 && kEdpDf2Meta == 16, "drafter kind numbers");
+    EdpMtpPrime prime;
+    prime.k = 2;
+    prime.live = 6;
+    prime.dr[0] = 11;
+    prime.dr[1] = 12;
+    prime.conf[0] = 1.0f;
+    prime.conf[1] = 0.5f;
+    uint8_t raw[kEdpMtpPrimeBytes];
+    edp_store_prime(raw, prime);
+    EdpMtpPrime back;
+    check(edp_load_prime(raw, kEdpMtpPrimeBytes, back, err) && back.k == 2 && back.live == 6 && back.dr[0] == 11 && back.dr[1] == 12, "mtp prime round trip");
+    check(back.conf[1] > 0.49f && back.conf[1] < 0.51f, "mtp prime confidence");
+    check(!edp_load_prime(raw, 4, back, err), "short prime rejected");
+    prime.k = 0;
+    edp_store_prime(raw, prime);
+    check(!edp_load_prime(raw, kEdpMtpPrimeBytes, back, err), "prime K of 0 rejected");
+
+    const int64_t tags[2] = {0x100000001LL, -1};
+    uint8_t meta[12 + 16];
+    check(edp_df2_meta_bytes(2) == sizeof meta, "df2 meta size");
+    edp_store_df2_meta(meta, 5, 2, 128, 2, 3, tags);
+    uint16_t layers = 0, nkv = 0, hd = 0, ring = 0;
+    int32_t epoch = 0;
+    const int64_t* got_tags = nullptr;
+    check(edp_load_df2_meta(meta, sizeof meta, layers, nkv, hd, ring, epoch, got_tags, err), "df2 meta round trip");
+    check(layers == 5 && nkv == 2 && hd == 128 && ring == 2 && epoch == 3 && got_tags && got_tags[0] == tags[0] && got_tags[1] == tags[1], "df2 meta fields");
+    check(!edp_load_df2_meta(meta, sizeof meta - 1, layers, nkv, hd, ring, epoch, got_tags, err), "short df2 meta rejected");
+
+    std::vector<uint8_t> with_prime;
+    edp_begin(with_prime);
+    const uint8_t payload[4] = {'a', 'b', 'c', 'd'};
+    check(edp_add(with_prime, kEdpGdnS, 3, 0, payload, 4, err), "add target");
+    prime.k = 2;
+    prime.live = 6;
+    edp_store_prime(raw, prime);
+    check(edp_add(with_prime, kEdpMtpPrime, kEdpMtpLayer, 0, raw, kEdpMtpPrimeBytes, err), "add prime");
+    EdpInfo extra;
+    extra.kv_format = 1;
+    extra.n_layers = 40;
+    extra.pos = 4;
+    extra.max_ctx = 8192;
+    extra.first_token = 7;
+    extra.n_sections = 2;
+    extra.gdn_s_bytes = 8;
+    extra.gdn_hist_bytes = 4;
+    extra.ple_hist_bytes = 4;
+    check(edp_finish(with_prime, extra, err), "finish with prime");
+    int seen_kinds = 0;
+    check(edp_walk(with_prime.data(), with_prime.size(), extra, [&](uint16_t kind, int16_t layer, uint16_t, const uint8_t* p, uint32_t n, std::string& e) {
+        if (seen_kinds == 0) check(kind == kEdpGdnS, "target section stays first");
+        if (seen_kinds == 1) {
+            check(kind == kEdpMtpPrime && layer == kEdpMtpLayer, "prime section");
+            EdpMtpPrime loaded;
+            check(edp_load_prime(p, n, loaded, e) && loaded.live == 6, "prime inside the blob");
+        }
+        ++seen_kinds;
+        return true;
+    }, err), "walk blob with prime");
+    check(seen_kinds == 2 && extra.n_sections == 2 && edp_load_u16(with_prime.data() + 4) == 1, "optional section keeps version 1");
+    check(blob.size() + 12 + kEdpMtpPrimeBytes == with_prime.size(), "prime is only an extra section");
+
     if (g_fail) { std::fprintf(stderr, "%d check(s) failed\n", g_fail); return 1; }
     std::printf("q4_edp_format_test ok\n");
     return 0;

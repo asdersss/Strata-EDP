@@ -15,6 +15,7 @@
 
 #include "q4_draft.hpp"
 #include "q4_engine.hpp"
+#include "strata/q4lite/q4_edp_format.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
 #include <cstdint>
@@ -76,6 +77,12 @@ public:
     void set_head_rows(int n);          // draft over the first n token ids only (0 = all): cheaper lm_head, the target still verifies every token
     void set_need_conf(bool on);        // when false (default unless --mtp-conf > 0), skip top1_prob softmax so lossless bit-plane lm_head can run!
 
+    // EDP: the one attention cache, `live` positions. Optional sections; the single-engine path does not call these.
+    bool edp_append(std::vector<uint8_t>& blob, uint32_t& added, int live, std::string& err);
+    bool edp_begin_install(int live, std::string& err);
+    bool edp_install(uint16_t kind, int16_t layer, uint16_t aux, const uint8_t* payload, uint32_t nbytes, std::string& err);
+    bool edp_install_done(std::string& err);
+
     uint64_t bytes() const;             // device bytes held (weights, experts, scratch, KV)
     std::string report() const;
     bool profile = false;               // --profile: sync between the sections of step() and keep per-section times
@@ -130,6 +137,15 @@ public:
     bool decode(std::vector<int>& seq, int& made, int limit, const SpecSampling& sp, std::mt19937_64& rng, const std::function<bool(int)>& emit,
                 const std::function<bool()>& cancelled, SpecStats* st, DecodeEnd& end, std::string& err);
     int drafter_pos() const { return mtp_pos_; }
+    // EDP: after start(), append the prime record and the MTP cache. On decode, take_prime / kv / kv_done install that cache, then arm_edp copies the drafts and skips a second start().
+    bool edp_append(std::vector<uint8_t>& blob, uint32_t& added, std::string& err);
+    bool edp_take_prime(const uint8_t* payload, uint32_t nbytes, std::string& err);
+    bool edp_begin_kv(std::string& err);
+    bool edp_kv(uint16_t kind, int16_t layer, uint16_t aux, const uint8_t* payload, uint32_t nbytes, std::string& err);
+    bool edp_kv_done(std::string& err);
+    bool edp_has_prime() const { return prime_ready_; }
+    void edp_drop() { prime_ready_ = false; }
+    bool arm_edp(std::string& err);
     // host draft sources (q4_draft.hpp): off unless set (`--lookup`, `--num-draft`).  capacity: history tokens the suffix index holds (max context + slack)
     void set_lookup(const LookupCfg& cfg, size_t capacity);
     const LookupCfg& lookup() const { return lk_; }
@@ -142,6 +158,8 @@ private:
     int dr_[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     float dconf_[8] = {1, 1, 1, 1, 1, 1, 1, 1};   // the draft head's top-1 probability of each draft of the next window
     int mtp_pos_ = 0;
+    EdpMtpPrime prime_{};
+    bool prime_ready_ = false;
     LookupCfg lk_;
     std::unique_ptr<HostDrafter> hd_;
     std::unique_ptr<strata::spec::SuffixDrafter> halo_pld_;   // STRATA_HALO_Q4: 0-ms Zen 5 PLD suffix graft (N <= 16)

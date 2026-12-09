@@ -3,7 +3,8 @@
 
 Same model file, same --kv, temperature 0. The single engine samples every
 token. EDP samples the first token on the prefill worker and the rest on the
-decode worker. Those id lists should match.
+decode worker. Those id lists should match. Pass --mtp or --dflash2 to compare
+the same drafter on both paths. Omit both for the plain regression.
 
 This does not start a worker when the GPU cannot be opened or the weights are
 not a .strata file. It prints the command to run once they are.
@@ -130,10 +131,11 @@ class LineProc:
         self.log.close()
 
 
-def engine_argv(binary: str, model: str, ple: str, kv: str, gpu: str, ctx: int, role: str | None) -> list[str]:
+def engine_argv(binary: str, model: str, ple: str, kv: str, gpu: str, ctx: int, role: str | None, extra: list[str]) -> list[str]:
     argv = [binary, "--serve", "--model", model, "--kv", kv, "--gpu", gpu, "--max-context", str(ctx)]
     if ple:
         argv.extend(["--ple-gguf", ple])
+    argv.extend(extra)
     if role:
         argv.extend(["--edp-role", role])
     return argv
@@ -177,6 +179,9 @@ def main() -> int:
     ap.add_argument("--prompt", default="1,2,3,4")
     ap.add_argument("--gpu", default="0", help="card for the single engine and the prefill worker")
     ap.add_argument("--decode-gpu", default="1")
+    ap.add_argument("--mtp", default="", help="MTP.strata, passed to the single engine and both workers")
+    ap.add_argument("--dflash2", default="", help="DFlash2 pack, passed to the single engine and both workers")
+    ap.add_argument("--spec", type=int, default=None, help="--spec K, passed only when set")
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--ready-timeout", type=float, default=1800)
     ap.add_argument("--log-dir", default="")
@@ -189,6 +194,9 @@ def main() -> int:
     if not ids:
         print("parity_temp0: the prompt id list is empty", file=sys.stderr)
         return 2
+    if args.mtp and args.dflash2:
+        print("parity_temp0: pass --mtp or --dflash2, not both (the engine would run DFlash2)", file=sys.stderr)
+        return 2
 
     blocked = []
     if not os.path.isfile(binary):
@@ -199,6 +207,24 @@ def main() -> int:
     reason = model_block_reason(args.model)
     if reason:
         blocked.append(reason)
+    drafter = "none"
+    extra: list[str] = []
+    if args.mtp:
+        drafter = "mtp"
+        if not os.path.isfile(args.mtp):
+            blocked.append(f"missing MTP file {args.mtp}")
+        else:
+            reason = model_block_reason(args.mtp)
+            if reason:
+                blocked.append("MTP: " + reason)
+        extra.extend(["--mtp", args.mtp])
+    if args.dflash2:
+        drafter = "dflash2"
+        if not os.path.isfile(args.dflash2):
+            blocked.append(f"missing DFlash2 pack {args.dflash2} (the same pack the single engine already uses)")
+        extra.extend(["--dflash2", args.dflash2])
+    if args.spec is not None:
+        extra.extend(["--spec", str(args.spec)])
     if blocked:
         print("parity_temp0: not run.", file=sys.stderr)
         for line in blocked:
@@ -209,9 +235,9 @@ def main() -> int:
 
     log_dir = args.log_dir or os.path.join(repo, "build-q4lite", "edp-parity")
     os.makedirs(log_dir, exist_ok=True)
-    plain_argv = engine_argv(binary, args.model, args.ple_gguf, args.kv, args.gpu, args.max_context, None)
-    prefill = engine_argv(binary, args.model, args.ple_gguf, args.kv, args.gpu, args.max_context, "prefill")
-    decode = engine_argv(binary, args.model, args.ple_gguf, args.kv, args.decode_gpu, args.max_context, "decode")
+    plain_argv = engine_argv(binary, args.model, args.ple_gguf, args.kv, args.gpu, args.max_context, None, extra)
+    prefill = engine_argv(binary, args.model, args.ple_gguf, args.kv, args.gpu, args.max_context, "prefill", extra)
+    decode = engine_argv(binary, args.model, args.ple_gguf, args.kv, args.decode_gpu, args.max_context, "decode", extra)
     print("single:", " ".join(plain_argv), flush=True)
     plain = LineProc(plain_argv, os.path.join(log_dir, "plain.log"))
     try:
@@ -246,7 +272,7 @@ def main() -> int:
         edp_log.close()
     print("edp ids:", edp_ids, flush=True)
     if plain_ids == edp_ids:
-        print(f"parity_temp0: match ({len(plain_ids)} tokens, kv={args.kv}, prompt={args.prompt})")
+        print(f"parity_temp0: match ({len(plain_ids)} tokens, kv={args.kv}, drafter={drafter}, prompt={args.prompt})")
         return 0
     print("parity_temp0: MISMATCH", file=sys.stderr)
     print("  plain:", plain_ids, file=sys.stderr)

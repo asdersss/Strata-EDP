@@ -904,8 +904,6 @@ int main(int argc, char** argv) {
             int nfull = 0;
             for (uint8_t bit : model.cfg.is_full) nfull += bit ? 1 : 0;
             if (sc.slots > 1) { std::fprintf(stderr, "q4-lite: EDP does not run with --parallel (one sequence per worker in this version)\n"); return 1; }
-            if (use_mtp) { std::fprintf(stderr, "q4-lite: EDP does not run with --mtp (start the worker without a drafter)\n"); return 1; }
-            if (use_df2) { std::fprintf(stderr, "q4-lite: EDP does not run with DFlash2 (start the worker without --dflash2)\n"); return 1; }
             if (eo.loop_passes >= 2) { std::fprintf(stderr, "q4-lite: EDP does not run with the Loop file\n"); return 1; }
             if (model.cfg.n_layers != 40 || nfull != 10 || model.cfg.n_kv != 2 || model.cfg.head_dim != 256) {
                 std::fprintf(stderr, "q4-lite: EDP in this version is Qwen4-35B-A3B only (40 layers, 10 full-attention, 2 KV heads, head dim 256)\n");
@@ -914,6 +912,8 @@ int main(int argc, char** argv) {
             sc.edp_role = o.edp_role;
             sc.extra_info += o.edp_role == 1 ? " edp=prefill" : " edp=decode";
             std::fprintf(stderr, "q4-lite: EDP %s worker for Qwen4-35B-A3B (localhost TCP hand-off; omit --edp-role for the normal single engine)\n", o.edp_role == 1 ? "prefill" : "decode");
+            if (use_df2) std::fprintf(stderr, "q4-lite: EDP also carries DFlash2 (both workers need the same pack; if --mtp is set as well, DFlash2 is the drafter that runs)\n");
+            else if (use_mtp) std::fprintf(stderr, "q4-lite: EDP also carries MTP (both workers need the same MTP file, --kv and --spec)\n");
         }
         // After an "ERR ..." line the serve loop returns 1, but the reader thread of LineInput is still blocked in getline(std::cin) on the Control's open pipe and holds the stdin lock; the libc exit() that
         // follows a return from main takes that lock and never returns (glibc: the process sits in futex_wait for ever, GPU idle, no exit code).  Leave at once instead; the OS frees the card.

@@ -1180,8 +1180,99 @@ void Q4Dflash2::destroy() {
 }
 
 void Q4Dflash2::reset(cudaStream_t stream) {
+    edp_begin();
     if (!ready_) return;
     k_q4_df2_bump_epoch<<<1, 1, 0, stream>>>(d_epoch_);
+}
+
+void Q4Dflash2::edp_begin() {
+    edp_kv_got_ = 0;
+    edp_meta_ = false;
+    edp_ok_ = false;
+}
+
+bool Q4Dflash2::edp_append(std::vector<uint8_t>& blob, uint32_t& added, cudaStream_t stream, std::string& err) {
+    if (!ready_ || L_ < 1 || L_ > 8 || !tag_ || !d_epoch_) { err = "edp: DFlash2 is not ready"; return false; }
+    const size_t ring_bytes = static_cast<size_t>(NKV_) * static_cast<size_t>(kRing) * static_cast<size_t>(HD_) * sizeof(float);
+    if (ring_bytes == 0 || ring_bytes > 0xffffffffu) { err = "edp: a DFlash2 ring does not fit one section"; return false; }
+    std::vector<uint8_t> host(ring_bytes);
+    for (int layer = 0; layer < L_; ++layer) {
+        if (!kring_[layer] || !vring_[layer]) { err = "edp: a DFlash2 ring is missing"; return false; }
+        if (cudaMemcpyAsync(host.data(), kring_[layer], ring_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            err = "edp: the DFlash2 export copy failed";
+            return false;
+        }
+        if (!edp_add(blob, kEdpDf2Kv, static_cast<int16_t>(layer), 0, host.data(), static_cast<uint32_t>(ring_bytes), err)) return false;
+        if (cudaMemcpyAsync(host.data(), vring_[layer], ring_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            err = "edp: the DFlash2 export copy failed";
+            return false;
+        }
+        if (!edp_add(blob, kEdpDf2Kv, static_cast<int16_t>(layer), 1, host.data(), static_cast<uint32_t>(ring_bytes), err)) return false;
+        added += 2;
+    }
+    int32_t epoch = 0;
+    std::vector<int64_t> tags(static_cast<size_t>(kRing));
+    if (cudaMemcpyAsync(&epoch, d_epoch_, sizeof(epoch), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaMemcpyAsync(tags.data(), tag_, tags.size() * sizeof(int64_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+        err = "edp: the DFlash2 tag copy failed";
+        return false;
+    }
+    std::vector<uint8_t> meta(edp_df2_meta_bytes(static_cast<uint16_t>(kRing)));
+    edp_store_df2_meta(meta.data(), static_cast<uint16_t>(L_), static_cast<uint16_t>(NKV_), static_cast<uint16_t>(HD_),
+                       static_cast<uint16_t>(kRing), epoch, tags.data());
+    if (!edp_add(blob, kEdpDf2Meta, -1, 0, meta.data(), static_cast<uint32_t>(meta.size()), err)) return false;
+    ++added;
+    return true;
+}
+
+bool Q4Dflash2::edp_install(uint16_t kind, int16_t layer, uint16_t aux, const uint8_t* payload, uint32_t nbytes, cudaStream_t stream, std::string& err) {
+    if (!ready_) { err = "edp: DFlash2 is not ready"; return false; }
+    if (kind == kEdpDf2Meta) {
+        if (edp_kv_got_ != 2 * L_) { err = "edp: DFlash2 meta arrived before the rings"; return false; }
+        if (edp_meta_) { err = "edp: a second DFlash2 meta record"; return false; }
+        uint16_t layers = 0, nkv = 0, hd = 0, ring = 0;
+        int32_t epoch = 0;
+        const int64_t* tags = nullptr;
+        if (!edp_load_df2_meta(payload, nbytes, layers, nkv, hd, ring, epoch, tags, err)) return false;
+        if (layers != static_cast<uint16_t>(L_) || nkv != static_cast<uint16_t>(NKV_) || hd != static_cast<uint16_t>(HD_) || ring != static_cast<uint16_t>(kRing)) {
+            err = "edp: DFlash2 geometry does not match this pack";
+            return false;
+        }
+        if (cudaMemcpyAsync(tag_, tags, static_cast<size_t>(kRing) * sizeof(int64_t), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+            cudaMemcpyAsync(d_epoch_, &epoch, sizeof(epoch), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            err = "edp: the DFlash2 tag import failed";
+            return false;
+        }
+        edp_meta_ = true;
+        return true;
+    }
+    if (kind != kEdpDf2Kv) { err = "edp: not a DFlash2 section"; return false; }
+    const int expect_layer = edp_kv_got_ / 2;
+    const int expect_aux = edp_kv_got_ % 2;
+    if (layer != expect_layer || static_cast<int>(aux) != expect_aux || layer < 0 || layer >= L_) {
+        err = "edp: DFlash2 ring order does not match this pack";
+        return false;
+    }
+    const size_t ring_bytes = static_cast<size_t>(NKV_) * static_cast<size_t>(kRing) * static_cast<size_t>(HD_) * sizeof(float);
+    if (static_cast<size_t>(nbytes) != ring_bytes || payload == nullptr) { err = "edp: a DFlash2 ring has the wrong size"; return false; }
+    float* dst = aux == 0 ? kring_[layer] : vring_[layer];
+    if (cudaMemcpyAsync(dst, payload, ring_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+        err = "edp: the DFlash2 ring import failed";
+        return false;
+    }
+    ++edp_kv_got_;
+    return true;
+}
+
+bool Q4Dflash2::edp_install_done(std::string& err) {
+    if (!edp_meta_ || edp_kv_got_ != 2 * L_) { err = "edp: the DFlash2 rings are short"; return false; }
+    edp_ok_ = true;
+    return true;
 }
 
 bool Q4Dflash2::ingest_taps(const float* d_taps, int n, int pos0, cudaStream_t stream, std::string& err) {
@@ -1787,7 +1878,11 @@ bool Q4Dflash2::load(const std::string&, int, std::string& err) { err = kDf2HipM
 void Q4Dflash2::set_tap_style(const std::string&) {}
 bool Q4Dflash2::init(const GpuModel&, cudaStream_t, std::string& err) { err = kDf2HipMsg; return false; }
 void Q4Dflash2::destroy() {}
-void Q4Dflash2::reset(cudaStream_t) {}
+void Q4Dflash2::reset(cudaStream_t) { edp_begin(); }
+void Q4Dflash2::edp_begin() { edp_kv_got_ = 0; edp_meta_ = false; edp_ok_ = false; }
+bool Q4Dflash2::edp_append(std::vector<uint8_t>&, uint32_t&, cudaStream_t, std::string& err) { err = kDf2HipMsg; return false; }
+bool Q4Dflash2::edp_install(uint16_t, int16_t, uint16_t, const uint8_t*, uint32_t, cudaStream_t, std::string& err) { err = kDf2HipMsg; return false; }
+bool Q4Dflash2::edp_install_done(std::string& err) { err = kDf2HipMsg; return false; }
 bool Q4Dflash2::ingest_taps(const float*, int, int, cudaStream_t, std::string& err) { err = kDf2HipMsg; return false; }
 bool Q4Dflash2::draft_initial(int, int, cudaStream_t, std::string& err) { err = kDf2HipMsg; return false; }
 bool Q4Dflash2::record_round_dev(const float*, const int32_t*, const int32_t*, const int32_t*, int, cudaStream_t, std::string& err) {

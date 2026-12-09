@@ -152,8 +152,13 @@ public:
 
     // EDP (opt-in, --edp-role): copy the resident Qwen4 state to a host blob, or install one. The default forward path does not call these.
     // The blob is the cache after `pos()` tokens and before the next token is fed. first_token is stored in the header and is not run.
-    bool edp_export(std::vector<uint8_t>& blob, int first_token, std::string& err);
-    bool edp_import(const uint8_t* data, size_t n, int& pos_out, int& token_out, std::string& err);
+    // `extra`, when set, appends optional drafter sections (kinds 12..16) after the target cache and adds their count to `added`.
+    // An empty `extra` leaves the blob identical to a hand-off with no drafter. Import passes those sections to `accept` when it is set;
+    // a blob with none of them never calls `accept`.
+    using EdpAppend = std::function<bool(std::vector<uint8_t>& blob, uint32_t& added, std::string& err)>;
+    using EdpAccept = std::function<bool(uint16_t kind, int16_t layer, uint16_t aux, const uint8_t* payload, uint32_t nbytes, std::string& err)>;
+    bool edp_export(std::vector<uint8_t>& blob, int first_token, std::string& err, const EdpAppend& extra = {});
+    bool edp_import(const uint8_t* data, size_t n, int& pos_out, int& token_out, std::string& err, const EdpAccept& accept = {});
 
     // test hook: named intermediates "L<il>.<tag>" of the last forward() when opt.capture: [N][width] floats
     const std::map<std::string, std::vector<float>>& captures() const { return cap_; }

@@ -16,13 +16,14 @@ This page does not turn that option on, and it does not change it.
 | Program | `strata-q4-lite` (the native `.strata` host: Compact, Balanced, Ultra, plus the PLE GGUF that host already takes) |
 | Model | Qwen4-35B-A3B only. The worker refuses another shape (it wants 40 layers, 10 full-attention layers, 2 KV heads, head dim 256) |
 | Roles | `--edp-role prefill` reads the prompt, samples the first answer token, and stops. `--edp-role decode` will not read a prompt until a hand-off is installed |
-| Hand-off | The prompt state moves over TCP on `127.0.0.1`. The bytes are the GDN state, the attention K/V for the tokens already read, the indexer state, and the PLE history. See the layout note below |
-| Router | `strata edp serve` speaks HTTP on localhost. The body is token ids. One request at a time |
+| Hand-off | The prompt state moves over TCP on `127.0.0.1`. The bytes are the GDN state, the attention K/V for the tokens already read, the indexer state, and the PLE history. With `--mtp` or `--dflash2` the same blob also carries that drafter. See the layout note below |
+| Drafter | `--mtp <file>` or `--dflash2 <pack>` on both workers, the same file and the same `--spec` as the single engine. If both flags are set, DFlash2 is the one that runs. Temperature 0 still has to match one engine |
+| Router | `strata edp serve` speaks HTTP on localhost. The body is token ids. One request at a time. `strata edp plan` names the drafter, and refuses two workers that do not name the same one |
 
 Not wired, and left as they are:
 
 - The `strata` program that serves Unsloth GGUF Qwen4 (`qwen4exp` in the main engine). Use a single engine for that file, or [split serving](SPLIT_SERVE.md) only if you already run that program and have checked it yourself. This page does not claim that path.
-- Mac Metal, the SYCL port of the q4 mixers, MTP (`--mtp`), the Loop file, pictures, and `--parallel`.
+- Mac Metal, the SYCL port of the q4 mixers, the Loop file, pictures, `--parallel`, and a separate vision role. DFlash2 itself is CUDA-only, including under EDP.
 - A second machine, RDMA, or a fabric. The TCP frame is the v1 transport so a faster one can replace it later without a new snapshot layout.
 - Overlap: the next prompt is not read while the current answer is still being written.
 - Token text. The router does not load the tokenizer. You send ids and you get ids back.
@@ -35,7 +36,7 @@ No measurements are published here. When you run it, keep the command, the commi
 
 ## Start
 
-`strata edp serve` starts both workers and the router. Do not start those two commands yourself as well: each one is a process the router owns, and it talks to them on stdin. The flags beside `--edp-role` are the ones a single engine already uses. Put each worker on its own card with `--gpu`. Leave MTP and the Loop file off. This example is the shape of the command, not a timed recipe.
+`strata edp serve` starts both workers and the router. Do not start those two commands yourself as well: each one is a process the router owns, and it talks to them on stdin. The flags beside `--edp-role` are the ones a single engine already uses. Put each worker on its own card with `--gpu`. Leave the Loop file off. To use a drafter, add the same `--mtp` or `--dflash2` (and the same `--spec`) to both commands. This example is the shape of the command, not a timed recipe.
 
 Check the commands without starting anything:
 
@@ -81,6 +82,10 @@ After the prompt has been read, and before the first answer token is fed back in
 - every full-attention layer: the K/V prefix for the prompt tokens, in the worker's `--kv` format, plus the indexer tail, dead key, pooled keys and block position. `--kv seal4` and `--kv seal2` also copy a fixed aux (the 128-token fp16 sink, the 256-token fp16 ring, and the sealed-until counter) beside those pools. The sealed blocks themselves stay in the K/V prefix: they end on a 16-token boundary that lags the resident position, so they fit in the same per-token prefix the other formats use.
 - the PLE conv history and the last two token ids
 - the Strix Halo fast indexer cache, only when that path is on (the compact blocks and the super-block envelopes, the live prefix). A CUDA worker does not have it. Paged KV (a page table that is not the identity) is refused.
+- MTP, only when both workers were started with `--mtp`: one 72-byte record (the `--spec` K, how many positions the MTP cache holds, and the eight primed draft ids) and then that one attention layer's K/V and indexer, in the same `--kv` layout as the target. The cache covers the prompt plus the draft rows written while priming. The draft CUDA graphs are built again on the decode worker. Token ids alone are not enough: the drafter's step reads the target's residual stream, which exists only on the prefill GPU.
+- DFlash2, only when both workers were started with `--dflash2`: the drafter's fixed context rings (K and V for each of its layers), plus the slot tags and the epoch. The rings are a fixed size, not one copy per prompt token. The block-input taps are not stored; they were already folded into the rings on the prefill worker. The decode worker rebuilds the suffix index from the prompt ids, then drafts from the copied rings. It does not call reset on those rings, because reset would drop the tags.
+
+A blob with none of those drafter sections is the same layout as before. The version number stays 1. An old blob still loads on a worker that has no drafter. A worker that was started with a drafter refuses a hand-off that does not carry that drafter, and a worker without one refuses a hand-off that does.
 
 The published per-token K/V sizes in [QWEN4_35B.md](QWEN4_35B.md) are only the attention pools (10 layers). The hand-off is larger because of the GDN state, the indexer and the PLE history. At int8 the attention pools are 10,560 bytes per token. On top of that, the 30 GDN layers are 62,914,560 bytes of recurrent state (30 × 32 × 128 × 128 × 4) and 2,949,120 bytes of conv history (30 × 8192 × 3 × 4), whatever the prompt length. Seal4 pools are 5,680 bytes per token across the 10 layers, seal2 pools are 3,120, and each seal layer adds 786,448 bytes of aux. Those figures are sizes of the buffers, not a speed. The indexer pooled keys may live in the elastic KV range on a Blackwell card; the bytes of the live prefix are the same.
 
@@ -136,6 +141,24 @@ python3 tools/edp/parity_temp0.py \
 
 When the binary, the `.strata` file, and `open("/dev/nvidiactl")` all succeed, that script runs one `strata-q4-lite --serve` (no `--edp-role`) and then `strata edp serve` with prefill on `--gpu 0` and decode on `--gpu 1`, and diffs the temperature-0 ids. A mismatch is exit 1 and the logs under `build-q4lite/edp-parity/`. Launching the router by hand is the same shape as the [Start](#start) section, with `build-q4lite/strata-q4-lite` as the worker program.
 
+The same script compares a drafter when you pass it. `--mtp` and `--dflash2` go to the single engine and to both workers. Leave both off for the plain regression. Do not pass both: the engine would run DFlash2 and ignore MTP for the answer.
+
+```sh
+python3 tools/edp/parity_temp0.py \
+  --model /path/to/Qwen4-35B-A3B-Balanced.strata \
+  --ple-gguf /path/to/Qwen4-35B-A3B-PLE-Q4.gguf \
+  --kv int8 --max-tokens 8 --prompt 1,2,3,4 \
+  --mtp /path/to/Qwen4-35B-A3B-MTP.strata --spec 2
+
+python3 tools/edp/parity_temp0.py \
+  --model /path/to/Qwen4-35B-A3B-Balanced.strata \
+  --ple-gguf /path/to/Qwen4-35B-A3B-PLE-Q4.gguf \
+  --kv int8 --max-tokens 8 --prompt 1,2,3,4 \
+  --dflash2 /path/to/the-pack-the-single-engine-uses
+```
+
+No GPU run of those two was done for this change. The ids are whatever the single engine prints on that machine. They are not a number from this page.
+
 ```sh
 terminal/bin/strata edp plan \
   --prefill-cmd "build-q4lite/strata-q4-lite --serve --edp-role prefill --gpu 0 --model Qwen4-35B-A3B-Compact.strata --ple-gguf Qwen4-35B-A3B-PLE-Q4.gguf --kv int8 --max-context 32768" \
@@ -148,7 +171,8 @@ terminal/bin/strata edp plan \
 - The prefill worker forgets the prompt after the push. The decode worker can continue a prompt that extends what it holds; this router sends a fresh hand-off every call.
 - The hand-off is copied to host RAM and then over TCP. A long context needs that much free RAM on the machine, twice for a moment (the blob, and the socket buffer).
 - One section cannot be larger than 4 GiB. A Qwen4 context of about a million tokens stays under that for the pools above.
-- Pictures, MTP, DFlash2, the Loop file, and `--parallel` are refused when `--edp-role` is set. Paged KV is refused at the hand-off.
+- Pictures, the Loop file, and `--parallel` are refused when `--edp-role` is set. Paged KV is refused at the hand-off. MTP and DFlash2 are carried only when both workers are started with that drafter. A separate vision role is not part of this step.
+- The two workers must use the same MTP file or the same DFlash2 pack, the same `--kv`, and the same `--spec`. If the two cards pick different speculative widths, the decode worker stops with `ERR` instead of guessing. Host draft sources (`--lookup`) are rebuilt from the token ids on the decode worker; that path was not run on a GPU for this change.
 - Failed import clears the decode worker. The next request needs a new hand-off.
 
 ## 中文
@@ -157,7 +181,9 @@ terminal/bin/strata edp plan \
 
 EDP 在这里就是 prefill / decode 拆开：一个进程读提示，一个进程往下写。提示读完后的状态（GDN 的循环状态和卷积历史、10 层全注意力的 K/V、indexer、PLE 历史）通过本机 `127.0.0.1` 的 TCP 交给 decode。没有 RDMA，也没有跨机器。以后可以换传输，快照的格式不用改。
 
-已经接上的是 `strata-q4-lite`（Compact / Balanced / Ultra 这类 `.strata`，以及这个程序原本就要的 PLE GGUF）。没有接上的是：主程序 `strata` 上的 Unsloth GGUF、Mac Metal、SYCL 的 q4 mixer、MTP、DFlash2、Loop、图片、`--parallel`。`--kv seal4` 和 `seal2` 会多交一份固定的 sink / ring 辅助状态。分页 KV 会在交接时拒绝。主引擎里已有的 [split serving](SPLIT_SERVE.md) 是另一条路，这里没有改它，也不把它当成 Qwen4 的 EDP。
+已经接上的是 `strata-q4-lite`（Compact / Balanced / Ultra 这类 `.strata`，以及这个程序原本就要的 PLE GGUF）。两边都加上同一个 `--mtp` 或 `--dflash2`（以及同一个 `--spec`）时，投机解码也走这条交接：MTP 交的是预热好的那一层缓存和已经排出的 draft id，DFlash2 交的是固定长度的上下文环和 tag。只靠 token id 重建不了 MTP，因为 drafter 要的是 prefill 那张卡上的残差。块输入的 tap 不进快照，它们在 prefill 上已经写进环里；decode 用提示的 id 重建后缀索引。两个参数都给时，跑的是 DFlash2。没有 drafter 的快照和以前一样，版本号仍是 1。
+
+没有接上的是：主程序 `strata` 上的 Unsloth GGUF、Mac Metal、SYCL 的 q4 mixer、Loop、图片、`--parallel`、单独的视觉角色。DFlash2 本身只有 CUDA。`--kv seal4` 和 `seal2` 会多交一份固定的 sink / ring 辅助状态。分页 KV 会在交接时拒绝。主引擎里已有的 [split serving](SPLIT_SERVE.md) 是另一条路，这里没有改它，也不把它当成 Qwen4 的 EDP。
 
 两个进程都要装得下整个模型。`--kv`、模型文件要一致。decode 的上下文不能短于这条提示。`strata edp serve` 会自己拉起下面两条引擎命令，不要再手动各启动一次。
 
@@ -176,7 +202,7 @@ curl -s http://127.0.0.1:8090/v1/completions \
   -d '{"prompt":[1,2,3,4],"max_tokens":32,"temperature":0}'
 ```
 
-`temperature` 为 0 时，第一个 token 在 prefill 上取，后面的在 decode 上取，两边都是贪心，才有机会和单进程的 id 一致。温度大于 0 时，decode 自己重新抽样，后面的 id 不会和单进程逐个相同。
+`temperature` 为 0 时，第一个 token 在 prefill 上取，后面的在 decode 上取，两边都是贪心，才有机会和单进程的 id 一致。带 MTP 或 DFlash2 时也是这样：投机解码不该改变 temperature 0 的 id。温度大于 0 时，decode 自己重新抽样，后面的 id 不会和单进程逐个相同。对照命令是 `python3 tools/edp/parity_temp0.py`，不加 drafter、加 `--mtp 文件.strata`、或加 `--dflash2 pack`，三种各对一次单进程。这里没有速度数字。
 
 CUDA 13、RTX 5090（sm_120）上，`tools/edp/build_q4lite_cuda.sh` 会带上 `-DQ4LITE_BW_Q4=ON`（和 CUDA 13 的安装包一样；不设 `STRATA_NV_Q4` 时仍是原来的核）。同步之前那次检查印出的版本是 `strata-q4-lite 0.1.75.2`。`q4_edp_format_test` 通过。若容器里 `/dev/nvidiactl` 能看见但 `open` 返回 EPERM，并且没有挂上 `/dev/nvidia-caps` 和 `/proc/driver/nvidia/capabilities`，CUDA 仍然没有设备，进程里改不了。RadixArk 的 NVFP4 safetensors 目录不是这个程序要的 `.strata` 文件。权重和 GPU 都能用之后，温度 0 的对照是 `python3 tools/edp/parity_temp0.py --model 模型.strata --ple-gguf PLE.gguf --kv int8`。对不上就留下 `ERR`、commit 和两条命令。这里没有速度数字，请不要把某一次运行写成已经测过的 tok/s。
 

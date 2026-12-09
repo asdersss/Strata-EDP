@@ -16,7 +16,8 @@
 //                          pushes the snapshot (q4_edp_format.hpp) to that localhost port, then `T <id>`, `EDP_KV <bytes> <pos> <token>`, DONE, and does not decode.
 //                          A decode worker takes `EDP_PULL <host> <port>` (connects and reads the frame), replies `EDP_NEED_ARM <pos> <token>`,
 //                          then `EDP_ARM <prompt ids>` (the ids that are resident), replies `EDP_OK <pos> <token>`, and a following GEN of those ids plus
-//                          the first answer token continues in the normal decode loop. Role off never reads these lines as a hand-off.
+//                          the first answer token continues in the normal decode loop. With --mtp or --dflash2 the first answer token stays pending
+//                          (it is not fed) and the drafter continues from the primed MTP cache or the copied DFlash2 rings. Role off never reads these lines as a hand-off.
 //   errors:                ERR <text>   (a bad request line: the engine stays up; a failed forward: ERR forward: ... and exit 1)
 //
 // Only protocol lines go to stdout; everything else (the loader's reports, notes about ignored flags) goes to stderr.
@@ -422,12 +423,37 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             }
             std::vector<uint8_t> blob;
             if (!edp_tcp_recv(host, port, blob, err)) { proto("ERR EDP pull: %s", err.c_str()); continue; }
+            if (spec) spec->edp_drop();
+            if (df2_dev) df2_dev->edp_begin();
+            bool saw_prime = false, saw_df2 = false;
+            const bool df2_active = df2_run && df2_dev;
+            Q4Engine::EdpAccept accept = [&](uint16_t kind, int16_t layer, uint16_t aux, const uint8_t* payload, uint32_t nbytes, std::string& e) {
+                if (df2_active && (kind == kEdpDf2Kv || kind == kEdpDf2Meta)) {
+                    saw_df2 = true;
+                    return df2_dev->edp_install(kind, layer, aux, payload, nbytes, E.stream(), e);
+                }
+                if (spec && !df2_active && kind == kEdpMtpPrime) {
+                    if (saw_prime) { e = "edp: a second MTP prime record"; return false; }
+                    if (!spec->edp_take_prime(payload, nbytes, e)) return false;
+                    saw_prime = true;
+                    return spec->edp_begin_kv(e);
+                }
+                if (spec && !df2_active && saw_prime && (kind == kEdpMtpKv || kind == kEdpMtpIx))
+                    return spec->edp_kv(kind, layer, aux, payload, nbytes, e);
+                e = "edp: this worker was not started with the drafter these sections belong to";
+                return false;
+            };
             int got_pos = 0, got_token = -1;
-            if (!E.edp_import(blob.data(), blob.size(), got_pos, got_token, err)) {
+            if (!E.edp_import(blob.data(), blob.size(), got_pos, got_token, err, accept) ||
+                (saw_prime && !spec->edp_kv_done(err)) ||
+                (saw_df2 && !df2_dev->edp_install_done(err))) {
                 proto("ERR EDP import: %s", err.c_str());
                 tok.clear();
                 fed = 0;
                 edp_armed = false;
+                if (spec) spec->edp_drop();
+                if (df2_dev) df2_dev->edp_begin();
+                E.reset();
                 continue;
             }
             tok.clear();
@@ -519,6 +545,21 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         if (spec) spec->resume_at(start);   // keeps the drafter only when it covers exactly the resident positions
         tok.assign(q.ids.begin(), q.ids.end());
         if (start > 0) proto("RESUME %d", start);
+        // A drafter on the decode worker must see the engine still at the prompt. The first answer token stays pending, as it does on one engine.
+        const bool edp_spec = cfg.edp_role == 2 && ((df2_run && df2_dev) || spec != nullptr);
+        if (edp_spec) {
+            const bool shape = T0 == start + 1 && edp_token >= 0 && q.ids[static_cast<size_t>(start)] == edp_token;
+            const bool have = (df2_run && df2_dev) ? df2_dev->edp_installed() : spec->edp_has_prime();
+            if (!shape || !have) {
+                proto("ERR EDP: %s", !shape ? "a drafter needs the armed prompt plus the handed-over first token"
+                                            : (df2_run && df2_dev) ? "this hand-off has no DFlash2 rings for the loaded pack"
+                                                                   : "this hand-off has no MTP cache for the loaded drafter");
+                tok.resize(static_cast<size_t>(start));
+                fed = start;
+                continue;
+            }
+        }
+        const int prefill_end = edp_spec ? start : T0;
 
         // ---- prefill, in chunks
         const double t0 = mm_req ? t_pic0 : now_s();   // the prompt time of a picture request includes encoding the pictures
@@ -531,7 +572,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         bool cancelled = false;
         int last_off = 0, last_n = 0;   // the last prefill chunk: the drafter's rows need it once the first token is known
         lg.clear();
-        while (done < T0) {
+        while (done < prefill_end) {
             const int n = std::min(cfg.chunk, T0 - done);
             const bool last = done + n >= T0;
             if (!last) E.hint_next(q.ids.data() + done + n, std::min(cfg.chunk, T0 - done - n));   // the engine gathers the next chunk's PLE rows while the GPU runs this one
@@ -596,12 +637,30 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 proto("DONE 0 %d %.1f 0.0 nonfinite 0 0 %d 0 0", T0, prompt_ms, start);
                 continue;
             }
+            Q4Engine::EdpAppend extra;
+            if (token >= 0 && df2_run && df2_dev) {
+                extra = [&](std::vector<uint8_t>& out, uint32_t& added, std::string& e) {
+                    return df2_dev->edp_append(out, added, E.stream(), e);
+                };
+            } else if (token >= 0 && spec) {
+                if (last_n < 1 || !spec->start(q.ids.data() + last_off, last_n, last_off, token, err)) {
+                    proto("ERR mtp: %s", last_n < 1 ? "the prompt chunk for the drafter is missing" : err.c_str());
+                    tok.clear();
+                    fed = 0;
+                    E.reset();
+                    if (spec) spec->reset();
+                    return 1;
+                }
+                extra = [&](std::vector<uint8_t>& out, uint32_t& added, std::string& e) { return spec->edp_append(out, added, e); };
+            }
             std::vector<uint8_t> blob;
-            if (!E.edp_export(blob, token, err) || !edp_tcp_send(q.edp_host, q.edp_port, blob, err)) {
+            if (!E.edp_export(blob, token, err, extra) || !edp_tcp_send(q.edp_host, q.edp_port, blob, err)) {
                 proto("ERR EDP push: %s", err.c_str());
                 tok.clear();
                 fed = 0;
                 E.reset();
+                if (spec) spec->reset();
+                if (df2_dev) df2_dev->reset(E.stream());
                 continue;
             }
             const int at = E.pos();
@@ -610,6 +669,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             tok.clear();
             fed = 0;
             E.reset();   // the next prompt is read from the start; the decode worker holds this one
+            if (spec) spec->reset();
+            if (df2_dev) df2_dev->reset(E.stream());
             proto("STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=0 prefill_tps=%.1f", (T0 - start) / std::max(1e-9, prompt_ms / 1000.0));
             proto("DONE %d %d %.1f 0.0 %s 0 0 %d 0 0", made, T0, prompt_ms, finish, start);
             continue;
@@ -622,6 +683,124 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         bool have_stats = false;
         const char* finish = "length";
         const double t1 = now_s();
+        if (edp_spec) {
+            // The anchor is already in tok and was emitted by the prefill worker. Do not sample it again, and do not feed it before the drafter runs.
+            bool need_plain = false;
+            auto on_stop = [&]() -> bool {
+                if (in.stop.load()) { finish = "cancel"; return true; }
+                return false;
+            };
+            if (df2_run && df2_dev) {
+                const bool sampled = q.temperature > 0.0f || q.has_penalty();
+                Q4Dflash2Runner::Stats df2_st;
+                if (!sampled && E.window_ok(cfg.df2_tree_n)) {
+                    std::vector<int> df2_out;
+                    auto on_tok = [&](int dt) -> bool {
+                        tok.push_back(dt);
+                        ++made;
+                        proto("T %d", dt);
+                        if (is_eos(dt)) { finish = "stop"; return false; }
+                        if (in.stop.load()) { finish = "cancel"; return false; }
+                        return true;
+                    };
+                    if (!df2_run->decode_greedy(E, *df2_dev, edp_token, limit + 1, cfg.eos, cfg.df2_tree_n, cfg.draft_conf,
+                                                df2_out, df2_st, err, on_tok, on_stop, &need_plain)) {
+                        proto("ERR dflash2: %s", err.c_str());
+                        return 1;
+                    }
+                    spec_offered += static_cast<long>(df2_st.rounds) * std::max(1, cfg.df2_tree_n - 1);
+                    spec_accepted += std::max<long>(0, static_cast<long>(df2_out.size()) - 1 - df2_st.rounds);
+                } else {
+                    SpecSampling sp;
+                    sp.temperature = q.temperature; sp.top_p = q.top_p; sp.min_p = q.min_p; sp.top_k = q.top_k; sp.seed = q.seed;
+                    sp.pen_repeat = q.pen_repeat; sp.pen_freq = q.pen_freq; sp.pen_present = q.pen_present; sp.pen_last_n = q.pen_last_n; sp.pen_from = q.pen_from;
+                    auto on_tok_sampled = [&](int dt) -> bool {
+                        proto("T %d", dt);
+                        if (is_eos(dt)) { finish = "stop"; return false; }
+                        if (in.stop.load()) { finish = "cancel"; return false; }
+                        return true;
+                    };
+                    const int s_n = std::max(2, std::min(8, cfg.df2_tree_n));
+                    if (!df2_run->decode_sampled(E, *df2_dev, tok, made, limit, sp, rng, s_n, cfg.draft_conf,
+                                                 on_tok_sampled, on_stop, df2_st, need_plain, err)) {
+                        proto("ERR dflash2: %s", err.c_str());
+                        return 1;
+                    }
+                    spec_offered += static_cast<long>(df2_st.rounds) * std::max(1, s_n - 1);
+                    spec_accepted += std::max<long>(0, static_cast<long>(df2_st.tokens) - df2_st.rounds);
+                }
+            } else {
+                SpecSampling sp;
+                sp.temperature = q.temperature; sp.top_p = q.top_p; sp.min_p = q.min_p; sp.top_k = q.top_k; sp.seed = q.seed;
+                sp.pen_repeat = q.pen_repeat; sp.pen_freq = q.pen_freq; sp.pen_present = q.pen_present; sp.pen_last_n = q.pen_last_n; sp.pen_from = q.pen_from;
+                SpecDecoder::DecodeEnd end = SpecDecoder::DecodeEnd::Done;
+                have_stats = true;
+                if (!spec->arm_edp(err) ||
+                    !spec->decode(tok, made, limit, sp, rng,
+                                  [&](int t) {
+                                      proto("T %d", t);
+                                      if (is_eos(t)) { finish = "stop"; return false; }
+                                      if (in.stop.load()) { finish = "cancel"; return false; }
+                                      return true;
+                                  },
+                                  [&]() { if (in.stop.load()) { finish = "cancel"; return true; } return false; }, &sstats, end, err)) {
+                    proto("ERR mtp: %s", err.c_str());
+                    return 1;
+                }
+                for (int j = 0; j < 8; ++j) { spec_offered += sstats.tried[j]; spec_accepted += sstats.accepted[j]; }
+                spec_offered += sstats.ext_drafted; spec_accepted += sstats.ext_accepted;
+                need_plain = end == SpecDecoder::DecodeEnd::NeedPlain;
+            }
+            fed = E.pos();
+            if (need_plain && made < limit && std::string(finish) == "length") {
+                dev_tok = -1;
+                const int pos0 = E.pos();
+                if (!E.forward(&tok.back(), 1, 1, dev_pick ? nullptr : &lg, err, dev_pick ? &dev_tok : nullptr)) {
+                    proto("ERR forward: %s", err.c_str());
+                    return 1;
+                }
+                if (df2_dev && df2_run) {
+                    if (!df2_dev->ingest_taps(E.taps_dev(), 1, pos0, E.stream(), err)) {
+                        proto("ERR dflash2: %s", err.c_str());
+                        return 1;
+                    }
+                    df2_run->ingest_suffix_host(&tok.back(), 1, E.stream());
+                }
+                fed = E.pos();
+                while (made < limit && std::string(finish) == "length") {
+                    int next = -1;
+                    if (dev_pick) {
+                        if (dev_tok < 0 || dev_tok >= V || !E.last_argmax_finite()) { finish = "nonfinite"; break; }
+                        next = dev_tok;
+                    } else {
+                        if (lg.size() < static_cast<size_t>(V) || !finite_row(lg.data(), V)) { finish = "nonfinite"; break; }
+                        apply_penalties(lg.data(), V, q, tok, cnt);
+                        next = pick(lg.data(), V, q, rng);
+                    }
+                    tok.push_back(next);
+                    ++made;
+                    proto("T %d", next);
+                    if (is_eos(next)) { finish = "stop"; break; }
+                    if (in.stop.load()) { finish = "cancel"; break; }
+                    if (made >= limit) break;
+                    dev_tok = -1;
+                    const int plain_pos = E.pos();
+                    if (!E.forward(&next, 1, 1, dev_pick ? nullptr : &lg, err, dev_pick ? &dev_tok : nullptr)) {
+                        proto("ERR forward: %s", err.c_str());
+                        return 1;
+                    }
+                    if (df2_dev && df2_run) {
+                        if (!df2_dev->ingest_taps(E.taps_dev(), 1, plain_pos, E.stream(), err)) {
+                            proto("ERR dflash2: %s", err.c_str());
+                            return 1;
+                        }
+                        df2_run->ingest_suffix_host(&next, 1, E.stream());
+                    }
+                    fed = E.pos();
+                }
+            }
+            goto report_done;
+        }
         while (made < limit) {
             int next = -1;
             if (dev_pick) {
@@ -737,6 +916,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             }
             fed = E.pos();
         }
+    report_done:
         const double decode_ms = (now_s() - t1) * 1000.0;
         if (std::string(finish) == "nonfinite") {
             tok.clear();

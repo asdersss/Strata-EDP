@@ -17,16 +17,24 @@ not the single engine's sequence.
 
 from __future__ import annotations
 
+import sys
+if sys.platform == "win32":
+    # CPython 3.12's WMI helper (_wmi, behind platform.system() / uname()) takes an access violation in a worker thread when WMI refuses the
+    # account (0x80041003) and the caller has already gone (DIAG-WINHOST-0216). Without _wmi, platform uses the registry and the environment.
+    sys.modules["_wmi"] = None
+
 import json
-import select
+import os
+import queue
 import shlex
 import socket
 import subprocess
-import sys
 import threading
 import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from strata_control.childenv import quiet_crash_env
 
 from serve.edp_format import KV_ID, EdpError, unpack
 from serve.edp_wire import accept_blob, listen_localhost, send_blob
@@ -589,14 +597,29 @@ class WorkerPool:
 class SubprocessEngine(LineEngine):
     def __init__(self, argv: list[str]):
         # bufsize=0: a buffered read(4096) waits for 4096 bytes or EOF, so a short READY line never returns.
-        self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        # A reader thread, not select: on Windows select can watch sockets only, and a pipe raises.
+        env = quiet_crash_env(dict(os.environ))
+        self.proc = subprocess.Popen(
+            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, env=env)
         self._buf = b""
+        self._chunks: queue.Queue[bytes | None] = queue.Queue()
+        self._out = threading.Thread(target=self._read_stdout, daemon=True)
         self._err = threading.Thread(target=self._drain_stderr, daemon=True)
+        self._out.start()
         self._err.start()
         super().__init__(self._send, self._readline, self._close)
 
     def alive(self) -> bool:
         return self.proc.poll() is None
+
+    def _read_stdout(self) -> None:
+        assert self.proc.stdout is not None
+        while True:
+            chunk = self.proc.stdout.read(4096)
+            if not chunk:
+                self._chunks.put(None)
+                return
+            self._chunks.put(chunk)
 
     def _drain_stderr(self) -> None:
         assert self.proc.stderr is not None
@@ -613,13 +636,16 @@ class SubprocessEngine(LineEngine):
         self.proc.stdin.flush()
 
     def _readline(self, timeout: float) -> str | None:
-        assert self.proc.stdout is not None
+        deadline = time.monotonic() + timeout
         while b"\n" not in self._buf:
-            ready, _, _ = select.select([self.proc.stdout], [], [], timeout)
-            if not ready:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise RouterError("the worker did not answer in time")
-            chunk = self.proc.stdout.read(4096)
-            if not chunk:
+            try:
+                chunk = self._chunks.get(timeout=remaining)
+            except queue.Empty:
+                raise RouterError("the worker did not answer in time")
+            if chunk is None:
                 return None
             self._buf += chunk
         line, self._buf = self._buf.split(b"\n", 1)

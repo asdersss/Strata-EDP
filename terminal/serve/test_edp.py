@@ -399,7 +399,7 @@ class Lane:
     """One fake worker. The lines match strata-q4-lite --edp-role, including MTP and DFlash2 sections."""
 
     def __init__(self, role, index, hold=None, entered=None, wave=None, wave_need=0, wave_event=None,
-                 wave_lock=None, die_on=0, err_once=False, release=None):
+                 wave_lock=None, die_on=0, err_once=False, release=None, during=None):
         self.role = role
         self.index = index
         self.hold = hold
@@ -411,6 +411,8 @@ class Lane:
         self.die_on = die_on
         self.err_once = err_once
         self.release = release
+        self.during = during
+        self.during_hit = False
         self.seen = []
         self.imported = []
         self.finished = 0
@@ -475,6 +477,8 @@ class Lane:
     def _handle(self, line):
         if self.role == "prefill" and line.startswith("GEN "):
             started = time.monotonic()
+            if self.during is not None and self.during.is_set():
+                self.during_hit = True
             if self.entered is not None:
                 self.entered.set()
             self._note_wave()
@@ -664,7 +668,8 @@ class Pool(unittest.TestCase):
     def test_a_prefill_runs_while_another_request_is_decoding(self):
         release = threading.Event()
         entered = threading.Event()
-        prefills = [Lane("prefill", i) for i in range(2)]
+        during = threading.Event()
+        prefills = [Lane("prefill", i, during=during) for i in range(2)]
         decode = Lane("decode", 0, entered=entered, release=release)
         router = _router(prefills, [decode], queue_timeout=5)
         httpd = _http(router)
@@ -679,6 +684,7 @@ class Pool(unittest.TestCase):
         first = threading.Thread(target=run, args=("a", [2, 2, 2]))
         first.start()
         self.assertTrue(entered.wait(5), "decode did not start")
+        during.set()
         second = threading.Thread(target=run, args=("b", [5, 6, 7, 8]))
         second.start()
         deadline = time.monotonic() + 5
@@ -696,11 +702,7 @@ class Pool(unittest.TestCase):
             ids = got[name]["choices"][0]["token_ids"]
             self.assertEqual(ids[0], sum(prompt) * 100 + got[name]["edp"]["prefill_worker"])
             self.assertEqual(ids[1], ids[0])
-        overlaps = [
-            pspan for plane in prefills for pspan in plane.spans
-            if pspan[0] < decode.spans[0][1] and decode.spans[0][0] < pspan[1]
-        ]
-        self.assertTrue(overlaps, "no prefill interval overlapped the decode")
+        self.assertTrue(any(lane.during_hit for lane in prefills), "no prefill ran while decode was held")
         httpd.shutdown()
         router.close()
 

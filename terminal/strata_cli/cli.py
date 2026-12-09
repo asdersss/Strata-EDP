@@ -98,7 +98,7 @@ def parser() -> argparse.ArgumentParser:
         edp_item.add_argument("--api-key", default="", help="optional bearer token for the HTTP API")
         edp_item.add_argument("--eos", default="248046,248044", help="token ids that end an answer, comma-separated")
         edp_item.add_argument("--ready-timeout", type=float, default=1800, help="seconds to wait for each worker to print READY")
-        edp_item.add_argument("--kv", default="", help="optional check: fp16, int8, fp8, k8v4 or q4_0, must match the hand-off")
+        edp_item.add_argument("--kv", default="", help="optional check: fp16, int8, fp8, k8v4, q4_0, seal4 or seal2, must match the hand-off")
 
     profile = sp.add_parser("profile", help="edit saved serving overrides outside setup's run config")
     profile_sp = profile.add_subparsers(dest="profile_command", required=True)
@@ -1077,6 +1077,17 @@ def _serve(a: argparse.Namespace) -> int:
         raise
     if a.plan:
         return _success({"plan": plan}, machine=a.output == "json")
+    # (#7418) `serve` starts the server in this process, not through the runtime start that points a run config's paths at the current Control / engine folder
+    # after an update removed the old one: llama-swap and every other `strata serve --profile` start failed with FileNotFoundError until one `strata launch`.
+    from strata_control import cfg_paths
+    notes, problems = cfg_paths.repair([plan["source_config"], *cfg_paths.saved_configs()])
+    if notes and not a.quiet:
+        for note in notes:
+            print(note, file=sys.stderr if a.output == "jsonl" else sys.stdout, flush=True)
+    own = Path(plan["source_config"]).name + ":"
+    for problem in problems:
+        if problem.startswith(own):
+            return _serve_error(a, problem, 6)
     from serve.server import main as server_main
     if os.name not in ("posix", "nt"):
         return _serve_foreground(server_main, args, plan, output=a.output, quiet=a.quiet)

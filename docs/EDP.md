@@ -77,11 +77,12 @@ A request of one token never calls the decode worker. An end-of-text id (`248046
 
 After the prompt has been read, and before the first answer token is fed back in:
 
-- every GatedDeltaNet layer: the recurrent state and the conv history (fixed size, not one copy per token)
-- every full-attention layer: the K/V prefix for the prompt tokens, in the worker's `--kv` format, plus the indexer tail, dead key, pooled keys and block position
+- every GatedDeltaNet layer: the recurrent state and the conv history (fixed size, not one copy per token). The recurrent state is fp32. The bf16 form is the Strix Halo fast path with two or more slots, and `--edp-role` refuses `--parallel`, so that form is not in the blob.
+- every full-attention layer: the K/V prefix for the prompt tokens, in the worker's `--kv` format, plus the indexer tail, dead key, pooled keys and block position. `--kv seal4` and `--kv seal2` also copy a fixed aux (the 128-token fp16 sink, the 256-token fp16 ring, and the sealed-until counter) beside those pools. The sealed blocks themselves stay in the K/V prefix: they end on a 16-token boundary that lags the resident position, so they fit in the same per-token prefix the other formats use.
 - the PLE conv history and the last two token ids
+- the Strix Halo fast indexer cache, only when that path is on (the compact blocks and the super-block envelopes, the live prefix). A CUDA worker does not have it. Paged KV (a page table that is not the identity) is refused.
 
-The published per-token K/V sizes in [QWEN4_35B.md](QWEN4_35B.md) are only the attention pools (10 layers). The hand-off is larger because of the GDN state, the indexer and the PLE history. At int8 the attention pools are 10,560 bytes per token. On top of that, the 30 GDN layers are 62,914,560 bytes of recurrent state (30 × 32 × 128 × 128 × 4) and 2,949,120 bytes of conv history (30 × 8192 × 3 × 4), whatever the prompt length. Those figures are sizes of the buffers, not a speed.
+The published per-token K/V sizes in [QWEN4_35B.md](QWEN4_35B.md) are only the attention pools (10 layers). The hand-off is larger because of the GDN state, the indexer and the PLE history. At int8 the attention pools are 10,560 bytes per token. On top of that, the 30 GDN layers are 62,914,560 bytes of recurrent state (30 × 32 × 128 × 128 × 4) and 2,949,120 bytes of conv history (30 × 8192 × 3 × 4), whatever the prompt length. Seal4 pools are 5,680 bytes per token across the 10 layers, seal2 pools are 3,120, and each seal layer adds 786,448 bytes of aux. Those figures are sizes of the buffers, not a speed. The indexer pooled keys may live in the elastic KV range on a Blackwell card; the bytes of the live prefix are the same.
 
 The decode worker checks the model tag `Q4A3`, the layer count, `--kv`, the GDN and PLE sizes, and each section. A mismatch is `ERR` and the worker drops the resident state.
 
@@ -112,11 +113,12 @@ That configure is the q4lite project, not the main `engine/` CMake that builds `
 ```sh
 cmake -G Ninja -S engine/src/q4lite -B build-q4lite -DCMAKE_BUILD_TYPE=Release \
   -DQ4LITE_CUDA_ARCH=120 -DQ4LITE_VENDORED_ZSTD=ON \
-  -DCMAKE_CXX_FLAGS=-DSTRATA_GGUF_MAIN_DISABLED=1
+  -DCMAKE_CXX_FLAGS=-DSTRATA_GGUF_MAIN_DISABLED=1 \
+  -DQ4LITE_BW_Q4=ON
 cmake --build build-q4lite --target strata-q4-lite q4_edp_format_test -j 24
 ```
 
-`q4_edp_format_test` prints `q4_edp_format_test ok`. `strata-q4-lite --version` prints `strata-q4-lite 0.1.75.2`. The router is the checkout's `terminal/bin/strata` (Python 3.10+ on `PATH`).
+`-DQ4LITE_BW_Q4=ON` is what the CUDA 13 package passes (`tools/packaging/build_cuda_linux.sh`). It compiles the NVIDIA paths in. They stay off until `STRATA_NV_Q4=1` or `STRATA_BW_Q4=1`. The earlier check on this host, before the upstream sync, printed `strata-q4-lite 0.1.75.2`. After the sync the version is the one in `engine/CMakeLists.txt`. `q4_edp_format_test` prints `q4_edp_format_test ok`. The router is the checkout's `terminal/bin/strata` (Python 3.10+ on `PATH`).
 
 What this host could not run, and the commands that record it:
 
@@ -146,7 +148,7 @@ terminal/bin/strata edp plan \
 - The prefill worker forgets the prompt after the push. The decode worker can continue a prompt that extends what it holds; this router sends a fresh hand-off every call.
 - The hand-off is copied to host RAM and then over TCP. A long context needs that much free RAM on the machine, twice for a moment (the blob, and the socket buffer).
 - One section cannot be larger than 4 GiB. A Qwen4 context of about a million tokens stays under that for the pools above.
-- Pictures, MTP, the Loop file, and `--parallel` are refused when `--edp-role` is set.
+- Pictures, MTP, DFlash2, the Loop file, and `--parallel` are refused when `--edp-role` is set. Paged KV is refused at the hand-off.
 - Failed import clears the decode worker. The next request needs a new hand-off.
 
 ## 中文
@@ -155,7 +157,7 @@ terminal/bin/strata edp plan \
 
 EDP 在这里就是 prefill / decode 拆开：一个进程读提示，一个进程往下写。提示读完后的状态（GDN 的循环状态和卷积历史、10 层全注意力的 K/V、indexer、PLE 历史）通过本机 `127.0.0.1` 的 TCP 交给 decode。没有 RDMA，也没有跨机器。以后可以换传输，快照的格式不用改。
 
-已经接上的是 `strata-q4-lite`（Compact / Balanced / Ultra 这类 `.strata`，以及这个程序原本就要的 PLE GGUF）。没有接上的是：主程序 `strata` 上的 Unsloth GGUF、Mac Metal、SYCL 的 q4 mixer、MTP、Loop、图片、`--parallel`。主引擎里已有的 [split serving](SPLIT_SERVE.md) 是另一条路，这里没有改它，也不把它当成 Qwen4 的 EDP。
+已经接上的是 `strata-q4-lite`（Compact / Balanced / Ultra 这类 `.strata`，以及这个程序原本就要的 PLE GGUF）。没有接上的是：主程序 `strata` 上的 Unsloth GGUF、Mac Metal、SYCL 的 q4 mixer、MTP、DFlash2、Loop、图片、`--parallel`。`--kv seal4` 和 `seal2` 会多交一份固定的 sink / ring 辅助状态。分页 KV 会在交接时拒绝。主引擎里已有的 [split serving](SPLIT_SERVE.md) 是另一条路，这里没有改它，也不把它当成 Qwen4 的 EDP。
 
 两个进程都要装得下整个模型。`--kv`、模型文件要一致。decode 的上下文不能短于这条提示。`strata edp serve` 会自己拉起下面两条引擎命令，不要再手动各启动一次。
 
@@ -176,6 +178,6 @@ curl -s http://127.0.0.1:8090/v1/completions \
 
 `temperature` 为 0 时，第一个 token 在 prefill 上取，后面的在 decode 上取，两边都是贪心，才有机会和单进程的 id 一致。温度大于 0 时，decode 自己重新抽样，后面的 id 不会和单进程逐个相同。
 
-CUDA 13、RTX 5090（sm_120）上，`tools/edp/build_q4lite_cuda.sh` 能编出 `build-q4lite/strata-q4-lite`，`q4_edp_format_test` 通过。若容器里 `/dev/nvidiactl` 能看见但 `open` 返回 EPERM，并且没有挂上 `/dev/nvidia-caps` 和 `/proc/driver/nvidia/capabilities`，CUDA 仍然没有设备，进程里改不了。RadixArk 的 NVFP4 safetensors 目录不是这个程序要的 `.strata` 文件。权重和 GPU 都能用之后，温度 0 的对照是 `python3 tools/edp/parity_temp0.py --model 模型.strata --ple-gguf PLE.gguf --kv int8`。对不上就留下 `ERR`、commit 和两条命令。这里没有速度数字，请不要把某一次运行写成已经测过的 tok/s。
+CUDA 13、RTX 5090（sm_120）上，`tools/edp/build_q4lite_cuda.sh` 会带上 `-DQ4LITE_BW_Q4=ON`（和 CUDA 13 的安装包一样；不设 `STRATA_NV_Q4` 时仍是原来的核）。同步之前那次检查印出的版本是 `strata-q4-lite 0.1.75.2`。`q4_edp_format_test` 通过。若容器里 `/dev/nvidiactl` 能看见但 `open` 返回 EPERM，并且没有挂上 `/dev/nvidia-caps` 和 `/proc/driver/nvidia/capabilities`，CUDA 仍然没有设备，进程里改不了。RadixArk 的 NVFP4 safetensors 目录不是这个程序要的 `.strata` 文件。权重和 GPU 都能用之后，温度 0 的对照是 `python3 tools/edp/parity_temp0.py --model 模型.strata --ple-gguf PLE.gguf --kv int8`。对不上就留下 `ERR`、commit 和两条命令。这里没有速度数字，请不要把某一次运行写成已经测过的 tok/s。
 
 注意力 K/V 的每 token 字节数仍以 [QWEN4_35B.md](QWEN4_35B.md) 为准（int8 为每 token 10560 字节，10 层合计）。30 层 GDN 另有 62,914,560 字节循环状态和 2,949,120 字节卷积历史，与提示长度无关，再加上 indexer 和 PLE。这是缓冲区大小，不是速度。

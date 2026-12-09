@@ -463,7 +463,7 @@ def main(args) -> int:
     kv = None
     if getattr(args, "kv", ""):
         if args.kv not in KV_ID:
-            sys.stderr.write("edp: --kv must be fp16, int8, fp8, k8v4 or q4_0\n")
+            sys.stderr.write("edp: --kv must be fp16, int8, fp8, k8v4, q4_0, seal4 or seal2\n")
             return 2
         kv = KV_ID[args.kv]
     prefill = SubprocessEngine(described["prefill_cmd"])

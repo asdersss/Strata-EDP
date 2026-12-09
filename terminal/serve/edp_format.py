@@ -23,9 +23,20 @@ KIND_IX_DEAD = 5
 KIND_IX_POOLED = 6
 KIND_IX_BLOCK = 7
 KIND_PLE_HIST = 8
+KIND_SEAL_AUX = 9
+KIND_IX_I8 = 10
+KIND_IX_ENV = 11
 
-KV_NAME = {0: "fp16", 1: "int8", 2: "fp8", 3: "k8v4", 4: "q4_0"}
+KV_NAME = {0: "fp16", 1: "int8", 2: "fp8", 3: "k8v4", 4: "q4_0", 5: "seal4", 6: "seal2"}
 KV_ID = {name: num for num, name in KV_NAME.items()}
+
+# q4_qsa_two_pass.cuh, locked by static_assert in q4_attn.cu
+_IX_I8_BLOCK = 132
+_IX_ENV_BLOCK = 260
+_IX_SB_BLOCKS = 16
+_SEAL_BLOCK_TOKS = 16
+_SEAL4_BLOCK = 1136
+_SEAL2_BLOCK = 624
 
 
 class EdpError(ValueError):
@@ -146,6 +157,40 @@ def q4_bytes_per_head(head_dim: int = HEAD_DIM) -> int:
     return (head_dim // 32) * 18
 
 
+def _al16(n: int) -> int:
+    return (n + 15) & ~15
+
+
+def seal_block_bytes(kv_format: int) -> int:
+    if kv_format == 5:
+        return _SEAL4_BLOCK
+    if kv_format == 6:
+        return _SEAL2_BLOCK
+    raise EdpError(f"kv format {kv_format} is not seal")
+
+
+def seal_per_cell(kv_format: int, n_kv: int = N_KV, head_dim: int = HEAD_DIM) -> int:
+    """Bytes of one token in one SealKV pool (K or V). sealkv_per_cell_bytes."""
+    if head_dim % 128 != 0:
+        raise EdpError("head dim is not a multiple of 128")
+    return n_kv * (head_dim // 128) * (seal_block_bytes(kv_format) // _SEAL_BLOCK_TOKS)
+
+
+def seal_aux_bytes(n_kv: int = N_KV, head_dim: int = HEAD_DIM) -> int:
+    """Fixed sink + ring + sealed_until. sealkv_aux_bytes. Not part of the per-token figure."""
+    sink = _al16(128 * n_kv * head_dim * 2)
+    ring = _al16(256 * n_kv * head_dim * 2)
+    return 2 * sink + 2 * ring + 16
+
+
+def halo_ix_live(pos: int, group: int = IX_GROUP) -> tuple[int, int]:
+    """Live fast-indexer bytes (blocks, envelopes). Both are 0 until a group is complete. attn_halo_ix_live."""
+    g = group if group > 0 else 1
+    blocks = pos // g if pos > 0 else 0
+    n_sb = 0 if blocks == 0 else ((blocks - 1) // _IX_SB_BLOCKS) + 1
+    return blocks * _IX_I8_BLOCK, n_sb * _IX_ENV_BLOCK
+
+
 def kv_bytes_per_cell(kv_format: int, n_kv: int = N_KV, head_dim: int = HEAD_DIM) -> int:
     """Bytes of one token in one attention layer, every KV pool of that format added together."""
     scale = n_kv * (head_dim // 64) * 2
@@ -158,6 +203,8 @@ def kv_bytes_per_cell(kv_format: int, n_kv: int = N_KV, head_dim: int = HEAD_DIM
         return q4 * 2
     if kv_format == 3:
         return n_kv * head_dim + scale + q4
+    if kv_format in (5, 6):
+        return seal_per_cell(kv_format, n_kv, head_dim) * 2
     raise EdpError(f"unknown kv format {kv_format}")
 
 
@@ -173,11 +220,12 @@ def ple_hist_bytes() -> int:
     return HC * HIDDEN * (PLE_CONV_K - 1) * NGRAM * 4
 
 
-def section_plan(pos: int, kv_format: int, n_full_layers: int | None = None) -> list[tuple]:
+def section_plan(pos: int, kv_format: int, n_full_layers: int | None = None, halo_ix: bool = False) -> list[tuple]:
     """(kind, layer, aux, nbytes) for a Qwen4-35B-A3B hand-off of `pos` resident tokens.
 
     Payloads are not built. The engine copies these sizes from the live device buffers
     (q4_mixers_fn.cu edp_spans); this list is the contract a GPU-free test can check.
+    halo_ix is the Strix Halo fast indexer cache. It is off on the CUDA path.
     """
     if pos < 0:
         raise EdpError("pos is negative")
@@ -189,18 +237,25 @@ def section_plan(pos: int, kv_format: int, n_full_layers: int | None = None) -> 
     tail = (IX_GROUP - 1) * IX_DIM * 4
     dead = IX_DIM * 4
     pooled = (pos // IX_GROUP + 1) * IX_DIM * 4
+    aux = seal_aux_bytes() if kv_format in (5, 6) else 0
+    i8_n, env_n = halo_ix_live(pos) if halo_ix else (0, 0)
     out = []
     for il in range(N_LAYERS):
         if il not in layers:
             out.append((KIND_GDN_S, il, 0, gdn_s))
             out.append((KIND_GDN_HIST, il, 0, gdn_h))
             continue
-        for aux, each in enumerate(per):
-            out.append((KIND_ATTN_KV, il, aux, each * pos))
+        for pool_i, each in enumerate(per):
+            out.append((KIND_ATTN_KV, il, pool_i, each * pos))
+        if aux:
+            out.append((KIND_SEAL_AUX, il, 0, aux))
         out.append((KIND_IX_TAIL, il, 0, tail))
         out.append((KIND_IX_DEAD, il, 0, dead))
         out.append((KIND_IX_POOLED, il, 0, pooled))
         out.append((KIND_IX_BLOCK, il, 0, 4))
+        if halo_ix:
+            out.append((KIND_IX_I8, il, 0, i8_n))
+            out.append((KIND_IX_ENV, il, 0, env_n))
     out.append((KIND_PLE_HIST, -1, 0, ple_hist_bytes()))
     return out
 
@@ -220,6 +275,9 @@ def _pool_per_cell(kv_format: int) -> tuple[int, ...]:
         return (q4, q4)
     if kv_format == 3:
         return (n_kv * hd, scale, q4)
+    if kv_format in (5, 6):
+        cell = seal_per_cell(kv_format, n_kv, hd)
+        return (cell, cell)
     raise EdpError(f"unknown kv format {kv_format}")
 
 

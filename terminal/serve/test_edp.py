@@ -62,7 +62,20 @@ class Format(unittest.TestCase):
         self.assertEqual(fmt.attention_kv_bytes(1, 2), 10560)   # fp8, same pool sizes
         self.assertEqual(fmt.attention_kv_bytes(1, 3), 8160)    # k8v4
         self.assertEqual(fmt.attention_kv_bytes(1, 4), 5760)    # q4_0
+        self.assertEqual(fmt.attention_kv_bytes(1, 5), 5680)    # seal4, 10 layers, pools only
+        self.assertEqual(fmt.attention_kv_bytes(1, 6), 3120)    # seal2
         self.assertEqual(fmt.attention_kv_bytes(1000, 1), 10560 * 1000)
+        self.assertEqual(fmt.seal_aux_bytes(), 786448)
+        seal = fmt.section_plan(4, 5)
+        self.assertEqual(sum(s[3] for s in seal if s[0] == fmt.KIND_SEAL_AUX), 786448 * 10)
+        self.assertEqual(seal[-1][0], fmt.KIND_PLE_HIST)
+        self.assertNotIn(fmt.KIND_IX_I8, [s[0] for s in fmt.section_plan(8, 1)])
+        halo = fmt.section_plan(8, 1, halo_ix=True)
+        i8 = [s for s in halo if s[0] == fmt.KIND_IX_I8]
+        env = [s for s in halo if s[0] == fmt.KIND_IX_ENV]
+        self.assertEqual(len(i8), 10)
+        self.assertEqual(i8[0][3], 2 * 132)    # 8 tokens, two complete groups
+        self.assertEqual(env[0][3], 260)
         state, hist = fmt.gdn_bytes()
         self.assertEqual(state, 32 * 128 * 128 * 4)
         self.assertEqual(hist, 8192 * 3 * 4)

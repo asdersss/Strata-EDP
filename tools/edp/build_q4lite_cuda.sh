@@ -37,11 +37,20 @@ case "$arch:$cudafull" in
     ;;
 esac
 
+# CUDA 13 packages pass -DQ4LITE_BW_Q4=ON (tools/packaging/build_cuda_linux.sh). That compiles the
+# NVIDIA paths in. They stay off until STRATA_NV_Q4=1 or STRATA_BW_Q4=1, so a start with neither
+# switch is the stock engine. CUDA 12 packages do not pass the flag.
+q4bw=""
+case "$cudafull" in
+  13.*) q4bw="-DQ4LITE_BW_Q4=ON" ;;
+esac
+
 cd "$repo"
 cmake -G Ninja -S engine/src/q4lite -B "$build" -DCMAKE_BUILD_TYPE=Release \
   "-DQ4LITE_CUDA_ARCH=$arch" \
   -DQ4LITE_VENDORED_ZSTD=ON \
-  -DCMAKE_CXX_FLAGS=-DSTRATA_GGUF_MAIN_DISABLED=1
+  -DCMAKE_CXX_FLAGS=-DSTRATA_GGUF_MAIN_DISABLED=1 \
+  $q4bw
 cmake --build "$build" --target strata-q4-lite q4_edp_format_test -j "$jobs"
 
 "$build/q4_edp_format_test"

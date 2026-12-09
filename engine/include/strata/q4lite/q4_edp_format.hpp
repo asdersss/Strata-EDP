@@ -26,7 +26,12 @@
 // Each section, tightly packed after the header:
 //   kind u16, layer i16, aux u16, pad u16 = 0, nbytes u32, payload[nbytes]
 // Kinds: 1 GDN S, 2 GDN conv history, 3 attention KV pool (aux = pool index), 4 indexer tail,
-//        5 indexer dead key, 6 indexer pooled keys (the live prefix), 7 indexer block position, 8 PLE history (layer -1).
+//        5 indexer dead key, 6 indexer pooled keys (the live prefix), 7 indexer block position, 8 PLE history (layer -1),
+//        9 SealKV aux (sink + ring + sealed_until; one per attention layer, only --kv seal4 or seal2),
+//        10 Strix Halo fast-indexer blocks (live prefix), 11 their super-block envelopes.
+// GDN S is fp32, or bf16 when the engine itself stores the recurrent state that way. The header's gdn_s_bytes is that size.
+// Seal KV pools are still kind 3. Their byte count is per_cell * pos, which covers the sealed blocks (those end on a
+// 16-token boundary that lags the resident position). Kind 9 is the fixed aux beside those pools.
 // The last 4 bytes are the IEEE CRC-32 (the zlib polynomial) of every byte before them.
 #pragma once
 
@@ -53,6 +58,9 @@ inline constexpr uint16_t kEdpIxDead = 5;
 inline constexpr uint16_t kEdpIxPooled = 6;
 inline constexpr uint16_t kEdpIxBlock = 7;
 inline constexpr uint16_t kEdpPleHist = 8;
+inline constexpr uint16_t kEdpSealAux = 9;
+inline constexpr uint16_t kEdpIxI8 = 10;
+inline constexpr uint16_t kEdpIxEnv = 11;
 
 struct EdpInfo {
     uint32_t flags = 0;

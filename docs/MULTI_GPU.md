@@ -3,6 +3,10 @@
 This page is for people with two or more graphics cards of the same make in one PC. A layer split puts one model on
 several cards. NVIDIA is described here; AMD limits and measurements are in [AMD_HIP.md](AMD_HIP.md).
 
+The flags on this page belong to the main `strata` engine (`--layer-split auto`, or a list of first layers such as `18`).
+`strata-q4-lite` does not use them. Its EDP prefill has a different flag, `--layer-split 0,1` or `--layer-split 0,1:20`,
+documented in [EDP.md](EDP.md). Decode in that setup stays on one card.
+
 > **On this page:** [Using it](#using-it) · [Main, Helper, Off](#main-helper-off) · [How the split works](#how-the-split-works) ·
 > [Tuning options](#tuning-options) · [Pipeline windows](#pipeline-windows) · [Two models on two cards](#two-models-on-two-cards) ·
 > [Limits](#limits) · [History](#history--older-measurements)

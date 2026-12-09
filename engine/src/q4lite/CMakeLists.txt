@@ -225,3 +225,8 @@ add_test(NAME q4_mtp_q4math_test COMMAND q4_mtp_q4math_test)
 add_executable(q4_edp_format_test ${engine_root}/tests/q4lite/q4_edp_format_test.cpp)
 target_include_directories(q4_edp_format_test PRIVATE ${engine_root}/include)
 add_test(NAME q4_edp_format_test COMMAND q4_edp_format_test)
+
+# --layer-split parsing and the order of a two-stage EDP gather. Header only, no GPU.
+add_executable(q4_layer_split_test ${engine_root}/tests/q4lite/q4_layer_split_test.cpp)
+target_include_directories(q4_layer_split_test PRIVATE ${engine_root}/include)
+add_test(NAME q4_layer_split_test COMMAND q4_layer_split_test)

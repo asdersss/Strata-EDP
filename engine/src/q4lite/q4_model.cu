@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <unordered_map>
 
 namespace strata::q4lite {
 
@@ -124,29 +125,34 @@ struct LoaderImpl {
         const Q4Cfg& c = m.cfg;
         const int D = c.D;
         const std::string lm = "model.language_model.";
-        if (!mat("lm_head.weight", c.V, D, m.head)) return false;
-        if (opt.embed_on_host) {
-            const TensorInfo* t = find(lm + "embed_tokens.weight");
-            if (!t) return false;
-            if (!dry) {
-                void* hp = nullptr;
-                cudaError_t e = cudaMallocHost(&hp, static_cast<size_t>(t->bytes));
-                if (e != cudaSuccess) { err = cuda_err(e, "cudaMallocHost (embed_tokens)"); return false; }
-                m.h_embed_buf_ = static_cast<uint8_t*>(hp);
-                if (!f.read_tensor(*t, 1, hp, err)) return false;
-                m.h_embed = m.h_embed_buf_;
+        // Defaults (load_head, load_embed, every layer) take the same calls in the same order as before.
+        // A layer split turns the head off on the earlier card and skips the layers the other card owns.
+        if (opt.load_head && !mat("lm_head.weight", c.V, D, m.head)) return false;
+        if (opt.load_embed) {
+            if (opt.embed_on_host) {
+                const TensorInfo* t = find(lm + "embed_tokens.weight");
+                if (!t) return false;
+                if (!dry) {
+                    void* hp = nullptr;
+                    cudaError_t e = cudaMallocHost(&hp, static_cast<size_t>(t->bytes));
+                    if (e != cudaSuccess) { err = cuda_err(e, "cudaMallocHost (embed_tokens)"); return false; }
+                    m.h_embed_buf_ = static_cast<uint8_t*>(hp);
+                    if (!f.read_tensor(*t, 1, hp, err)) return false;
+                    m.h_embed = m.h_embed_buf_;
+                }
+                m.embed.code = 8; m.embed.rows = c.V; m.embed.cols = D;
+            } else if (!mat(lm + "embed_tokens.weight", c.V, D, m.embed)) {
+                return false;
             }
-            m.embed.code = 8; m.embed.rows = c.V; m.embed.cols = D;
-        } else if (!mat(lm + "embed_tokens.weight", c.V, D, m.embed)) {
-            return false;
+            if (m.embed.code != 8) { err = "embed_tokens is not S8_K"; return false; }
         }
-        if (m.embed.code != 8) { err = "embed_tokens is not S8_K"; return false; }
-        if (!hc(lm + "hyper_connection_mixer", m.mixer, false)) return false;
+        if (opt.load_head && !hc(lm + "hyper_connection_mixer", m.mixer, false)) return false;
         m.layers.assign(c.n_layers, Layer{});
         for (int il = 0; il < c.n_layers; ++il) {
             Layer& L = m.layers[il];
             const std::string p = lm + "layers." + std::to_string(il);
             L.is_full = c.is_full[il] != 0;
+            if (opt.layer_hi >= 0 && (il < opt.layer_lo || il >= opt.layer_hi)) continue;
             if (!hc(p + ".attn_hyper_connection", L.hc_attn, true) || !hc(p + ".mlp_hyper_connection", L.hc_mlp, true)) return false;
             if (L.is_full) {
                 AttnLayer& a = L.attn;
@@ -201,7 +207,27 @@ struct LoaderImpl {
     }
 };
 
-std::unordered_set<const uint8_t*>& s8f_skip() { static std::unordered_set<const uint8_t*> s; return s; }
+namespace {
+struct S8fSkip {
+    bool per_device = false;   // stays false until a partial layer load asks for a card of its own
+    int device = 0;
+    std::unordered_set<const uint8_t*> one;
+    std::unordered_map<int, std::unordered_set<const uint8_t*>> many;
+};
+S8fSkip& s8f_state() { static S8fSkip s; return s; }
+}  // namespace
+
+std::unordered_set<const uint8_t*>& s8f_skip() {
+    S8fSkip& s = s8f_state();
+    if (!s.per_device) return s.one;
+    return s.many[s.device];
+}
+
+void s8f_skip_use_device(int device) {
+    S8fSkip& s = s8f_state();
+    s.per_device = true;
+    s.device = device;
+}
 
 bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     release();
@@ -264,6 +290,8 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
         if (e != cudaSuccess) { err = cuda_err(e, "expert tables"); cudaFreeHost(st); return false; }
         d_slab_ptrs = slab_tab_;
     }
+    const bool partial_layers = opt.layer_hi >= 0 && (opt.layer_lo > 0 || opt.layer_hi < cfg.n_layers);
+    if (partial_layers) s8f_skip_use_device(device_);   // two cards can reuse a virtual address; one set would hide a matrix on the other card
     const bool bw_s8f = bw::s8f_on(device_);
     // STRATA_HALO_Q4 fast form: S8_K gdn.qkv and gdn.z (Ultra) run on gemv_s8f instead of 1-warp gemv_sk (EXACT mode and switch-off keep s8f_skip unchanged)
     const bool halo_s8f_gdn = halo_q4_fast(device_) && halo_q4_env_sub("STRATA_HALO_Q4_S8F_GDN", true);

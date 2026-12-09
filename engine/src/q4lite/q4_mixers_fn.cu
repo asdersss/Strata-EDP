@@ -51,6 +51,9 @@ public:
         // the owner's Loop (opt.loop_passes >= 2): the core layers get T - 1 extra state slots, slot = il + pass * n_layers (set_pass picks the pass)
         T_ = std::max(1, opt.loop_passes);
         nl_ = nl;
+        layer_lo_ = std::max(0, opt.layer_lo);
+        layer_hi_ = opt.layer_hi < 0 ? nl : std::min(nl, opt.layer_hi);
+        if (layer_hi_ < layer_lo_) layer_hi_ = layer_lo_;
         pass_ = 0;
         // --parallel: S_ batch slots, each with its own GDN / conv / KV state (state index = il + pass * nl + slot * nl * T_); the Loop runs with one slot
         S_ = T_ > 1 ? 1 : std::max(1, std::min(opt.slots, maxn_));
@@ -61,7 +64,8 @@ public:
         use_gdn_bf16_ = (S_ >= 2) && gdn_bf16_enabled();
         use_radix_ = use_halo_ && halo_q4_env_sub("STRATA_HALO_Q4_PAGED_KV", true) && S_ >= 2 && opt.kv_elastic == nullptr;
         int n_g = 0, n_a = 0;
-        for (int il = 0; il < nl; ++il) (c.is_full[il] ? n_a : n_g)++;
+        for (int il = 0; il < nl; ++il)
+            if (il >= layer_lo_ && il < layer_hi_) (c.is_full[il] ? n_a : n_g)++;
         int kv_fmt = opt.kv_format;
         if (halo_q4_fast(opt.device) && S_ >= 2 && opt.kv_elastic == nullptr) {
             kv_fmt = StrixRadixPagedArena::pick_kv_format_for_budget(as_, n_a, S_, max_ctx_, kv_fmt, opt.device);
@@ -158,6 +162,7 @@ public:
         };
         int n_attn_radix0 = 0;
         for (int il = 0; il < nl; ++il) {
+            if (il < layer_lo_ || il >= layer_hi_) continue;   // a layer split allocates state only for the layers this card runs
             if (!c.is_full[il]) {
                 G& g = gdn_[il];
                 assign_gdn_s(g.st);
@@ -292,7 +297,8 @@ public:
         // warm-up of the graph-capturable decode kernels (lazy attributes / statics must not first run inside a stream capture)
         {
             int first = -1;
-            for (int il = 0; il < nl && first < 0; ++il) if (c.is_full[il]) first = il;
+            for (int il = 0; il < nl && first < 0; ++il)
+                if (c.is_full[il] && il >= layer_lo_ && il < layer_hi_) first = il;
             if (first >= 0) {
                 cudaMemset(pj_q_, 0, (size_t) 2 * c.q_dim() * 4); cudaMemset(pj_k_, 0, (size_t) c.kv_dim() * 4); cudaMemset(pj_v_, 0, (size_t) c.kv_dim() * 4);
                 cudaMemset(pj_ix_, 0, (size_t) as_.ix_width() * 4);
@@ -307,7 +313,8 @@ public:
                 }
                 // the window kernels (n = 2..4, 8, 12, 16), eagerly once: verify + commit of one GDN and one attention layer
                 int gfirst = -1;
-                for (int il = 0; il < nl && gfirst < 0; ++il) if (!c.is_full[il]) gfirst = il;
+                for (int il = 0; il < nl && gfirst < 0; ++il)
+                    if (!c.is_full[il] && il >= layer_lo_ && il < layer_hi_) gfirst = il;
                 const int32_t one = 1;
                 cudaMemcpy(gsc_.keep, &one, 4, cudaMemcpyHostToDevice);
                 cudaMemset(pj_qkv_, 0, (size_t) max_ver_n_ * c.conv_dim() * 4);
@@ -1048,6 +1055,7 @@ public:
         const bool seal = attn_kv_format() == kKvSeal4 || attn_kv_format() == kKvSeal2;
         const size_t seal_aux = seal ? sealkv_aux_bytes(as_.nkv, as_.hd) : 0;
         for (int il = 0; il < nl_; ++il) {
+            if (il < layer_lo_ || il >= layer_hi_) continue;
             if (!c.is_full[static_cast<size_t>(il)]) {
                 G& g = gdn_[static_cast<size_t>(il)];
                 void* s_ptr = gdn_bf16 ? static_cast<void*>(g.st.S_bf16) : static_cast<void*>(g.st.S);
@@ -1140,6 +1148,7 @@ private:
     std::vector<int> pending_n_;
     std::vector<KvElastic*> kes_;   // one per batch slot (slot 0: opt.kv_elastic)
     int pass_ = 0, T_ = 1, nl_ = 40;
+    int layer_lo_ = 0, layer_hi_ = 40;   // this card's layers; the default range is every layer
     int S_ = 1, slot_ = 0, base_ = 0;   // batch slots, the current slot, its first state index
     int KW_ = 0;                          // worker streams for the per-slot recurrences of a batched step (0: run them on the caller's stream)
     std::vector<cudaStream_t> wst_;

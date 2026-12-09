@@ -409,19 +409,35 @@ def check_drafter(prefills: list[list[str]], decodes: list[list[str]]) -> str:
     return kinds[0][0]
 
 
+def _gpu_ids(argv: list[str]) -> list[str]:
+    """Cards this worker names. `--gpu` is one card. `--layer-split 0,1` or `0,1:20` is both cards of one prefill."""
+    found: list[str] = []
+    gpu = _flag(argv, "--gpu")
+    if gpu is not None:
+        found.append(gpu)
+    split = _flag(argv, "--layer-split")
+    if split:
+        for part in split.split(":", 1)[0].split(","):
+            part = part.strip()
+            if part and part not in found:
+                found.append(part)
+    return found
+
+
 def gpu_warnings(prefills: list[list[str]], decodes: list[list[str]]) -> list[str]:
     seen: dict[str, list[str]] = {}
     labelled = [("prefill", i, argv) for i, argv in enumerate(prefills)]
     labelled += [("decode", i, argv) for i, argv in enumerate(decodes)]
     for role, index, argv in labelled:
-        gpu = _flag(argv, "--gpu")
-        if gpu is None:
-            continue
-        seen.setdefault(gpu, []).append(f"{role} {index}")
+        for gpu in _gpu_ids(argv):
+            seen.setdefault(gpu, []).append(f"{role} {index}")
     notes = []
     for gpu, names in seen.items():
         if len(names) > 1:
-            notes.append(f"--gpu {gpu} is on more than one worker ({', '.join(names)}). Each worker loads the whole model and needs its own card")
+            notes.append(
+                f"gpu {gpu} is on more than one worker ({', '.join(names)}). "
+                "Each worker needs its own card, and --layer-split already uses every card it names"
+            )
     return notes
 
 
@@ -457,7 +473,7 @@ def plan(prefill_cmd, decode_cmd, host: str, port: int, queue_timeout: float = 6
         "pairing": "any prefill worker to any decode worker",
         "drafter": drafter,
         "wired": _wired(drafter, len(prefill_argv), len(decode_argv)),
-        "not_wired": "the strata qwen4exp GGUF binary, Metal, SYCL, Loop, pictures, parallel slots, a separate vision role, one worker spread across cards",
+        "not_wired": "the strata qwen4exp GGUF binary, Metal, SYCL, Loop, pictures, parallel slots, a separate vision role, the router splitting one worker across cards",
     }
     warnings = gpu_warnings(prefill_argv, decode_argv)
     if warnings:

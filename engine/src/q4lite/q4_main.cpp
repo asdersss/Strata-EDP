@@ -13,6 +13,7 @@
 // Options: --kv fp16|int8|fp8|k8v4|q4_0 (fp16) --max-tokens N (256) --max-ctx N (8192) --device N --top K (256) --capture-dir DIR --version
 #include "strata/ling32/ling32_json.hpp"
 #include "strata/q4lite/q4_file.hpp"
+#include "strata/q4lite/q4_layer_split.hpp"
 
 #include "q4_engine.hpp"
 #include "q4_bw.hpp"
@@ -50,6 +51,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <numeric>
 #include <sstream>
 #include <string>
@@ -119,6 +121,7 @@ struct Opts {
     int usage_swaps = 64;               // --usage-swaps N: swaps per round of the runtime expert usage tracking (0 = off)
     std::string usage_profile = "auto"; // --usage-profile PATH|auto|off: the per-user profile of the experts the runs really used (auto: STRATA_HOME/q4lite-usage/<model file>.bin)
     long long ram_budget_mib = -1;      // --ram-budget-mib N: pinned RAM the expert tier may hold; the coldest experts beyond it are read from the model file (the SSD tier). -1 auto: physical RAM less --ram-reserve-mib (2 GiB); 0: no limit
+    LayerSplit split;                   // --layer-split A,B[:CUT]: one prefill across two cards. Off unless the flag is present.
 };
 
 // flags the app / Control pass that this build does not use yet: value = how many arguments follow (Q4-APP's table ENGINE_FILE_FLAGS and the generic server flags)
@@ -174,6 +177,10 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--chunk") { o.max_tokens = std::atoi(next()); o.chunk_set = true; }
         else if (a == "--max-context") o.max_ctx = std::atoi(next());
         else if (a == "--gpu") o.device = std::atoi(next());
+        else if (a == "--layer-split") {
+            std::string perr;
+            if (!parse_layer_split(next(), o.split, perr)) { std::fprintf(stderr, "%s\n", perr.c_str()); return false; }
+        }
         else if (a == "--eos") o.eos_csv = next();
         else if (a == "--vram-budget") o.vram_budget_gb = std::atof(next());
         else if (a == "--expert-frac") o.expert_frac = std::atof(next());
@@ -405,11 +412,21 @@ int main(int argc, char** argv) {
         // CUDA prefill chunk by card size (0.2.27): a bigger chunk is much faster (16K prompt, int8 path: 256 -> 1024 tokens = 4830 -> 6995 tok/s on a 4090, 925 -> 1223 on a 3060) but its buffers come out of the
         // experts' VRAM: on a 12 GB RTX 3060 chunk 1024 keeps 82 % of the experts resident (decode 62.4 -> 53.4 tok/s), 512 keeps 95 %.  So: >= 20 GiB cards 1024, 14..20 GiB 512, smaller cards 256.
         // The device probe runs even when --chunk was given, so a container that can see the nodes but cannot open them says so before the load.
-        cudaError_t set_dev = cudaSetDevice(o.device);
+        int chunk_dev = o.device;
+        if (o.split.on) {   // the chunk has to fit the smaller card; the model itself loads on the later card below
+            size_t fr = 0, t0b = 0, t1b = 0;
+            const bool ok0 = cudaSetDevice(o.split.dev0) == cudaSuccess && cudaMemGetInfo(&fr, &t0b) == cudaSuccess;
+            const bool ok1 = cudaSetDevice(o.split.dev1) == cudaSuccess && cudaMemGetInfo(&fr, &t1b) == cudaSuccess;
+            cudaGetLastError();
+            if (ok0 && ok1 && t0b != t1b) chunk_dev = t1b < t0b ? o.split.dev1 : o.split.dev0;
+            else if (ok0 && (o.device == o.split.dev0 || o.device == o.split.dev1)) chunk_dev = o.device;
+            else if (ok0) chunk_dev = o.split.dev0;
+        }
+        cudaError_t set_dev = cudaSetDevice(chunk_dev);
         if (set_dev != cudaSuccess) {
             std::fprintf(stderr,
                 "strata-q4-lite: note: CUDA device %d is not usable (%s). If /dev/nvidia* is present, open() is being refused; this process is not allowed to use the GPU (device policy, or /dev/nvidia-caps was not mounted).\n",
-                o.device, cudaGetErrorString(set_dev));
+                chunk_dev, cudaGetErrorString(set_dev));
             cudaGetLastError();
         } else if (!o.chunk_set) {
             size_t fr = 0, tot = 0;
@@ -460,6 +477,26 @@ int main(int argc, char** argv) {
     }
     if (want_df2 && o.draft_fallback == "none" && !o.mtp.empty()) {
         o.mtp.clear();
+    }
+    if (o.split.on) {
+        const int nlay = f.cfg().n_layers;
+        if (o.split.cut < 0) o.split.cut = nlay / 2;
+        if (nlay != 40 || o.split.cut < 1 || o.split.cut >= nlay) {
+            std::fprintf(stderr, "q4-lite: --layer-split in this version is Qwen4-35B-A3B (40 layers). CUT is the first layer of the second card (1..39, default 20)\n");
+            return 1;
+        }
+        if (o.edp_role == 2) { std::fprintf(stderr, "q4-lite: --layer-split is a prefill. Decode stays on one card (omit the flag on the decode worker)\n"); return 1; }
+        if (o.parallel > 1) { std::fprintf(stderr, "q4-lite: --layer-split does not run with --parallel\n"); return 1; }
+        if (o.loop_passes >= 2 || !o.loop_file.empty()) { std::fprintf(stderr, "q4-lite: --layer-split does not run with the Loop file\n"); return 1; }
+        if (!o.vision.empty()) { std::fprintf(stderr, "q4-lite: --layer-split does not run with pictures\n"); return 1; }
+        if (!o.bench_win.empty()) { std::fprintf(stderr, "q4-lite: --layer-split does not run a verify window\n"); return 1; }
+        if ((!o.mtp.empty() || want_df2) && !(o.serve && o.edp_role == 1)) {
+            std::fprintf(stderr, "q4-lite: --layer-split carries MTP or DFlash2 only with --serve --edp-role prefill (a verify window is not split)\n");
+            return 1;
+        }
+        o.device = o.split.dev1;   // logits, the head, MTP and DFlash2 live on the later card
+        std::fprintf(stderr, "q4-lite: layer-split gpu %d layers [0, %d), gpu %d layers [%d, %d). The hop is the residual h (hc*D floats per token) and the PLE conv history, through pinned host memory. Each card loads only its own layers. Decode stays one card. The elastic expert tier stays off.\n",
+                     o.split.dev0, o.split.cut, o.split.dev1, o.split.cut, nlay);
     }
     if (!o.mtp.empty()) {   // CUDA and HIP
         // The drafter's scratch + KV, its weights and experts, the verify-window graphs and the engine's prefill workspace are allocated AFTER the experts took the card, so they come out of the VRAM reserve,
@@ -550,15 +587,24 @@ int main(int argc, char** argv) {
 
     // ---- staged load: the trunk, then the engine's own buffers (KV, state, scratch), then the experts into what is left of the card (the hottest ones in a VRAM pool,
     // the rest in pinned host memory read in place by the kernels), then the packed S8 copies if everything still fits (q4_tier.hpp)
+    // A layer split keeps the earlier card in model_lo / eng_lo. They outlive `eng` so the hop pointer stays valid through --serve.
+    std::unique_ptr<GpuModel> model_lo;
+    std::unique_ptr<Q4Engine> eng_lo;
     GpuModel model;
     LoadOptions lo;
     lo.device = o.device;
     lo.load_experts = false;
+    if (o.split.on) {
+        lo.layer_lo = o.split.cut;
+        lo.layer_hi = f.cfg().n_layers;
+        lo.load_embed = true;
+        lo.load_head = true;
+    }
     uint64_t free0 = 0, total0 = 0;
     cudaSetDevice(o.device);
     bool integrated = false;
     free0 = q4_free_device_bytes(o.device, &total0, &integrated);
-    const int el_mode = o.elastic >= 0 ? o.elastic : ((!integrated && strata::core::vmm_available()) ? 1 : 0);   // auto: the elastic tier wherever the driver can map virtual memory
+    const int el_mode = o.split.on ? 0 : (o.elastic >= 0 ? o.elastic : ((!integrated && strata::core::vmm_available()) ? 1 : 0));   // auto: the elastic tier wherever the driver can map virtual memory. A layer split keeps the classic pool so each card loads only its layers.
     void* ballast = nullptr;   // --vram-cap-mib: the card looks like N MiB (everything below sees the real free memory)
     if (o.vram_cap_mib > 0 && free0 > (static_cast<uint64_t>(o.vram_cap_mib) << 20)) {
         const uint64_t hold = free0 - (static_cast<uint64_t>(o.vram_cap_mib) << 20);
@@ -615,6 +661,10 @@ int main(int argc, char** argv) {
         eo.allow_wide_win = (slots_asked <= 1) && !wf_ec && (free0 > static_cast<uint64_t>(wf_b) + (1536ull << 20));
     }
     eo.profile = o.profile || std::getenv("STRATA_Q4_PROFILE") != nullptr;
+    if (o.split.on) {
+        eo.layer_lo = o.split.cut;
+        eo.layer_hi = f.cfg().n_layers;
+    }
     KvElastic kv_el;
     if (el_mode) { eo.kv_elastic = &kv_el; eo.kv_init_cells = (slots_asked > 1 && !o.kv_init_set) ? std::min(o.kv_init_cells, 1024) : o.kv_init_cells; }   // --parallel: 1024 cells per slot at start, the pools grow with each slot's context
     std::vector<std::unique_ptr<KvElastic>> kv_els;   // --parallel with elastic KV: one KvElastic per extra slot (its own virtual pools)
@@ -680,6 +730,11 @@ int main(int argc, char** argv) {
         plan.vram_budget = freeb > reserve ? freeb - reserve : 0;
         if (o.vram_budget_gb >= 0.0) plan.vram_budget = static_cast<uint64_t>(o.vram_budget_gb * 1073741824.0);
         plan.vram_frac = o.expert_frac;
+        if (o.split.on) {
+            plan.layer_lo = o.split.cut;
+            plan.layer_hi = model.cfg.n_layers;
+            std::printf("layer-split gpu %d layers [%d, %d):\n", o.device, o.split.cut, model.cfg.n_layers);
+        }
         std::string how = "expert id order";
         if (o.expert_order != "id" && !expert_hot_order(f, plan.order, how)) { std::fprintf(stderr, "expert order: %s\n", how.c_str()); return 1; }
         if (!model.load_experts(f, plan, err)) { std::fprintf(stderr, "load experts: %s\n", err.c_str()); return 1; }
@@ -690,12 +745,60 @@ int main(int argc, char** argv) {
         std::printf("%s, packed S8 copies %.2f GiB%s\n", model.report().c_str(), model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
     }
 
+    if (o.split.on) {
+        model_lo = std::make_unique<GpuModel>();
+        eng_lo = std::make_unique<Q4Engine>();
+        LoadOptions lo0 = lo;
+        lo0.device = o.split.dev0;
+        lo0.layer_lo = 0;
+        lo0.layer_hi = o.split.cut;
+        lo0.load_embed = true;
+        lo0.load_head = false;
+        lo0.load_experts = false;
+        if (cudaSetDevice(lo0.device) != cudaSuccess) { std::fprintf(stderr, "layer-split: cudaSetDevice %d failed\n", lo0.device); return 1; }
+        if (!model_lo->load(f, lo0, err)) { std::fprintf(stderr, "load (gpu %d): %s\n", lo0.device, err.c_str()); return 1; }
+        EngineOptions eo0 = eo;
+        eo0.device = lo0.device;
+        eo0.layer_lo = 0;
+        eo0.layer_hi = o.split.cut;
+        eo0.logits_rows = 1;
+        eo0.warm_df2_windows = false;
+        eo0.allow_wide_win = false;
+        eo0.kv_elastic = nullptr;
+        eo0.kv_elastic_more.clear();
+        eo0.slots = 1;
+        eo0.loop_passes = 0;
+        eo0.loop_file.clear();
+        if (!eng_lo->init(*model_lo, eo0, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine (gpu %d): %s\n", lo0.device, err.c_str()); return 1; }
+        const uint64_t freeb = q4_free_device_bytes(lo0.device);
+        const uint64_t reserve = o.vram_reserve_mb * (1ull << 20);
+        ExpertPlan plan0;
+        plan0.layer_lo = 0;
+        plan0.layer_hi = o.split.cut;
+        plan0.vram_budget = freeb > reserve ? freeb - reserve : 0;
+        if (o.vram_budget_gb >= 0.0) plan0.vram_budget = static_cast<uint64_t>(o.vram_budget_gb * 1073741824.0);
+        plan0.vram_frac = o.expert_frac;
+        std::string how0 = "expert id order";
+        if (o.expert_order != "id" && !expert_hot_order(f, plan0.order, how0)) { std::fprintf(stderr, "expert order: %s\n", how0.c_str()); return 1; }
+        if (!model_lo->load_experts(f, plan0, err)) { std::fprintf(stderr, "load experts (gpu %d): %s\n", lo0.device, err.c_str()); return 1; }
+        std::printf("layer-split gpu %d layers [0, %d):\n", lo0.device, o.split.cut);
+        std::printf("experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), ranked by %s; card free before %.2f GiB\n", model_lo->experts_vram, model_lo->expert_vram_bytes / 1073741824.0,
+                    model_lo->experts_host, model_lo->expert_host_bytes / 1073741824.0, how0.c_str(), freeb / 1073741824.0);
+        if (!std::getenv("STRATA_Q4_NO_PACK") && !(halo && !halo_pack) && model_lo->experts_host == 0 && !model_lo->build_packed_s8(reserve, err)) { std::fprintf(stderr, "pack (gpu %d): %s\n", lo0.device, err.c_str()); return 1; }
+        if (!model_lo->build_bw_vhead(reserve, err)) { std::fprintf(stderr, "bw vhead (gpu %d): %s\n", lo0.device, err.c_str()); return 1; }
+        std::printf("%s, packed S8 copies %.2f GiB%s\n", model_lo->report().c_str(), model_lo->packed_bytes / 1073741824.0, model_lo->h_embed ? ", embed_tokens on the host" : "");
+        if (!eng.set_prev_stage(eng_lo.get(), err)) { std::fprintf(stderr, "layer-split: %s\n", err.c_str()); return 1; }
+        if (cudaSetDevice(o.device) != cudaSuccess) { std::fprintf(stderr, "layer-split: cudaSetDevice %d failed\n", o.device); return 1; }
+        s8f_skip_use_device(o.device);   // the earlier card's load left the skip-set on that card; MTP and the head run here
+    }
+
     // ---- the PLE (engram) table: RAM before the drive.  The experts took their share of the RAM budget first (they are read hundreds of times a token, the table 16 rows); when the table fits what is
     // left it is locked in RAM, otherwise its rows are read from the drive (4 KiB direct reads with a row cache).
     if (!o.ple.empty() && o.ple_io != "direct") {
         const uint64_t phys = strata::platform::total_physical_memory();
         const uint64_t cap = o.ram_budget_mib > 0 ? static_cast<uint64_t>(o.ram_budget_mib) << 20 : auto_ram_budget(phys);
-        const uint64_t pinned = el_mode == 1 ? el_experts.pinned_bytes() : model.expert_host_bytes;
+        uint64_t pinned = el_mode == 1 ? el_experts.pinned_bytes() : model.expert_host_bytes;
+        if (model_lo) pinned += model_lo->expert_host_bytes;
         const uint64_t room = cap > pinned ? cap - pinned : 0;
         const uint64_t need = ple.table_bytes();
         const bool halo_mmap_ple = halo != 0 && o.ple_io == "auto" &&
@@ -776,6 +879,13 @@ int main(int argc, char** argv) {
             err.clear();
         } else {
             std::printf("%s (tree_n=%d, draft_conf=%.2f)\n", df2.report().c_str(), eff_df2_tree_n, eff_draft_conf);
+            if (eng_lo) {
+                if (cudaSetDevice(o.split.dev0) != cudaSuccess || !eng_lo->enable_taps(df2.capture_layers(model.cfg.n_layers), err)) {
+                    std::fprintf(stderr, "layer-split DFlash2 taps: %s\n", err.c_str());
+                    return 1;
+                }
+                if (cudaSetDevice(o.device) != cudaSuccess) { std::fprintf(stderr, "layer-split: cudaSetDevice %d failed\n", o.device); return 1; }
+            }
         }
     }
     if (!o.bench_win.empty()) {   // --bench-window N1,N2,..  [--reps R]: the cost of a graph verify window of N tokens (the greedy continuation of the first prompt, all accepted), in ms per window
@@ -844,16 +954,24 @@ int main(int argc, char** argv) {
         sc.chunk = o.max_tokens;
         sc.layers = model.cfg.n_layers;
         sc.vocab = V;
-        sc.vram_ranks = model.experts_vram / std::max(1, model.cfg.n_layers);   // per layer on average (Mode A: all 256)
-        sc.host_ranks = model.experts_host / std::max(1, model.cfg.n_layers);
-        sc.tier = model.experts_host ? "B" : "A";
+        int ev = model.experts_vram, eh = model.experts_host;
+        uint64_t ebytes = model.expert_bytes, hbytes = model.expert_host_bytes;
+        if (model_lo) { ev += model_lo->experts_vram; eh += model_lo->experts_host; ebytes += model_lo->expert_bytes; hbytes += model_lo->expert_host_bytes; }
+        sc.vram_ranks = ev / std::max(1, model.cfg.n_layers);   // per layer on average (Mode A: all 256). A layer split sums both cards.
+        sc.host_ranks = eh / std::max(1, model.cfg.n_layers);
+        sc.tier = eh ? "B" : "A";   // B when either card left an expert in pinned host memory
         {   // expected expert bytes the kernels read from pinned host memory per decoded token: top_k experts x layers x (host share) x mean slab
-            const double share = model.expert_bytes ? static_cast<double>(model.expert_host_bytes) / static_cast<double>(model.expert_bytes) : 0.0;
-            const double mean_slab = model.expert_bytes ? static_cast<double>(model.expert_bytes) / (static_cast<double>(model.cfg.n_layers) * model.cfg.n_exp) : 0.0;
+            const double share = ebytes ? static_cast<double>(hbytes) / static_cast<double>(ebytes) : 0.0;
+            const double mean_slab = ebytes ? static_cast<double>(ebytes) / (static_cast<double>(model.cfg.n_layers) * model.cfg.n_exp) : 0.0;
             sc.h2d_mb_per_tok = share * model.cfg.top_k * model.cfg.n_layers * mean_slab / 1048576.0;
             char xb[160];
-            std::snprintf(xb, sizeof xb, " vram_experts=%d host_experts=%d embed_host=%d", model.experts_vram, model.experts_host, model.h_embed ? 1 : 0);
+            std::snprintf(xb, sizeof xb, " vram_experts=%d host_experts=%d embed_host=%d", ev, eh, model.h_embed ? 1 : 0);
             sc.extra_info = xb;
+            if (o.split.on) {
+                char sb[96];
+                std::snprintf(sb, sizeof sb, " layer_split=%d:[0,%d)+%d:[%d,%d)", o.split.dev0, o.split.cut, o.split.dev1, o.split.cut, model.cfg.n_layers);
+                sc.extra_info += sb;
+            }
         }
         if (!o.eos_csv.empty()) sc.eos = parse_ids(o.eos_csv);
         sc.model_base = o.model;

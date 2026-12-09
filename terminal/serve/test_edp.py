@@ -586,6 +586,16 @@ class Pool(unittest.TestCase):
             ["strata-q4-lite --serve --edp-role decode --model a.strata --gpu 1"],
             "127.0.0.1", 8090)
         self.assertTrue(shared["gpu_warnings"])
+        split = rt.plan(
+            ["strata-q4-lite --serve --edp-role prefill --model a.strata --layer-split 0,1"],
+            ["strata-q4-lite --serve --edp-role decode --model a.strata --gpu 1"],
+            "127.0.0.1", 8090)
+        self.assertTrue(split["gpu_warnings"])
+        clear = rt.plan(
+            ["strata-q4-lite --serve --edp-role prefill --model a.strata --layer-split 0,1:20"],
+            ["strata-q4-lite --serve --edp-role decode --model a.strata --gpu 2"],
+            "127.0.0.1", 8090)
+        self.assertNotIn("gpu_warnings", clear)
 
     def test_any_prefill_can_hand_off_to_any_decode(self):
         prefills = [Lane("prefill", i).ready() for i in range(3)]

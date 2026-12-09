@@ -30,9 +30,11 @@ Not wired, and left as they are:
 
 ## What you need on the test machine
 
-Two workers, each able to hold the whole model (this is not a layer split). A GPU build of `strata-q4-lite`.
+Two workers, each able to hold the whole model, is the usual setup. A GPU build of `strata-q4-lite`.
 The same model file, the same `--kv`, and a context on the decode worker at least as long as the prompt.
 No measurements are published here. When you run it, keep the command, the commit, and whether the token ids matched a single engine.
+
+One prefill can also be split by layer across two cards. That is `--layer-split`, below. It is off unless you pass the flag. Decode stays on one card.
 
 ## Start
 
@@ -186,6 +188,26 @@ terminal/bin/strata edp plan \
   --decode-cmd "build-q4lite/strata-q4-lite --serve --edp-role decode --gpu 1 --model Qwen4-35B-A3B-Compact.strata --ple-gguf Qwen4-35B-A3B-PLE-Q4.gguf --kv int8 --max-context 32768"
 ```
 
+## Two cards for one prefill
+
+`--layer-split 0,1` reads one prompt across two cards. `0,1:20` puts layers 0 through 19 on card 0 and layers 20 through 39 on card 1. Leave the cut off and the cut is half the model, which is layer 20 on Qwen4-35B-A3B. The flag is off unless you pass it. A start without it is the same single engine as before, including 1P1D.
+
+Each card loads only its own layers, and only its own GDN, KV and indexer state. The token embedding is on both cards. The output head, MTP and DFlash2 stay on the second card. The elastic expert tier stays off, so each card uses the classic pool for the experts it owns.
+
+The cards do not need NVLink or peer access. Between the two halves, the engine copies the finished residual through pinned host memory. That residual is `h`, `hc` by `D` floats per token. It also copies the one PLE conv history, because a PLE layer can sit on either side of the cut. The copy is not the main engine's mid-layer hand-off. q4lite finishes a layer, including the inject, before the next layer starts.
+
+The snapshot is the same EDP1 / Q4A3 version 1 blob, in the same section order, including MTP (kinds 12-14) and DFlash2 (kinds 15-16) when those workers were started with the drafter. A one-GPU decode imports it with no format change. `--edp-role prefill` works with the split. `--edp-role decode` refuses it.
+
+Pass the same `--mtp` or `--dflash2` and the same `--spec` as a one-GPU prefill. MTP and DFlash2 on a split prefill need `--serve --edp-role prefill`. A verify window is not split, so `--ids` with a drafter is refused. Plain `--ids` without a drafter can run the split, including a one-token step, but the supported decode is still one card importing the blob.
+
+CUDA graphs stay off on a split stage. A one-token chunk uses the same eager kernels a longer chunk already uses.
+
+The split uses both cards. Do not start a decode worker beside it. Two 32 GB cards cannot hold a split prefill and a second copy of the model at the same time. Run the prefill, keep the snapshot, quit that process, then start decode on a card that is free.
+
+`DONE` on the prefill worker is `DONE <made> <prompt_tokens> <prompt_ms> ...`. `prompt_ms` is the third number. It includes both cards. `INFO` prints `tier=A` when every expert that card loaded is in VRAM, and `tier=B` when either card left experts in pinned host memory. The load lines name each card: `experts: N in VRAM, M in pinned host memory`.
+
+No measured times are given here. Compare a one-GPU prefill and a two-GPU prefill on the same machine, temperature 0, and check that the token ids match.
+
 ## Limits
 
 - Each worker is one request at a time. A request waits when every worker of the role it needs is busy, up to `--queue-timeout` (600 seconds unless you set it). After that the HTTP status is 503.
@@ -194,7 +216,7 @@ terminal/bin/strata edp plan \
 - The prefill worker forgets the prompt after the push. The decode worker can continue a prompt that extends what it holds; this router sends a fresh hand-off every call.
 - The hand-off is copied to host RAM and then over TCP. A long context needs that much free RAM on the machine, twice for a moment (the blob, and the socket buffer).
 - One section cannot be larger than 4 GiB. A Qwen4 context of about a million tokens stays under that for the pools above.
-- Pictures, the Loop file, and `--parallel` are refused when `--edp-role` is set. Paged KV is refused at the hand-off. MTP and DFlash2 are carried only when every worker is started with that drafter. A separate vision role is not part of this step. One worker is not split across cards.
+- Pictures, the Loop file, and `--parallel` are refused when `--edp-role` is set. Paged KV is refused at the hand-off. MTP and DFlash2 are carried only when every worker is started with that drafter. A separate vision role is not part of this step. A prefill can use `--layer-split` (the next section). Decode cannot. The router does not split a worker for you.
 - Every worker in the pool must use the same MTP file or the same DFlash2 pack, the same `--kv`, and the same `--spec`. If two cards pick different speculative widths, the decode worker stops with `ERR` instead of guessing. Host draft sources (`--lookup`) are rebuilt from the token ids on the decode worker; that path was not run on a GPU for this change.
 - Failed import clears the decode worker. The next request needs a new hand-off.
 
@@ -208,7 +230,9 @@ EDP 在这里就是 prefill / decode 拆开：一个进程读提示，一个进�
 
 没有接上的是：主程序 `strata` 上的 Unsloth GGUF、Mac Metal、SYCL 的 q4 mixer、Loop、图片、`--parallel`、单独的视觉角色。DFlash2 本身只有 CUDA。`--kv seal4` 和 `seal2` 会多交一份固定的 sink / ring 辅助状态。分页 KV 会在交接时拒绝。主引擎里已有的 [split serving](SPLIT_SERVE.md) 是另一条路，这里没有改它，也不把它当成 Qwen4 的 EDP。
 
-每个进程都要装得下整个模型。`--kv`、模型文件要一致。decode 的上下文不能短于这条提示。`strata edp serve` 会自己拉起这些引擎命令，不要再手动各启动一次。只给一条 `--prefill-cmd` 和一条 `--decode-cmd` 时，还是原来的一 P 一 D。
+每个进程要装得下整个模型，这是平常的用法。`--kv`、模型文件要一致。decode 的上下文不能短于这条提示。`strata edp serve` 会自己拉起这些引擎命令，不要再手动各启动一次。只给一条 `--prefill-cmd` 和一条 `--decode-cmd` 时，还是原来的一 P 一 D。
+
+也可以只把 prefill 按层拆到两张卡：`--layer-split 0,1`，或 `--layer-split 0,1:20`（0 到 19 层在卡 0，20 到 39 层在卡 1）。不写这个参数时，行为和以前一样。每张卡只装自己的层和自己的 GDN / KV / indexer。两边都有 token embedding。输出头、MTP、DFlash2 在第二张卡。两卡之间走主机内存里的残差 `h` 和一份 PLE 卷积历史，不需要 NVLink。快照仍是版本 1，单卡 decode 照旧导入。decode 不能加这个参数。拆开的 prefill 占满两张卡，要先退出，再在空出来的卡上启动 decode。`DONE` 的第三个数是 `prompt_ms`。`tier=A` 表示每张卡上自己的专家都在显存里；`tier=B` 表示至少一张卡把专家留在了主机固定内存。这里没有测速数字。
 
 ```sh
 strata edp serve \

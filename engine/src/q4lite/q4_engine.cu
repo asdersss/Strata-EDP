@@ -324,6 +324,11 @@ struct Q4Engine::Impl {
     int n_taps = 0;
     float* d_taps = nullptr;
     float* d_taps_win = nullptr;
+    Q4Engine* prev = nullptr;          // earlier layers of a layer-split prefill; not owned
+    float* hop_h = nullptr;            // pinned residual [max_tokens, hc*D]
+    float* hop_ple = nullptr;          // pinned PLE conv history
+    float* hop_taps = nullptr;         // pinned DFlash2 taps for one chunk
+    size_t hop_h_bytes = 0, hop_ple_bytes = 0, hop_taps_bytes = 0;
     bool tree_req = false;
     bool cond_req = false;
     const gpu::BwTree16Dev* tree_cur = nullptr;
@@ -430,7 +435,11 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         if (gpu::rdna23_rdna2_pf_on(opt.device) && !gpu::rdna23_exact_enabled() && gpu::g_dense_tc_min_n == 0) gpu::g_dense_tc_min_n = 16;
     }
     const Q4Cfg& c = model.cfg;
+    if (opt.layer_lo < 0) opt.layer_lo = 0;
+    if (opt.layer_hi < 0 || opt.layer_hi > c.n_layers) opt.layer_hi = c.n_layers;
+    if (opt.layer_lo > opt.layer_hi) opt.layer_lo = opt.layer_hi;
     if (!cu_ok(cudaSetDevice(opt.device), "cudaSetDevice", err)) return false;
+    if (opt.layer_lo != 0 || opt.layer_hi != c.n_layers) s8f_skip_use_device(opt.device);
 #if !defined(STRATA_USE_HIP)
     {   // STRATA_Q4_D_PDL=1: programmatic dependent launch (sm_90+) for the kernels that use launch_pdl (Ling's single-token GEMVs, the hc up/mix kernel)
         const char* pd = std::getenv("STRATA_Q4_D_PDL");
@@ -523,6 +532,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
 #else
     I.graphs = std::getenv("STRATA_Q4_GRAPH") == nullptr || std::getenv("STRATA_Q4_GRAPH")[0] != '0';
 #endif
+    if (opt.layer_lo != 0 || opt.layer_hi != c.n_layers) I.graphs = false;   // a partial stage has no full-model decode graph
     if (has_ple) {
         const size_t pe = static_cast<size_t>(c.ple_dim);
         ok = dalloc(&I.ple_emb, M * pe, "ple_emb", err) && dalloc(&I.ple_embr, M * pe, "ple_embr", err) && dalloc(&I.ple_key, M * HD, "ple_key", err) && dalloc(&I.ple_kn, M * HD, "ple_kn", err) && dalloc(&I.ple_qn, M * HD, "ple_qn", err) &&
@@ -534,6 +544,10 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         I.ple_rows.resize(M * c.ngram_heads * (c.ngram - 1));
         I.pre_rows.resize(I.ple_rows.size());
         I.hash.init(c.ngram, c.ngram_heads, c.ngram_vocab_base, c.V, c.ngram_seed, 0, c.eos_id);
+    } else if (!c.ple_layers.empty()) {
+        // This stage has no PLE weights, but the other stage may. The hop still needs a history buffer of the same size.
+        ok = dalloc(&I.ple_hist, HD * (c.ple_conv_k - 1) * c.ngram, "ple_hist", err);
+        if (!ok) return false;
     }
     if (!dalloc(&I.d_argmax, static_cast<size_t>(std::max(opt.logits_rows, bw::enabled(opt.device) ? 64 : 16)), "argmax", err) || !dalloc(&I.d_keep, 8, "keep", err) || !dalloc(&I.d_p0, 8, "p0", err)) return false;
 #if !defined(STRATA_USE_HIP)
@@ -660,6 +674,11 @@ void Q4Engine::destroy() {
     if (!p_) return;
     Impl& I = *p_;
     if (g_ple_calls > 0 && std::getenv("STRATA_Q4_TIMING")) { std::fprintf(stderr, "q4lite timing: PLE gather (host) %.1f us per single-token forward over %ld calls\n", 1000.0 * g_ple_ms / g_ple_calls, g_ple_calls); g_ple_calls = 0; g_ple_ms = 0; }
+    if (I.hop_h) { cudaFreeHost(I.hop_h); I.hop_h = nullptr; }
+    if (I.hop_ple) { cudaFreeHost(I.hop_ple); I.hop_ple = nullptr; }
+    if (I.hop_taps) { cudaFreeHost(I.hop_taps); I.hop_taps = nullptr; }
+    I.hop_h_bytes = I.hop_ple_bytes = I.hop_taps_bytes = 0;
+    I.prev = nullptr;
     for (cudaGraphExec_t g : I.gexec) if (g) cudaGraphExecDestroy(g);
     I.gexec.clear();
     for (cudaGraphExec_t g : I.gexec_bp) if (g) cudaGraphExecDestroy(g);
@@ -782,6 +801,12 @@ void Q4Engine::set_graphs(bool on) { if (p_) p_->graphs = on && p_->graphs; }
 
 void Q4Engine::reset() {
     Impl& I = *p_;
+    if (I.prev) {
+        cudaSetDevice(I.prev->opt.device);
+        I.prev->reset();
+        cudaSetDevice(opt.device);
+        s8f_skip_use_device(opt.device);
+    }
     pos_ = 0;
     I.ids_hist.clear();
     I.ple_ctx[0] = I.ple_ctx[1] = m_ ? m_->cfg.eos_id : 248044;
@@ -855,6 +880,18 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     if (!I.batch && pos_ + N > opt.max_ctx) { err = "forward: context full (" + std::to_string(opt.max_ctx) + ")"; return false; }   // (a batched step checks every slot's position in forward_batch / forward_segments)
     if (!I.batch && opt.kv_elastic && !I.mix->ensure_ctx(pos_ + N, err)) return false;   // Q4-ELASTIC: map the KV chunks this call needs (the expert tier gives them up); a batched step does it per slot
     if (m_->tracker && !m_->tracker->tick(N, I.s, err)) return false;   // Q4-ELASTIC: the usage counts are read, hot experts swapped in between two forward() calls (also in batched steps: the counts cover the rows of every slot)
+    const bool stage_partial = I.prev || opt.layer_lo != 0 || opt.layer_hi != c.n_layers;
+    if (stage_partial && (I.win_req || I.tree_req || I.batch || I.seg)) {
+        err = "layer-split runs one prefill; a verify window or a batch is not split";
+        return false;
+    }
+    if (I.prev) {
+        if (!I.prev->forward(ids, N, 0, nullptr, err, nullptr)) return false;
+        if (!pull_prev_stage(N, err)) return false;
+    } else if (stage_partial) {
+        if (!cu_ok(cudaSetDevice(opt.device), "layer-split cudaSetDevice", err)) return false;
+        s8f_skip_use_device(opt.device);
+    }
 #if !defined(STRATA_USE_HIP)
     // Only lazily initialize decode LRU during decode (N <= 4) so it NEVER steals VRAM from prefill DMA staging on 16 GB cards!
     if (!I.lru_tried && N <= 4 && m_->experts_host >= 128 && bw::lru_on(opt.device) && !m_->stager) {
@@ -2102,10 +2139,18 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 
     // ---- generic path (prefill, verify batches, capture, profile)
     if (I.gdn_pos_dirty) { I.mix->sync_gdn_pos(pos_); I.gdn_pos_dirty = false; }
-    f_embed(s);
-    if (embd_fail) { err = "forward: the picture rows upload failed"; return false; }
-    capture(-1, "embed", I.x, D);
-    sec("embed");
+    if (opt.layer_lo == 0) {
+        f_embed(s);
+        if (embd_fail) { err = "forward: the picture rows upload failed"; return false; }
+        capture(-1, "embed", I.x, D);
+        sec("embed");
+    }
+    // The earlier card zeros the whole tap buffer, writes its own slots, then the hop copies that buffer.
+    // The later card must not clear it again. A single card (no split) leaves the taps as it always did.
+    if (I.d_taps && !I.prev && I.n_taps > 0 && (opt.layer_lo != 0 || opt.layer_hi != c.n_layers)) {
+        const size_t tb = static_cast<size_t>(N) * static_cast<size_t>(I.n_taps) * static_cast<size_t>(D) * sizeof(float);
+        cudaMemsetAsync(I.d_taps, 0, tb, s);
+    }
     const bool loop_run = I.loop != nullptr && !I.loop_bypass;
     int loop_pass = 0;   // the core pass the layer body runs for (0 = stock; the owner's Loop adds LoRAs on the passes >= 1 and on the coda)
     auto run_layer = [&](int il) -> bool {
@@ -2155,7 +2200,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         return true;
     };
     if (!loop_run) {
-        for (int il = 0; il < c.n_layers; ++il)
+        for (int il = opt.layer_lo; il < opt.layer_hi; ++il)
             if (!run_layer(il)) return false;
     } else {
         // the owner's Loop (q4_loop.hpp): the stock pass over the prelude and the core, T - 1 extra core passes from the core's input state, then the coda
@@ -2182,7 +2227,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         for (int il = LA.core_end(); il < c.n_layers; ++il)
             if (!run_layer(il)) return false;
     }
-    f_final(s);
+    if (opt.layer_hi == c.n_layers) f_final(s);   // the earlier card stops on the residual h; the final mixer lives on the last card
     if (I.ple && I.has_ple && !I.hint.empty() && !opt.profile) {
         // the whole chunk is queued: gather the PLE rows of the next chunk (host hash + table reads) while the GPU works
         const int n2 = static_cast<int>(I.hint.size());
@@ -2337,6 +2382,7 @@ int Q4Engine::wide_window_max() const {
 
 bool Q4Engine::spec_launch(const int* ids, int N, std::string& err, bool sample) {
     Impl& I = *p_;
+    if (layer_split_blocks_window(err)) return false;
     if (!window_ok(N) || (sample && N > opt.logits_rows)) { err = "spec_launch: no window graphs for N = " + std::to_string(N); return false; }
     if (I.spec_open) { err = "spec_launch: the eager window was not committed"; return false; }
     I.spec_pos0 = pos_;
@@ -2434,6 +2480,7 @@ bool Q4Engine::has_ple() const { return p_ && p_->ple != nullptr && p_->has_ple;
 bool Q4Engine::spec_launch_tree(const gpu::BwTree16Dev& tree, int N, const int* h_ids, const int* h_parent,
                                 const std::function<bool(cudaStream_t, std::string&)>& post_commit, std::string& err, int graph_tag) {
     Impl& I = *p_;
+    if (layer_split_blocks_window(err)) return false;
     if (!window_ok(N)) { err = "spec_launch_tree: no window graphs for N = " + std::to_string(N); return false; }
     if (I.spec_open) { err = "spec_launch_tree: eager window open"; return false; }
     if (I.has_ple && I.ple && (!h_ids || !h_parent)) { err = "spec_launch_tree: host ids/parent required when PLE is active"; return false; }
@@ -2470,6 +2517,7 @@ bool Q4Engine::spec_run_cond_loop(const gpu::BwTree16Dev& tree, int N, int max_n
                                   const std::function<bool(cudaStream_t, std::string&)>& post_commit,
                                   std::vector<int>& out_tokens, CondLoopResult& res, std::string& err) {
     Impl& I = *p_;
+    if (layer_split_blocks_window(err)) return false;
     if (!window_ok(N)) { err = "spec_run_cond_loop: no window graphs for N = " + std::to_string(N); return false; }
     if (I.has_ple && I.ple) { err = "spec_run_cond_loop: host PLE active (use spec_launch_tree per round)"; return false; }
     if (I.spec_open) { err = "spec_run_cond_loop: eager window open"; return false; }
@@ -2512,6 +2560,7 @@ bool Q4Engine::forward_spec(const int* ids, int N, int* argmax_out, std::string&
 
 bool Q4Engine::forward_spec_logits(const int* ids, int N, std::vector<float>* logits, int* argmax_out, std::string& err) {
     Impl& I = *p_;
+    if (layer_split_blocks_window(err)) return false;
     if (N < 2 || N > 16 || N > opt.max_tokens || N > opt.logits_rows) { err = "forward_spec: N must be 2..16 and within max_tokens / logits_rows"; return false; }
     if (I.spec_open) { err = "forward_spec: the previous window was not committed"; return false; }
     if (I.cur != 0) { err = "forward_spec: speculative windows run in slot 0 only"; return false; }
@@ -2584,15 +2633,122 @@ bool edp_h2d(cudaStream_t s, void* dev, const uint8_t* host, size_t n, std::stri
 }
 }  // namespace
 
+bool Q4Engine::layer_split_blocks_window(std::string& err) const {
+    if (!m_ || !p_) return false;
+    if (p_->prev || opt.layer_lo != 0 || opt.layer_hi != m_->cfg.n_layers) {
+        err = "layer-split does not run a verify window";
+        return true;
+    }
+    return false;
+}
+
+bool Q4Engine::set_prev_stage(Q4Engine* prev, std::string& err) {
+    if (!p_ || !m_ || !prev || !prev->p_ || !prev->m_) { err = "layer-split: both stages must be initialised"; return false; }
+    if (prev->opt.layer_hi != opt.layer_lo) {
+        err = "layer-split: the stages do not meet";
+        return false;
+    }
+    if (prev->opt.device == opt.device) { err = "layer-split: the two stages are the same card"; return false; }
+    Impl& I = *p_;
+    if (I.hop_h) { cudaFreeHost(I.hop_h); I.hop_h = nullptr; }
+    if (I.hop_ple) { cudaFreeHost(I.hop_ple); I.hop_ple = nullptr; }
+    I.hop_h_bytes = I.hop_ple_bytes = 0;
+    I.prev = prev;
+    I.graphs = false;
+    prev->p_->graphs = false;
+    // The cut is between finished layers. q4lite's layer body ends in hc_inject, so the next layer
+    // recomputes its mix from h. The hop is that residual, plus the one PLE conv history. Not bo, not inject.
+    const size_t hd = static_cast<size_t>(m_->cfg.hcD());
+    const size_t ntok = static_cast<size_t>(std::max(opt.max_tokens, prev->opt.max_tokens));
+    I.hop_h_bytes = ntok * hd * sizeof(float);
+    if (cudaHostAlloc(reinterpret_cast<void**>(&I.hop_h), I.hop_h_bytes, cudaHostAllocPortable) != cudaSuccess) {
+        I.hop_h = nullptr;
+        I.hop_h_bytes = 0;
+        I.prev = nullptr;
+        err = "layer-split: pinned residual hop failed";
+        return false;
+    }
+    if (!m_->cfg.ple_layers.empty()) {
+        I.hop_ple_bytes = sizeof(float) * hd * static_cast<size_t>(m_->cfg.ple_conv_k - 1) * static_cast<size_t>(m_->cfg.ngram);
+        if (cudaHostAlloc(reinterpret_cast<void**>(&I.hop_ple), I.hop_ple_bytes, cudaHostAllocPortable) != cudaSuccess) {
+            cudaFreeHost(I.hop_h);
+            I.hop_h = nullptr;
+            I.hop_h_bytes = 0;
+            I.hop_ple = nullptr;
+            I.hop_ple_bytes = 0;
+            I.prev = nullptr;
+            err = "layer-split: pinned PLE history hop failed";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Q4Engine::pull_prev_stage(int N, std::string& err) {
+    Impl& I = *p_;
+    Q4Engine* prev = I.prev;
+    if (!prev || !prev->p_ || !prev->p_->h) { err = "layer-split: the earlier stage is missing"; return false; }
+    if (!cu_ok(cudaSetDevice(prev->opt.device), "layer-split cudaSetDevice", err)) return false;
+    s8f_skip_use_device(prev->opt.device);
+    const size_t hb = static_cast<size_t>(N) * static_cast<size_t>(m_->cfg.hcD()) * sizeof(float);
+    if (hb > I.hop_h_bytes || !I.hop_h) { err = "layer-split: the chunk is larger than the residual hop"; return false; }
+    if (!cu_ok(cudaMemcpyAsync(I.hop_h, prev->p_->h, hb, cudaMemcpyDeviceToHost, prev->p_->s), "layer-split residual D2H", err)) return false;
+    const bool hop_ple = I.hop_ple && I.ple_hist && prev->p_->ple_hist && I.hop_ple_bytes;
+    if (hop_ple && !cu_ok(cudaMemcpyAsync(I.hop_ple, prev->p_->ple_hist, I.hop_ple_bytes, cudaMemcpyDeviceToHost, prev->p_->s), "layer-split PLE D2H", err)) return false;
+    size_t tb = 0;
+    const bool hop_taps = I.n_taps > 0 && prev->p_->n_taps > 0;
+    if (hop_taps) {
+        if (I.n_taps != prev->p_->n_taps) { err = "layer-split: the two stages do not share the DFlash2 tap list"; return false; }
+        if (!I.d_taps || !prev->p_->d_taps) { err = "layer-split: DFlash2 taps are missing on a stage"; return false; }
+        tb = static_cast<size_t>(N) * static_cast<size_t>(I.n_taps) * static_cast<size_t>(m_->cfg.D) * sizeof(float);
+        if (tb > I.hop_taps_bytes) {
+            if (I.hop_taps) cudaFreeHost(I.hop_taps);
+            I.hop_taps = nullptr;
+            I.hop_taps_bytes = 0;
+            if (cudaHostAlloc(reinterpret_cast<void**>(&I.hop_taps), tb, cudaHostAllocPortable) != cudaSuccess) {
+                I.hop_taps = nullptr;
+                err = "layer-split: pinned tap hop failed";
+                return false;
+            }
+            I.hop_taps_bytes = tb;
+        }
+        if (!cu_ok(cudaMemcpyAsync(I.hop_taps, prev->p_->d_taps, tb, cudaMemcpyDeviceToHost, prev->p_->s), "layer-split taps D2H", err)) return false;
+    }
+    if (!cu_ok(cudaStreamSynchronize(prev->p_->s), "layer-split hop", err)) return false;
+    if (!cu_ok(cudaSetDevice(opt.device), "layer-split cudaSetDevice", err)) return false;
+    s8f_skip_use_device(opt.device);
+    if (!cu_ok(cudaMemcpyAsync(I.h, I.hop_h, hb, cudaMemcpyHostToDevice, I.s), "layer-split residual H2D", err)) return false;
+    if (hop_ple && !cu_ok(cudaMemcpyAsync(I.ple_hist, I.hop_ple, I.hop_ple_bytes, cudaMemcpyHostToDevice, I.s), "layer-split PLE H2D", err)) return false;
+    if (hop_taps && !cu_ok(cudaMemcpyAsync(I.d_taps, I.hop_taps, tb, cudaMemcpyHostToDevice, I.s), "layer-split taps H2D", err)) return false;
+    return true;
+}
+
+bool Q4Engine::edp_stage_spans(std::vector<EdpSpan>& spans, uint32_t& gdn_s, uint32_t& gdn_h, std::string& err) {
+    if (!p_ || !m_ || !p_->mix) { err = "edp: engine is not initialised"; return false; }
+    if (!cu_ok(cudaSetDevice(opt.device), "edp export device", err)) return false;
+    if (!cu_ok(cudaStreamSynchronize(p_->s), "edp export sync", err)) return false;
+    return p_->mix->edp_spans(pos_, spans, gdn_s, gdn_h, err);
+}
+
 bool Q4Engine::edp_export(std::vector<uint8_t>& blob, int first_token, std::string& err, const EdpAppend& extra) {
     if (!p_ || !m_ || !p_->mix) { err = "edp: engine is not initialised"; return false; }
     Impl& I = *p_;
     if (I.nslots != 1 || I.cur != 0) { err = "edp: one sequence per worker in this version"; return false; }
     if (pos_ < 1) { err = "edp: nothing has been read"; return false; }
-    if (!cu_ok(cudaStreamSynchronize(I.s), "edp export sync", err)) return false;
-    std::vector<EdpSpan> spans;
+    std::vector<EdpSpan> spans, early, late;
     uint32_t gdn_s = 0, gdn_h = 0;
-    if (!I.mix->edp_spans(pos_, spans, gdn_s, gdn_h, err)) return false;
+    if (I.prev) {
+        uint32_t gs0 = 0, gh0 = 0, gs1 = 0, gh1 = 0;
+        if (!I.prev->edp_stage_spans(early, gs0, gh0, err)) return false;
+        if (!edp_stage_spans(late, gs1, gh1, err)) return false;
+        if (gs0 != gs1 || gh0 != gh1) { err = "edp: the two stages disagree on the GDN state size"; return false; }
+        if (!edp_join_spans(early, late, spans, err)) return false;
+        gdn_s = gs1;
+        gdn_h = gh1;
+    } else {
+        if (!cu_ok(cudaStreamSynchronize(I.s), "edp export sync", err)) return false;
+        if (!I.mix->edp_spans(pos_, spans, gdn_s, gdn_h, err)) return false;
+    }
     const size_t ple_n = I.ple_hist ? sizeof(float) * static_cast<size_t>(m_->cfg.hcD()) * static_cast<size_t>(m_->cfg.ple_conv_k - 1) * static_cast<size_t>(m_->cfg.ngram) : 0;
     if (ple_n > 0xffffffffu) { err = "edp: PLE history does not fit one section"; return false; }
     EdpInfo info;
@@ -2611,10 +2767,24 @@ bool Q4Engine::edp_export(std::vector<uint8_t>& blob, int first_token, std::stri
     try { edp_begin(blob); }
     catch (const std::bad_alloc&) { err = "edp: not enough host RAM for the hand-off"; return false; }
     std::vector<uint8_t> chunk;
-    for (const EdpSpan& sp : spans) {
-        if (!edp_d2h(I.s, sp.dev, sp.bytes, chunk, err)) return false;
-        if (!edp_add(blob, sp.kind, sp.layer, sp.aux, chunk.empty() ? nullptr : chunk.data(), static_cast<uint32_t>(chunk.size()), err)) return false;
+    auto add_spans = [&](Q4Engine& eng, cudaStream_t stream, const std::vector<EdpSpan>& sp) -> bool {
+        if (!cu_ok(cudaSetDevice(eng.opt.device), "edp export device", err)) return false;
+        for (const EdpSpan& one : sp) {
+            if (!edp_d2h(stream, one.dev, one.bytes, chunk, err)) return false;
+            if (!edp_add(blob, one.kind, one.layer, one.aux, chunk.empty() ? nullptr : chunk.data(), static_cast<uint32_t>(chunk.size()), err)) return false;
+        }
+        return true;
+    };
+    if (I.prev) {
+        if (!add_spans(*I.prev, I.prev->p_->s, early)) return false;
+        if (!add_spans(*this, I.s, late)) return false;
+    } else {
+        for (const EdpSpan& sp : spans) {
+            if (!edp_d2h(I.s, sp.dev, sp.bytes, chunk, err)) return false;
+            if (!edp_add(blob, sp.kind, sp.layer, sp.aux, chunk.empty() ? nullptr : chunk.data(), static_cast<uint32_t>(chunk.size()), err)) return false;
+        }
     }
+    if (I.prev && !cu_ok(cudaSetDevice(opt.device), "edp export device", err)) return false;
     if (ple_n) {
         if (!edp_d2h(I.s, I.ple_hist, ple_n, chunk, err)) return false;
         if (!edp_add(blob, kEdpPleHist, -1, 0, chunk.data(), static_cast<uint32_t>(chunk.size()), err)) return false;

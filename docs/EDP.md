@@ -17,15 +17,15 @@ This page does not turn that option on, and it does not change it.
 | Model | Qwen4-35B-A3B only. The worker refuses another shape (it wants 40 layers, 10 full-attention layers, 2 KV heads, head dim 256) |
 | Roles | `--edp-role prefill` reads the prompt, samples the first answer token, and stops. `--edp-role decode` will not read a prompt until a hand-off is installed |
 | Hand-off | The prompt state moves over TCP on `127.0.0.1`. The bytes are the GDN state, the attention K/V for the tokens already read, the indexer state, and the PLE history. With `--mtp` or `--dflash2` the same blob also carries that drafter. See the layout note below |
-| Drafter | `--mtp <file>` or `--dflash2 <pack>` on both workers, the same file and the same `--spec` as the single engine. If both flags are set, DFlash2 is the one that runs. Temperature 0 still has to match one engine |
-| Router | `strata edp serve` speaks HTTP on localhost. The body is token ids. One request at a time. `strata edp plan` names the drafter, and refuses two workers that do not name the same one |
+| Drafter | `--mtp <file>` or `--dflash2 <pack>` on every worker, the same file and the same `--spec` as the single engine. If both flags are set, DFlash2 is the one that runs. Temperature 0 still has to match one engine |
+| Router | `strata edp serve` speaks HTTP on localhost. The body is token ids. Repeat `--prefill-cmd` once per prefill worker and `--decode-cmd` once per decode worker. One of each is still a single pair. A request takes one free prefill worker, then one free decode worker. `strata edp plan` names the drafter and the counts, and refuses a pool that does not share one drafter and one `--spec` |
 
 Not wired, and left as they are:
 
 - The `strata` program that serves Unsloth GGUF Qwen4 (`qwen4exp` in the main engine). Use a single engine for that file, or [split serving](SPLIT_SERVE.md) only if you already run that program and have checked it yourself. This page does not claim that path.
 - Mac Metal, the SYCL port of the q4 mixers, the Loop file, pictures, `--parallel`, and a separate vision role. DFlash2 itself is CUDA-only, including under EDP.
 - A second machine, RDMA, or a fabric. The TCP frame is the v1 transport so a faster one can replace it later without a new snapshot layout.
-- Overlap: the next prompt is not read while the current answer is still being written.
+- More than one sequence inside one worker. `--parallel` is refused. A free prefill worker can read the next prompt while a decode worker is still writing another answer.
 - Token text. The router does not load the tokenizer. You send ids and you get ids back.
 
 ## What you need on the test machine
@@ -36,7 +36,7 @@ No measurements are published here. When you run it, keep the command, the commi
 
 ## Start
 
-`strata edp serve` starts both workers and the router. Do not start those two commands yourself as well: each one is a process the router owns, and it talks to them on stdin. The flags beside `--edp-role` are the ones a single engine already uses. Put each worker on its own card with `--gpu`. Leave the Loop file off. To use a drafter, add the same `--mtp` or `--dflash2` (and the same `--spec`) to both commands. This example is the shape of the command, not a timed recipe.
+`strata edp serve` starts the workers and the router. Do not start those commands yourself as well: each one is a process the router owns, and it talks to them on stdin. The flags beside `--edp-role` are the ones a single engine already uses. Put each worker on its own card with `--gpu`. Leave the Loop file off. To use a drafter, add the same `--mtp` or `--dflash2` (and the same `--spec`) to every command. This example is the shape of the command, not a timed recipe.
 
 Check the commands without starting anything:
 
@@ -46,7 +46,7 @@ strata edp plan \
   --decode-cmd "./strata-q4-lite --serve --edp-role decode --gpu 1 --model Qwen4-35B-A3B-Compact.strata --ple-gguf Qwen4-35B-A3B-PLE-Q4.gguf --kv int8 --max-context 32768"
 ```
 
-Then start it. The router waits until both workers have printed `READY`, and listens on localhost:
+Then start it. The router waits until every worker has printed `READY`, and listens on localhost:
 
 ```sh
 strata edp serve \
@@ -57,6 +57,27 @@ strata edp serve \
 
 `--kv` on the router is optional. When you set it, a hand-off whose format differs is refused.
 `--api-key` asks HTTP clients for `Authorization: Bearer <key>`. The KV socket has no key of its own; it accepts only loopback.
+`--queue-timeout` is how long a request waits for a free worker of the role it needs. The default is 600 seconds. `0` answers at once with HTTP 503 when every worker of that role is busy.
+
+## Several prefill workers and several decode workers
+
+Pass the flag once per worker. Five `--prefill-cmd` values and three `--decode-cmd` values is a 5P3D deployment: five processes read prompts, three processes write answers. The commands are the same except `--gpu`. Each worker loads the whole model, so each one needs its own card. A machine with two cards runs one prefill and one decode. It does not run five and three.
+
+`strata edp plan` prints `prefill_workers` and `decode_workers` and does not start the processes. If two commands name the same `--gpu`, the plan says so. The router still starts; the cards will not have room for two copies of the model.
+
+```sh
+strata edp plan \
+  --prefill-cmd "./strata-q4-lite --serve --edp-role prefill --gpu 0 --model Qwen4-35B-A3B-Compact.strata --ple-gguf Qwen4-35B-A3B-PLE-Q4.gguf --kv int8 --max-context 32768" \
+  --prefill-cmd "./strata-q4-lite --serve --edp-role prefill --gpu 1 --model Qwen4-35B-A3B-Compact.strata --ple-gguf Qwen4-35B-A3B-PLE-Q4.gguf --kv int8 --max-context 32768" \
+  --decode-cmd "./strata-q4-lite --serve --edp-role decode --gpu 2 --model Qwen4-35B-A3B-Compact.strata --ple-gguf Qwen4-35B-A3B-PLE-Q4.gguf --kv int8 --max-context 32768" \
+  --decode-cmd "./strata-q4-lite --serve --edp-role decode --gpu 3 --model Qwen4-35B-A3B-Compact.strata --ple-gguf Qwen4-35B-A3B-PLE-Q4.gguf --kv int8 --max-context 32768"
+```
+
+That is two and two. Five and three is the same pattern with `--gpu` 0 through 4 on the prefill commands and `--gpu` 5 through 7 on the decode commands. Every command in the pool uses the same model, the same `--kv`, and, when you want a drafter, the same `--mtp` or `--dflash2` and the same `--spec`.
+
+A request waits until a prefill worker is free, then that worker reads the prompt and pushes one snapshot on its own localhost port. The prefill worker is then free for another request. The snapshot stays with this request until a decode worker is free. That decode worker pulls it. Any prefill worker can hand off to any decode worker. Two requests do not share a snapshot. When every worker of a role is busy, further requests wait, up to `--queue-timeout`.
+
+`edp.prefill_worker` and `edp.decode_worker` in the JSON are the indexes of the workers that served that request, in the order the commands were given. A one-token answer has no decode index.
 
 ## Send a request
 
@@ -68,7 +89,7 @@ curl -s http://127.0.0.1:8090/v1/completions \
   -d '{"prompt":[1,2,3,4],"max_tokens":32,"temperature":0}'
 ```
 
-`GET /health` returns `{"edp":"qwen4-35b-a3b","status":"ok"}`.
+`GET /health` returns `edp` and `status`. `status` is `ok` when at least one prefill worker and one decode worker are up, and `degraded` when a role has none left. The same object counts the workers, how many are idle, and how many requests are waiting for that role.
 
 Temperature 0 is the setting to compare against one engine. The first token is sampled on the prefill worker. Later tokens are sampled on the decode worker. With temperature 0 both are greedy, so the ids can match a single engine. With temperature above 0 the decode worker starts a fresh random stream, so the rest of the answer will not match one process token for token.
 
@@ -85,7 +106,7 @@ After the prompt has been read, and before the first answer token is fed back in
 - MTP, only when both workers were started with `--mtp`: one 72-byte record (the `--spec` K, how many positions the MTP cache holds, and the eight primed draft ids) and then that one attention layer's K/V and indexer, in the same `--kv` layout as the target. The cache covers the prompt plus the draft rows written while priming. The draft CUDA graphs are built again on the decode worker. Token ids alone are not enough: the drafter's step reads the target's residual stream, which exists only on the prefill GPU.
 - DFlash2, only when both workers were started with `--dflash2`: the drafter's fixed context rings (K and V for each of its layers), plus the slot tags and the epoch. The rings are a fixed size, not one copy per prompt token. The block-input taps are not stored; they were already folded into the rings on the prefill worker. The decode worker rebuilds the suffix index from the prompt ids, then drafts from the copied rings. It does not call reset on those rings, because reset would drop the tags.
 
-A blob with none of those drafter sections is the same layout as before. The version number stays 1. An old blob still loads on a worker that has no drafter. A worker that was started with a drafter refuses a hand-off that does not carry that drafter, and a worker without one refuses a hand-off that does.
+A blob with none of those drafter sections is the same layout as before. The version number stays 1. An old blob still loads on a worker that has no drafter. A worker that was started with a drafter refuses a hand-off that does not carry that drafter, and a worker without one refuses a hand-off that does. In a pool, every prefill worker and every decode worker is started with that same drafter, so any prefill worker can hand the blob to any decode worker.
 
 The published per-token K/V sizes in [QWEN4_35B.md](QWEN4_35B.md) are only the attention pools (10 layers). The hand-off is larger because of the GDN state, the indexer and the PLE history. At int8 the attention pools are 10,560 bytes per token. On top of that, the 30 GDN layers are 62,914,560 bytes of recurrent state (30 × 32 × 128 × 128 × 4) and 2,949,120 bytes of conv history (30 × 8192 × 3 × 4), whatever the prompt length. Seal4 pools are 5,680 bytes per token across the 10 layers, seal2 pools are 3,120, and each seal layer adds 786,448 bytes of aux. Those figures are sizes of the buffers, not a speed. The indexer pooled keys may live in the elastic KV range on a Blackwell card; the bytes of the live prefix are the same.
 
@@ -98,7 +119,7 @@ No GPU run was done for this change. A useful first check, temperature 0, same f
 1. One normal `strata-q4-lite --serve` (no `--edp-role`). Send a short prompt and a longer one. Save the answer ids.
 2. `strata edp serve` as above. Send the same ids.
 3. The answer ids should match. If they do not, keep the `ERR` line, the commit, and both commands. Do not treat a mismatch as a speed result.
-4. Then a long prompt on the prefill card while the decode card is writing another answer is the case this split is for. This version does not overlap those two jobs; it only keeps them off each other's GPU.
+4. With one prefill and one decode, send a second request while the first answer is still being written. The prefill card can read it. More copies need more cards. Two RTX 5090 cards run one prefill and one decode, not five and three. The pool itself is what `terminal/serve/test_edp.py` covers without a GPU, using stand-in worker processes.
 
 Build the worker before that: CUDA or HIP, the same way [QWEN4_35B.md](QWEN4_35B.md) builds `strata-q4-lite`. The layout test `q4_edp_format_test` does not need a GPU. The Python tests under `terminal/serve/test_edp.py` do not either.
 
@@ -141,7 +162,7 @@ python3 tools/edp/parity_temp0.py \
 
 When the binary, the `.strata` file, and `open("/dev/nvidiactl")` all succeed, that script runs one `strata-q4-lite --serve` (no `--edp-role`) and then `strata edp serve` with prefill on `--gpu 0` and decode on `--gpu 1`, and diffs the temperature-0 ids. A mismatch is exit 1 and the logs under `build-q4lite/edp-parity/`. Launching the router by hand is the same shape as the [Start](#start) section, with `build-q4lite/strata-q4-lite` as the worker program.
 
-The same script compares a drafter when you pass it. `--mtp` and `--dflash2` go to the single engine and to both workers. Leave both off for the plain regression. Do not pass both: the engine would run DFlash2 and ignore MTP for the answer.
+The same script compares a drafter when you pass it. `--mtp` and `--dflash2` go to the single engine and to every worker. Leave both off for the plain regression. Do not pass both: the engine would run DFlash2 and ignore MTP for the answer. That script is still one prefill and one decode, which is the check a two-card machine can run.
 
 ```sh
 python3 tools/edp/parity_temp0.py \
@@ -167,12 +188,14 @@ terminal/bin/strata edp plan \
 
 ## Limits
 
-- One request at a time. A second HTTP call waits.
+- Each worker is one request at a time. A request waits when every worker of the role it needs is busy, up to `--queue-timeout` (600 seconds unless you set it). After that the HTTP status is 503.
+- One prefill worker can read a prompt while another request is still being written on a decode worker. Any prefill worker can hand its snapshot to any decode worker. The snapshot is that request's alone.
+- A worker that prints `ERR` stays up and takes a later request. A worker that exits, or that does not answer within the ready timeout, is started again with the same command. If that was the prefill worker, the request fails. If that was the decode worker and another decode worker is up, the same snapshot is given to it. If a whole role is down, the request fails and `/health` says `degraded` until a worker is back.
 - The prefill worker forgets the prompt after the push. The decode worker can continue a prompt that extends what it holds; this router sends a fresh hand-off every call.
 - The hand-off is copied to host RAM and then over TCP. A long context needs that much free RAM on the machine, twice for a moment (the blob, and the socket buffer).
 - One section cannot be larger than 4 GiB. A Qwen4 context of about a million tokens stays under that for the pools above.
-- Pictures, the Loop file, and `--parallel` are refused when `--edp-role` is set. Paged KV is refused at the hand-off. MTP and DFlash2 are carried only when both workers are started with that drafter. A separate vision role is not part of this step.
-- The two workers must use the same MTP file or the same DFlash2 pack, the same `--kv`, and the same `--spec`. If the two cards pick different speculative widths, the decode worker stops with `ERR` instead of guessing. Host draft sources (`--lookup`) are rebuilt from the token ids on the decode worker; that path was not run on a GPU for this change.
+- Pictures, the Loop file, and `--parallel` are refused when `--edp-role` is set. Paged KV is refused at the hand-off. MTP and DFlash2 are carried only when every worker is started with that drafter. A separate vision role is not part of this step. One worker is not split across cards.
+- Every worker in the pool must use the same MTP file or the same DFlash2 pack, the same `--kv`, and the same `--spec`. If two cards pick different speculative widths, the decode worker stops with `ERR` instead of guessing. Host draft sources (`--lookup`) are rebuilt from the token ids on the decode worker; that path was not run on a GPU for this change.
 - Failed import clears the decode worker. The next request needs a new hand-off.
 
 ## 中文
@@ -185,7 +208,7 @@ EDP 在这里就是 prefill / decode 拆开：一个进程读提示，一个进�
 
 没有接上的是：主程序 `strata` 上的 Unsloth GGUF、Mac Metal、SYCL 的 q4 mixer、Loop、图片、`--parallel`、单独的视觉角色。DFlash2 本身只有 CUDA。`--kv seal4` 和 `seal2` 会多交一份固定的 sink / ring 辅助状态。分页 KV 会在交接时拒绝。主引擎里已有的 [split serving](SPLIT_SERVE.md) 是另一条路，这里没有改它，也不把它当成 Qwen4 的 EDP。
 
-两个进程都要装得下整个模型。`--kv`、模型文件要一致。decode 的上下文不能短于这条提示。`strata edp serve` 会自己拉起下面两条引擎命令，不要再手动各启动一次。
+每个进程都要装得下整个模型。`--kv`、模型文件要一致。decode 的上下文不能短于这条提示。`strata edp serve` 会自己拉起这些引擎命令，不要再手动各启动一次。只给一条 `--prefill-cmd` 和一条 `--decode-cmd` 时，还是原来的一 P 一 D。
 
 ```sh
 strata edp serve \
@@ -193,6 +216,8 @@ strata edp serve \
   --decode-cmd "./strata-q4-lite --serve --edp-role decode --gpu 1 --model Qwen4-35B-A3B-Compact.strata --ple-gguf Qwen4-35B-A3B-PLE-Q4.gguf --kv int8 --max-context 32768" \
   --host 127.0.0.1 --port 8090 --kv int8
 ```
+
+多 P 多 D 是把这两条参数各重复一次：五个 `--prefill-cmd`、三个 `--decode-cmd` 就是 5P3D。命令相同，只改 `--gpu`。每张卡一个进程，因为每个进程都装整份模型。两张 RTX 5090 只能跑 1P1D，跑不了 5P3D。池里每个进程的 drafter 和 `--spec` 必须一样，这样任意一个 prefill 都能把快照交给任意一个 decode。一次请求先等一个空闲的 prefill，读完就把这个进程放开，再等一个空闲的 decode；快照只属于这一次请求，不会和别的请求混在一起。某一侧都在忙时，请求会等，默认最多 600 秒（`--queue-timeout`），超时是 HTTP 503。某个进程打出 `ERR` 后还在，下一次请求还能用它。进程退出或一直不回答，路由器用同一条命令再拉起它。出事的是 prefill 时，这次请求失败。出事的是 decode、并且还有别的 decode 活着时，同一份快照会交给那个进程。`GET /health` 里能看到每一侧有多少进程、多少空闲、多少请求在等。`status` 为 `degraded` 表示有一侧已经没有进程。
 
 请求体是 token id，不是原文。路由器不带分词器。
 

@@ -6,11 +6,16 @@ The fake workers speak the same lines as strata-q4-lite --edp-role. They do not 
 from __future__ import annotations
 
 import json
+import os
 import queue
+import sys
+import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 from serve import edp_format as fmt
 from serve import edp_router as rt
@@ -247,8 +252,14 @@ class Router(unittest.TestCase):
         self.assertEqual(payload["usage"]["prompt_tokens"], 3)
         self.assertEqual(payload["choices"][0]["token_ids"][1:], [11, 12])
         self.assertEqual(payload["model"], "qwen4-35b-a3b")
+        self.assertEqual(payload["edp"]["prefill_worker"], 0)
+        self.assertEqual(payload["edp"]["decode_worker"], 0)
         text = urllib.request.urlopen(f"http://{host}:{port}/health", timeout=5)
-        self.assertEqual(json.loads(text.read().decode())["edp"], "qwen4-35b-a3b")
+        health = json.loads(text.read().decode())
+        self.assertEqual(health["edp"], "qwen4-35b-a3b")
+        self.assertEqual(health["status"], "ok")
+        self.assertEqual(health["prefill_workers"], 1)
+        self.assertEqual(health["decode_workers"], 1)
         httpd.shutdown()
 
     def test_text_prompts_and_a_missing_role_are_refused(self):
@@ -270,6 +281,11 @@ class Router(unittest.TestCase):
         self.assertIn("strata qwen4exp", described["not_wired"])
         self.assertNotIn("MTP", described["not_wired"])
         self.assertEqual(described["drafter"], "none")
+        self.assertEqual(described["prefill_workers"], 1)
+        self.assertEqual(described["decode_workers"], 1)
+        self.assertEqual(described["pairing"], "any prefill worker to any decode worker")
+        self.assertIn("1 prefill, 1 decode", described["wired"])
+        self.assertNotIn("gpu_warnings", described)
 
     def test_plan_accepts_a_matching_drafter_and_refuses_a_mismatch(self):
         mtp = rt.plan(
@@ -315,3 +331,559 @@ class Cli(unittest.TestCase):
         self.assertEqual(code, 0)
         payload = json.loads(buf.getvalue())
         self.assertEqual(payload["http"], "http://127.0.0.1:8090/v1/completions")
+        self.assertEqual(payload["prefill_workers"], 1)
+        self.assertEqual(payload["decode_workers"], 1)
+
+    def test_plan_counts_repeated_workers(self):
+        from strata_cli import cli
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = cli.main([
+                "edp", "plan",
+                "--prefill-cmd", "strata-q4-lite --serve --edp-role prefill --model a.strata --gpu 0 --mtp m.strata --spec 2",
+                "--prefill-cmd", "strata-q4-lite --serve --edp-role prefill --model a.strata --gpu 1 --mtp m.strata --spec 2",
+                "--decode-cmd", "strata-q4-lite --serve --edp-role decode --model a.strata --gpu 2 --mtp m.strata --spec 2",
+                "--decode-cmd", "strata-q4-lite --serve --edp-role decode --model a.strata --gpu 3 --mtp m.strata --spec 2",
+                "--decode-cmd", "strata-q4-lite --serve --edp-role decode --model a.strata --gpu 4 --mtp m.strata --spec 2",
+                "--queue-timeout", "12",
+            ])
+        self.assertEqual(code, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["prefill_workers"], 2)
+        self.assertEqual(payload["decode_workers"], 3)
+        self.assertEqual(payload["drafter"], "mtp")
+        self.assertEqual(payload["queue_timeout"], 12)
+        self.assertEqual(len(payload["prefill_cmds"]), 2)
+        self.assertEqual(len(payload["decode_cmds"]), 3)
+        self.assertNotIn("gpu_warnings", payload)
+
+
+def _http(router):
+    httpd = rt.bind_http(router, "127.0.0.1", 0)
+    httpd.daemon_threads = True
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    return httpd
+
+
+def _post(httpd, prompt, max_tokens=4, timeout=5):
+    host, port = httpd.server_address
+    body = json.dumps({"prompt": prompt, "max_tokens": max_tokens, "temperature": 0}).encode()
+    req = urllib.request.Request(
+        f"http://{host}:{port}/v1/completions", data=body, method="POST",
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode())
+
+
+def _health(httpd):
+    host, port = httpd.server_address
+    with urllib.request.urlopen(f"http://{host}:{port}/health", timeout=2) as resp:
+        return json.loads(resp.read().decode())
+
+
+def _wait_health(httpd, pred, timeout=5):
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        last = _health(httpd)
+        if pred(last):
+            return last
+        time.sleep(0.02)
+    raise AssertionError(last)
+
+
+class Lane:
+    """One fake worker. The lines match strata-q4-lite --edp-role, including MTP and DFlash2 sections."""
+
+    def __init__(self, role, index, hold=None, entered=None, wave=None, wave_need=0, wave_event=None,
+                 wave_lock=None, die_on=0, err_once=False, release=None):
+        self.role = role
+        self.index = index
+        self.hold = hold
+        self.entered = entered
+        self.wave = wave
+        self.wave_need = wave_need
+        self.wave_event = wave_event
+        self.wave_lock = wave_lock or threading.Lock()
+        self.die_on = die_on
+        self.err_once = err_once
+        self.release = release
+        self.seen = []
+        self.imported = []
+        self.finished = 0
+        self.spans = []
+        self.inflight = 0
+        self.max_inflight = 0
+        self.commands = 0
+        self._err_used = False
+        self._lock = threading.Lock()
+        self.inbound = queue.Queue()
+        self.outbound = queue.Queue()
+        self.state = None
+        threading.Thread(target=self._run, daemon=True).start()
+
+        def write(line):
+            self.inbound.put(line)
+
+        def readline(timeout):
+            try:
+                return self.outbound.get(timeout=timeout)
+            except queue.Empty as exc:
+                raise rt.RouterError("the worker did not answer in time") from exc
+
+        self.engine = rt.LineEngine(write, readline)
+
+    def _run(self):
+        self.outbound.put(f"INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite edp={self.role}")
+        self.outbound.put("READY 8192 stop")
+        while True:
+            line = self.inbound.get()
+            if line == "QUIT" or line is None:
+                return
+            with self._lock:
+                self.seen.append(line)
+                self.commands += 1
+                command_n = self.commands
+                self.inflight += 1
+                self.max_inflight = max(self.max_inflight, self.inflight)
+            try:
+                if self.die_on and command_n == self.die_on:
+                    self.outbound.put(None)
+                    return
+                if self.err_once and not self._err_used and (line.startswith("GEN ") or line.startswith("EDP_PULL ")):
+                    self._err_used = True
+                    self.outbound.put("ERR boom")
+                    continue
+                self._handle(line)
+            finally:
+                with self._lock:
+                    self.inflight -= 1
+
+    def _note_wave(self):
+        if self.wave is not None:
+            with self.wave_lock:
+                self.wave.append(self.index)
+                full = self.wave_need and len(self.wave) >= self.wave_need
+            if full and self.wave_event is not None:
+                self.wave_event.set()
+        if self.release is not None and not self.release.is_set():
+            self.release.wait(5)
+
+    def _handle(self, line):
+        if self.role == "prefill" and line.startswith("GEN "):
+            started = time.monotonic()
+            if self.entered is not None:
+                self.entered.set()
+            self._note_wave()
+            if self.hold is not None:
+                self.hold.wait(5)
+            parts = line.split()
+            ids = [int(x) for x in parts[-1].split(",")]
+            push = next(p.split("=", 1)[1] for p in parts if p.startswith("edp_push="))
+            host, port_s = push.rsplit(":", 1)
+            token = sum(ids) * 100 + self.index
+            prime = fmt.pack_mtp_prime(2, max(1, len(ids)), [self.index, token], [1.0])
+            meta = fmt.pack_df2_meta(1, 1, 1, 1, self.index + 1, [self.index])
+            info = {
+                "kv_format": 1, "n_layers": 40, "pos": len(ids), "max_ctx": 8192, "first_token": token,
+                "ple0": ids[-2] if len(ids) > 1 else 0, "ple1": ids[-1],
+                "gdn_s_bytes": 8, "gdn_hist_bytes": 4, "ple_hist_bytes": 4,
+            }
+            blob = fmt.pack(info, [
+                (fmt.KIND_GDN_S, 0, 0, b"state"),
+                (fmt.KIND_MTP_PRIME, fmt.MTP_LAYER, 0, prime),
+                (fmt.KIND_DF2_META, -1, 0, meta),
+            ])
+            wire.push_blob(host, int(port_s), blob, 5)
+            self.outbound.put(f"T {token}")
+            self.outbound.put(f"EDP_KV {len(blob)} {len(ids)} {token}")
+            self.outbound.put(f"DONE 1 {len(ids)} 1.0 0.0 length 0 0 0 0 0")
+            self.spans.append((started, time.monotonic()))
+            with self._lock:
+                self.finished += 1
+        elif self.role == "decode" and line.startswith("EDP_PULL "):
+            _verb, host, port_s = line.split()
+            blob = wire.pull_blob(host, int(port_s), 5)
+            info, sections = fmt.unpack(blob)
+            self.state = (info, sections)
+            self.imported.append(info["first_token"])
+            self.outbound.put(f"EDP_NEED_ARM {info['pos']} {info['first_token']}")
+        elif self.role == "decode" and line.startswith("EDP_ARM "):
+            ids = [int(x) for x in line.split(" ", 1)[1].split(",")]
+            info, _sections = self.state
+            if len(ids) != info["pos"]:
+                self.outbound.put("ERR EDP_ARM length")
+                return
+            self.outbound.put(f"EDP_OK {info['pos']} {info['first_token']}")
+        elif self.role == "decode" and line.startswith("GEN "):
+            started = time.monotonic()
+            if self.entered is not None:
+                self.entered.set()
+            self._note_wave()
+            if self.hold is not None:
+                self.hold.wait(5)
+            info, sections = self.state
+            kinds = [item[0] for item in sections]
+            if fmt.KIND_MTP_PRIME not in kinds or fmt.KIND_DF2_META not in kinds:
+                self.outbound.put("ERR hand-off is missing the drafter")
+                return
+            prime = fmt.unpack_mtp_prime(next(item[3] for item in sections if item[0] == fmt.KIND_MTP_PRIME))
+            self.imported.append(prime["drafts"][0])
+            self.outbound.put(f"T {info['first_token']}")
+            self.outbound.put("T 12")
+            self.outbound.put("DONE 2 5 1.0 2.0 length 0 0 4 0 0")
+            self.spans.append((started, time.monotonic()))
+            with self._lock:
+                self.finished += 1
+        else:
+            self.outbound.put("ERR unexpected " + line.split()[0])
+
+    def ready(self):
+        rt.wait_ready(self.engine, 5, self.role)
+        return self
+
+
+def _router(prefills, decodes, queue_timeout=5, restart=None):
+    for lane in prefills + decodes:
+        lane.ready()
+    return rt.Router(
+        prefills[0].engine, decodes[0].engine, {248046, 248044}, 5, 1, "",
+        queue_timeout, prefills=[lane.engine for lane in prefills], decodes=[lane.engine for lane in decodes],
+        restart=restart,
+    )
+
+
+class Pool(unittest.TestCase):
+    def test_plan_accepts_five_and_three_and_refuses_a_mismatch(self):
+        prefill = [
+            f"strata-q4-lite --serve --edp-role prefill --model a.strata --gpu {i} --mtp m.strata --spec 2"
+            for i in range(5)
+        ]
+        decode = [
+            f"strata-q4-lite --serve --edp-role decode --model a.strata --gpu {i} --mtp m.strata --spec 2"
+            for i in range(5, 8)
+        ]
+        described = rt.plan(prefill, decode, "127.0.0.1", 8090)
+        self.assertEqual(described["prefill_workers"], 5)
+        self.assertEqual(described["decode_workers"], 3)
+        self.assertEqual(described["drafter"], "mtp")
+        self.assertIn("MTP", described["wired"])
+        self.assertIn("5 prefill, 3 decode", described["wired"])
+        self.assertEqual(len(described["prefill_cmds"]), 5)
+        bad = list(decode)
+        bad[2] = bad[2].replace("--spec 2", "--spec 4")
+        with self.assertRaises(rt.RouterError):
+            rt.plan(prefill, bad, "127.0.0.1", 8090)
+        with self.assertRaises(rt.RouterError):
+            rt.plan(prefill, decode[:-1] + ["strata-q4-lite --serve --edp-role decode --model a.strata --gpu 9"], "127.0.0.1", 8090)
+        with self.assertRaises(rt.RouterError):
+            rt.plan(prefill + ["strata-q4-lite --serve --edp-role prefill --model a.strata --gpu 9 --parallel 2 --mtp m.strata --spec 2"], decode, "127.0.0.1", 8090)
+        shared = rt.plan(
+            ["strata-q4-lite --serve --edp-role prefill --model a.strata --gpu 0"] * 2,
+            ["strata-q4-lite --serve --edp-role decode --model a.strata --gpu 1"],
+            "127.0.0.1", 8090)
+        self.assertTrue(shared["gpu_warnings"])
+
+    def test_any_prefill_can_hand_off_to_any_decode(self):
+        prefills = [Lane("prefill", i).ready() for i in range(3)]
+        decodes = [Lane("decode", i).ready() for i in range(2)]
+        for p in prefills:
+            for d in decodes:
+                prompt = [p.index + 1, d.index + 3, 9]
+                result = rt.handoff(p.engine, d.engine, prompt, 4, {"temperature": 0}, set(), 5, kv_format=1)
+                token = sum(prompt) * 100 + p.index
+                self.assertEqual(result["token_ids"][0], token)
+                self.assertEqual(result["token_ids"][1], token)
+                self.assertEqual(d.imported[-2], token)
+                self.assertEqual(d.imported[-1], p.index)
+        self.assertTrue(all(lane.max_inflight == 1 for lane in prefills + decodes))
+
+    def test_several_workers_run_at_once_and_a_later_request_waits(self):
+        release_prefill = threading.Event()
+        release_decode = threading.Event()
+        prefills_in = []
+        decodes_in = []
+        three = threading.Event()
+        two = threading.Event()
+        prefill_lock = threading.Lock()
+        decode_lock = threading.Lock()
+        prefills = [
+            Lane("prefill", i, wave=prefills_in, wave_need=3, wave_event=three, wave_lock=prefill_lock, release=release_prefill)
+            for i in range(3)
+        ]
+        decodes = [
+            Lane("decode", i, wave=decodes_in, wave_need=2, wave_event=two, wave_lock=decode_lock, release=release_decode)
+            for i in range(2)
+        ]
+        router = _router(prefills, decodes, queue_timeout=5)
+        httpd = _http(router)
+        prompts = [[i + 1, i + 8, i + 3] for i in range(4)]
+        errors = []
+        bodies = []
+
+        def one(prompt):
+            try:
+                bodies.append((prompt, _post(httpd, prompt, timeout=8)))
+            except Exception as exc:  # noqa: BLE001 - the assertion below reports it
+                errors.append(exc)
+
+        threads = [threading.Thread(target=one, args=(prompt,)) for prompt in prompts]
+        for thread in threads:
+            thread.start()
+        self.assertTrue(three.wait(5), "three prefill workers did not take a request together")
+        self.assertEqual(len(set(prefills_in)), 3)
+        health = _wait_health(httpd, lambda item: item["prefill_waiting"] >= 1)
+        self.assertGreaterEqual(health["prefill_waiting"], 1)
+        self.assertEqual(health["prefill_idle"], 0)
+        release_prefill.set()
+        self.assertTrue(two.wait(5), "two decode workers did not take a request together")
+        self.assertEqual(len(set(decodes_in)), 2)
+        release_decode.set()
+        for thread in threads:
+            thread.join(8)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(bodies), 4)
+        used_p, used_d = set(), set()
+        for prompt, body in bodies:
+            ids = body["choices"][0]["token_ids"]
+            worker = body["edp"]["prefill_worker"]
+            self.assertEqual(ids[0], sum(prompt) * 100 + worker)
+            self.assertEqual(ids[1], ids[0])
+            self.assertEqual(ids[2], 12)
+            used_p.add(worker)
+            used_d.add(body["edp"]["decode_worker"])
+        self.assertEqual(used_p, {0, 1, 2})
+        self.assertEqual(used_d, {0, 1})
+        self.assertTrue(all(lane.max_inflight == 1 for lane in prefills + decodes))
+        httpd.shutdown()
+        router.close()
+
+    def test_a_prefill_runs_while_another_request_is_decoding(self):
+        release = threading.Event()
+        entered = threading.Event()
+        prefills = [Lane("prefill", i) for i in range(2)]
+        decode = Lane("decode", 0, entered=entered, release=release)
+        router = _router(prefills, [decode], queue_timeout=5)
+        httpd = _http(router)
+        got = {}
+
+        def run(name, prompt):
+            try:
+                got[name] = _post(httpd, prompt, timeout=8)
+            except Exception as exc:  # noqa: BLE001
+                got[name] = exc
+
+        first = threading.Thread(target=run, args=("a", [2, 2, 2]))
+        first.start()
+        self.assertTrue(entered.wait(5), "decode did not start")
+        second = threading.Thread(target=run, args=("b", [5, 6, 7, 8]))
+        second.start()
+        deadline = time.monotonic() + 5
+        while sum(lane.finished for lane in prefills) < 2:
+            self.assertFalse(release.is_set())
+            if time.monotonic() > deadline:
+                self.fail("the second prefill did not finish while decode was held")
+            time.sleep(0.01)
+        release.set()
+        first.join(5)
+        second.join(5)
+        self.assertNotIsInstance(got.get("a"), Exception)
+        self.assertNotIsInstance(got.get("b"), Exception)
+        for name, prompt in (("a", [2, 2, 2]), ("b", [5, 6, 7, 8])):
+            ids = got[name]["choices"][0]["token_ids"]
+            self.assertEqual(ids[0], sum(prompt) * 100 + got[name]["edp"]["prefill_worker"])
+            self.assertEqual(ids[1], ids[0])
+        overlaps = [
+            pspan for plane in prefills for pspan in plane.spans
+            if pspan[0] < decode.spans[0][1] and decode.spans[0][0] < pspan[1]
+        ]
+        self.assertTrue(overlaps, "no prefill interval overlapped the decode")
+        httpd.shutdown()
+        router.close()
+
+    def test_a_busy_pool_queues_then_refuses_when_the_wait_expires(self):
+        hold = threading.Event()
+        entered = threading.Event()
+        prefill = Lane("prefill", 0, hold=hold, entered=entered)
+        decode = Lane("decode", 0)
+        router = _router([prefill], [decode], queue_timeout=0.4)
+        httpd = _http(router)
+        first = {}
+
+        def run_first():
+            try:
+                first["body"] = _post(httpd, [4, 5, 6], timeout=5)
+            except Exception as exc:  # noqa: BLE001
+                first["error"] = exc
+
+        thread = threading.Thread(target=run_first)
+        thread.start()
+        self.assertTrue(entered.wait(5))
+        self.assertEqual(len(prefill.seen), 1)
+        try:
+            _post(httpd, [7, 8, 9], timeout=5)
+            self.fail("the queued request should have been refused")
+        except urllib.error.HTTPError as exc:
+            self.assertEqual(exc.code, 503)
+            self.assertIn("every prefill worker is busy", exc.read().decode())
+        self.assertEqual(len(prefill.seen), 1)
+        hold.set()
+        thread.join(5)
+        self.assertIn("body", first)
+        self.assertEqual(first["body"]["choices"][0]["token_ids"][0], sum([4, 5, 6]) * 100)
+        again = _post(httpd, [1, 1, 1])
+        self.assertEqual(again["choices"][0]["token_ids"][0], 300)
+        self.assertEqual(len(prefill.seen), 2)
+        httpd.shutdown()
+        router.close()
+
+    def test_an_err_returns_the_worker_and_the_next_request_runs(self):
+        prefill = Lane("prefill", 0, err_once=True)
+        decode = Lane("decode", 0)
+        router = _router([prefill], [decode])
+        httpd = _http(router)
+        try:
+            _post(httpd, [1, 2, 3])
+            self.fail("ERR should fail the request")
+        except urllib.error.HTTPError as exc:
+            self.assertEqual(exc.code, 400)
+            self.assertIn("boom", exc.read().decode())
+        body = _post(httpd, [1, 2, 3])
+        self.assertEqual(body["edp"]["prefill_worker"], 0)
+        self.assertEqual(body["choices"][0]["token_ids"][0], sum([1, 2, 3]) * 100)
+        self.assertEqual(len(prefill.seen), 2)
+        httpd.shutdown()
+        router.close()
+
+    def test_a_dead_worker_is_left_out_and_another_finishes_the_request(self):
+        prefills = [Lane("prefill", 0, die_on=1), Lane("prefill", 1)]
+        decodes = [Lane("decode", 0, die_on=1), Lane("decode", 1)]
+        router = _router(prefills, decodes)
+        httpd = _http(router)
+        try:
+            _post(httpd, [3, 3, 3])
+            self.fail("the dead prefill worker should fail the request")
+        except urllib.error.HTTPError as exc:
+            self.assertEqual(exc.code, 400)
+            self.assertIn("closed its output", exc.read().decode())
+        self.assertEqual(len(prefills[0].seen), 1)
+        health = _health(httpd)
+        self.assertEqual(health["prefill_alive"], 1)
+        self.assertEqual(health["decode_alive"], 2)
+        self.assertEqual(health["status"], "ok")
+        # The first decode dies on the pull. The other decode takes the same blob.
+        body = _post(httpd, [4, 4])
+        self.assertEqual(body["edp"]["prefill_worker"], 1)
+        self.assertEqual(body["edp"]["decode_worker"], 1)
+        self.assertEqual(body["choices"][0]["token_ids"][0], sum([4, 4]) * 100 + 1)
+        self.assertEqual(body["choices"][0]["token_ids"][1], body["choices"][0]["token_ids"][0])
+        self.assertEqual(len(decodes[0].seen), 1)
+        self.assertGreaterEqual(len(decodes[1].seen), 3)
+        self.assertEqual(len(prefills[0].seen), 1)
+        httpd.shutdown()
+        router.close()
+
+    def test_a_dead_worker_is_started_again(self):
+        made = []
+
+        def restart(worker):
+            lane = Lane(worker.role, worker.index)
+            made.append(lane)
+            lane.ready()
+            return rt.Worker(worker.role, worker.index, lane.engine, None)
+
+        prefill = Lane("prefill", 0, die_on=1)
+        decode = Lane("decode", 0)
+        router = _router([prefill], [decode], restart=restart)
+        httpd = _http(router)
+        try:
+            _post(httpd, [8, 8])
+            self.fail("the dead worker should fail this request")
+        except urllib.error.HTTPError as exc:
+            self.assertEqual(exc.code, 400)
+        health = _wait_health(httpd, lambda item: item["prefill_alive"] == 1 and item["prefill_restarting"] == 0 and item["status"] == "ok")
+        self.assertEqual(health["prefill_idle"], 1)
+        self.assertEqual(len(made), 1)
+        body = _post(httpd, [8, 8])
+        self.assertEqual(body["edp"]["prefill_worker"], 0)
+        self.assertEqual(body["choices"][0]["token_ids"][0], sum([8, 8]) * 100)
+        httpd.shutdown()
+        router.close()
+
+
+class Processes(unittest.TestCase):
+    def _spawn(self, role, log_path, sentinel=""):
+        argv = [sys.executable, "-u", str(Path(__file__).resolve().parent / "edp_fake_worker.py"), role, log_path]
+        if sentinel:
+            argv.append(sentinel)
+        engine = rt.SubprocessEngine(argv)
+        rt.wait_ready(engine, 5, role)
+        return argv, engine
+
+    def test_several_processes_and_a_restart(self):
+        tmp = tempfile.mkdtemp(prefix="edp-pool-")
+        self.addCleanup(lambda: os.path.exists(tmp) and __import__("shutil").rmtree(tmp, ignore_errors=True))
+        sentinel = os.path.join(tmp, "die-once")
+        open(sentinel, "w", encoding="utf-8").close()
+        prefills = []
+        decodes = []
+        try:
+            for index in range(3):
+                log = os.path.join(tmp, f"prefill-{index}.log")
+                argv, engine = self._spawn("prefill", log, sentinel if index == 0 else "")
+                prefills.append(rt.Worker("prefill", index, engine, argv))
+            for index in range(2):
+                log = os.path.join(tmp, f"decode-{index}.log")
+                argv, engine = self._spawn("decode", log)
+                decodes.append(rt.Worker("decode", index, engine, argv))
+            router = rt.Router(
+                prefills[0].engine, decodes[0].engine, {248046, 248044}, 5, 1, "",
+                5, prefills=prefills, decodes=decodes,
+            )
+            httpd = _http(router)
+            try:
+                _post(httpd, [1, 2, 3, 4])
+                self.fail("the sentinel worker should have exited")
+            except urllib.error.HTTPError as exc:
+                self.assertEqual(exc.code, 400)
+                self.assertIn("closed its output", exc.read().decode())
+            _wait_health(httpd, lambda item: item["prefill_alive"] == 3 and item["prefill_restarting"] == 0 and item["status"] == "ok")
+            ready = open(os.path.join(tmp, "prefill-0.log"), encoding="utf-8").read().strip().splitlines()
+            self.assertEqual(len(ready), 2)
+            self.assertNotEqual(ready[0].split()[-1], ready[1].split()[-1])
+            prompts = [[i + 1, i + 5, i + 9] for i in range(6)]
+            bodies = []
+            errors = []
+
+            def one(prompt):
+                try:
+                    bodies.append((prompt, _post(httpd, prompt, timeout=8)))
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=one, args=(prompt,)) for prompt in prompts]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(8)
+            self.assertEqual(errors, [])
+            self.assertEqual(len(bodies), 6)
+            used_p, used_d = set(), set()
+            for prompt, body in bodies:
+                ids = body["choices"][0]["token_ids"]
+                self.assertEqual(ids[0], 1000 + (sum(prompt) % 50))
+                self.assertEqual(ids[1], ids[0])
+                self.assertEqual(ids[2], 12)
+                used_p.add(body["edp"]["prefill_worker"])
+                used_d.add(body["edp"]["decode_worker"])
+            self.assertTrue(used_p <= {0, 1, 2} and used_d <= {0, 1})
+            self.assertGreaterEqual(len(used_p), 1)
+            self.assertGreaterEqual(len(used_d), 1)
+        finally:
+            if "router" in locals():
+                router.close()
+            if "httpd" in locals():
+                httpd.shutdown()

@@ -91,13 +91,17 @@ def parser() -> argparse.ArgumentParser:
     edp_sp = edp.add_subparsers(dest="edp_command", required=True)
     for _edp_name, _edp_help in (("plan", "print the router settings and stop"), ("serve", "run the router in the foreground")):
         edp_item = edp_sp.add_parser(_edp_name, help=_edp_help)
-        edp_item.add_argument("--prefill-cmd", required=True, help="strata-q4-lite command, including --serve --edp-role prefill")
-        edp_item.add_argument("--decode-cmd", required=True, help="strata-q4-lite command, including --serve --edp-role decode")
+        edp_item.add_argument("--prefill-cmd", action="append", required=True,
+                              help="strata-q4-lite command, including --serve --edp-role prefill. Repeat once per prefill worker")
+        edp_item.add_argument("--decode-cmd", action="append", required=True,
+                              help="strata-q4-lite command, including --serve --edp-role decode. Repeat once per decode worker")
         edp_item.add_argument("--host", default="127.0.0.1", help="HTTP listen address (localhost only)")
         edp_item.add_argument("--port", type=int, default=8090)
         edp_item.add_argument("--api-key", default="", help="optional bearer token for the HTTP API")
         edp_item.add_argument("--eos", default="248046,248044", help="token ids that end an answer, comma-separated")
-        edp_item.add_argument("--ready-timeout", type=float, default=1800, help="seconds to wait for each worker to print READY")
+        edp_item.add_argument("--ready-timeout", type=float, default=1800, help="seconds to wait for each worker to print READY, and for one hand-off")
+        edp_item.add_argument("--queue-timeout", type=float, default=600,
+                              help="seconds to wait for a free worker of the role a request needs (0 fails at once when all are busy)")
         edp_item.add_argument("--kv", default="", help="optional check: fp16, int8, fp8, k8v4, q4_0, seal4 or seal2, must match the hand-off")
 
     profile = sp.add_parser("profile", help="edit saved serving overrides outside setup's run config")

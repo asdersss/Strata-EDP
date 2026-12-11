@@ -26,6 +26,14 @@ KIND_PLE_HIST = 8
 KIND_SEAL_AUX = 9
 KIND_IX_I8 = 10
 KIND_IX_ENV = 11
+# Optional, after the target cache. A blob without them is unchanged. Version stays 1.
+KIND_MTP_PRIME = 12
+KIND_MTP_KV = 13
+KIND_MTP_IX = 14
+KIND_DF2_KV = 15
+KIND_DF2_META = 16
+MTP_LAYER = -2
+MTP_PRIME_BYTES = 72
 
 KV_NAME = {0: "fp16", 1: "int8", 2: "fp8", 3: "k8v4", 4: "q4_0", 5: "seal4", 6: "seal2"}
 KV_ID = {name: num for num, name in KV_NAME.items()}
@@ -45,6 +53,48 @@ class EdpError(ValueError):
 
 def crc32(data: bytes) -> int:
     return zlib.crc32(data) & 0xFFFFFFFF
+
+
+def pack_mtp_prime(k: int, live: int, drafts: list[int], conf: list[float] | None = None) -> bytes:
+    """72-byte MTP prime record: K, live positions, eight draft ids, eight confidences."""
+    ids = (list(drafts) + [0] * 8)[:8]
+    probs = (list(conf) + [1.0] * 8)[:8] if conf is not None else [1.0] * 8
+    return struct.pack("<HH i 8i 8f", int(k), 0, int(live), *[int(x) for x in ids], *[float(x) for x in probs])
+
+
+def unpack_mtp_prime(payload: bytes) -> dict:
+    if len(payload) != MTP_PRIME_BYTES:
+        raise EdpError("MTP prime record has the wrong size")
+    k, flags, live, *rest = struct.unpack("<HH i 8i 8f", payload)
+    if flags != 0:
+        raise EdpError("MTP prime flags are not zero")
+    if not 1 <= k <= 8:
+        raise EdpError("MTP spec K is out of range")
+    if live < 1:
+        raise EdpError("MTP cache length is empty")
+    return {"k": k, "live": live, "drafts": list(rest[:8]), "conf": list(rest[8:])}
+
+
+def df2_meta_bytes(ring: int) -> int:
+    return 12 + int(ring) * 8
+
+
+def pack_df2_meta(layers: int, nkv: int, hd: int, ring: int, epoch: int, tags: list[int]) -> bytes:
+    if len(tags) != ring:
+        raise EdpError("DFlash2 tag count does not match the ring")
+    return struct.pack("<HHHH i " + f"{ring}q", int(layers), int(nkv), int(hd), int(ring), int(epoch), *[int(t) for t in tags])
+
+
+def unpack_df2_meta(payload: bytes) -> dict:
+    if len(payload) < 12:
+        raise EdpError("DFlash2 meta is too short")
+    layers, nkv, hd, ring, epoch = struct.unpack_from("<HHHH i", payload, 0)
+    if len(payload) != df2_meta_bytes(ring):
+        raise EdpError("DFlash2 meta size does not match the ring")
+    if layers < 1 or layers > 8 or nkv < 1 or hd < 1 or ring < 1:
+        raise EdpError("DFlash2 geometry is empty")
+    tags = list(struct.unpack_from("<" + f"{ring}q", payload, 12))
+    return {"layers": layers, "nkv": nkv, "hd": hd, "ring": ring, "epoch": epoch, "tags": tags}
 
 
 def pack(info: dict, sections: list[tuple]) -> bytes:

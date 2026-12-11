@@ -26,6 +26,33 @@ def fixture() -> bytes:
 
 
 class Format(unittest.TestCase):
+    def test_optional_drafter_sections_round_trip_and_old_blobs_stay_plain(self):
+        plain = fixture()
+        info, sections = fmt.unpack(plain)
+        self.assertEqual(info["n_sections"], 1)
+        prime = fmt.pack_mtp_prime(2, 6, [11, 12], [1.0, 0.5])
+        self.assertEqual(len(prime), fmt.MTP_PRIME_BYTES)
+        self.assertEqual(fmt.unpack_mtp_prime(prime)["drafts"][:2], [11, 12])
+        tags = [0x100000001, -1]
+        meta = fmt.pack_df2_meta(5, 2, 128, 2, 3, tags)
+        self.assertEqual(fmt.unpack_df2_meta(meta)["tags"], tags)
+        richer = fmt.pack(info, sections + [
+            (fmt.KIND_MTP_PRIME, fmt.MTP_LAYER, 0, prime),
+            (fmt.KIND_DF2_KV, 0, 0, b"\x00\x01"),
+            (fmt.KIND_DF2_META, -1, 0, meta),
+        ])
+        got, got_sections = fmt.unpack(richer)
+        self.assertEqual(got["n_sections"], 4)
+        self.assertEqual(int.from_bytes(richer[4:6], "little"), 1)
+        self.assertEqual(got_sections[0][0], fmt.KIND_GDN_S)
+        self.assertEqual(got_sections[1][0], fmt.KIND_MTP_PRIME)
+        self.assertEqual(fmt.unpack_mtp_prime(got_sections[1][3])["live"], 6)
+        self.assertEqual(len(plain) + 12 + len(prime) + 12 + 2 + 12 + len(meta), len(richer))
+        with self.assertRaises(fmt.EdpError):
+            fmt.unpack_mtp_prime(prime[:4])
+        with self.assertRaises(fmt.EdpError):
+            fmt.unpack_df2_meta(meta[:-1])
+
     def test_crc_matches_zlib_and_the_header_layout(self):
         self.assertEqual(fmt.crc32(b"123456789"), 0xCBF43926)
         blob = fixture()
@@ -241,6 +268,36 @@ class Router(unittest.TestCase):
         self.assertIn("--edp-role", described["prefill_cmd"])
         self.assertIn("prefill", described["prefill_cmd"])
         self.assertIn("strata qwen4exp", described["not_wired"])
+        self.assertNotIn("MTP", described["not_wired"])
+        self.assertEqual(described["drafter"], "none")
+
+    def test_plan_accepts_a_matching_drafter_and_refuses_a_mismatch(self):
+        mtp = rt.plan(
+            "strata-q4-lite --serve --edp-role prefill --model a.strata --mtp m.strata --spec 2",
+            "strata-q4-lite --serve --edp-role decode --model a.strata --mtp m.strata --spec 2",
+            "127.0.0.1", 8090)
+        self.assertEqual(mtp["drafter"], "mtp")
+        self.assertIn("MTP", mtp["wired"])
+        df2 = rt.plan(
+            "strata-q4-lite --serve --edp-role prefill --model a.strata --dflash2 d.pack",
+            "strata-q4-lite --serve --edp-role decode --model a.strata --draft-model d.pack",
+            "127.0.0.1", 8090)
+        self.assertEqual(df2["drafter"], "dflash2")
+        both = rt.plan(
+            "strata-q4-lite --serve --edp-role prefill --model a.strata --mtp m.strata --dflash2 d.pack",
+            "strata-q4-lite --serve --edp-role decode --model a.strata --dflash2 d.pack",
+            "127.0.0.1", 8090)
+        self.assertEqual(both["drafter"], "dflash2")
+        with self.assertRaises(rt.RouterError):
+            rt.plan(
+                "strata-q4-lite --serve --edp-role prefill --model a.strata --mtp m.strata",
+                "strata-q4-lite --serve --edp-role decode --model a.strata",
+                "127.0.0.1", 8090)
+        with self.assertRaises(rt.RouterError):
+            rt.plan(
+                "strata-q4-lite --serve --edp-role prefill --model a.strata --mtp m.strata --spec 2",
+                "strata-q4-lite --serve --edp-role decode --model a.strata --mtp m.strata --spec 4",
+                "127.0.0.1", 8090)
 
 
 class Cli(unittest.TestCase):

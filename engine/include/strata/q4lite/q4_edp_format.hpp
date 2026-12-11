@@ -29,6 +29,13 @@
 //        5 indexer dead key, 6 indexer pooled keys (the live prefix), 7 indexer block position, 8 PLE history (layer -1),
 //        9 SealKV aux (sink + ring + sealed_until; one per attention layer, only --kv seal4 or seal2),
 //        10 Strix Halo fast-indexer blocks (live prefix), 11 their super-block envelopes.
+// Optional, and only when that worker was started with the drafter (a blob without them is unchanged):
+//        12 MTP prime record (layer -2; 72 bytes: K, live positions, eight draft ids and confidences),
+//        13 MTP KV pool (layer -2, aux = pool index), 14 MTP indexer or SealKV aux (layer -2, aux 0..6),
+//        15 DFlash2 context ring (one drafter layer, aux 0 = K and 1 = V),
+//        16 DFlash2 ring meta (layer -1: layer count, heads, ring length, epoch, slot tags).
+// Kinds 12..16 sit after the target cache. Version stays 1. A reader that does not know them rejects the blob;
+// a reader that does still accepts a blob that has none of them.
 // GDN S is fp32, or bf16 when the engine itself stores the recurrent state that way. The header's gdn_s_bytes is that size.
 // Seal KV pools are still kind 3. Their byte count is per_cell * pos, which covers the sealed blocks (those end on a
 // 16-token boundary that lags the resident position). Kind 9 is the fixed aux beside those pools.
@@ -61,6 +68,38 @@ inline constexpr uint16_t kEdpPleHist = 8;
 inline constexpr uint16_t kEdpSealAux = 9;
 inline constexpr uint16_t kEdpIxI8 = 10;
 inline constexpr uint16_t kEdpIxEnv = 11;
+// Optional, after the target cache. Absent unless the worker was started with that drafter.
+inline constexpr uint16_t kEdpMtpPrime = 12;
+inline constexpr uint16_t kEdpMtpKv = 13;
+inline constexpr uint16_t kEdpMtpIx = 14;
+inline constexpr uint16_t kEdpDf2Kv = 15;
+inline constexpr uint16_t kEdpDf2Meta = 16;
+inline constexpr int16_t kEdpMtpLayer = -2;
+
+// kEdpMtpIx aux: which indexer (or SealKV aux) buffer of the one MTP attention layer.
+inline constexpr uint16_t kEdpMtpIxTail = 0;
+inline constexpr uint16_t kEdpMtpIxDead = 1;
+inline constexpr uint16_t kEdpMtpIxPooled = 2;
+inline constexpr uint16_t kEdpMtpIxBlock = 3;
+inline constexpr uint16_t kEdpMtpIxSeal = 4;
+inline constexpr uint16_t kEdpMtpIxI8 = 5;
+inline constexpr uint16_t kEdpMtpIxEnv = 6;
+
+// Host record of the drafts spec_prime produced. 72 bytes, little-endian.
+// The MTP cache itself is the following kEdpMtpKv / kEdpMtpIx sections, covering `live` positions
+// (the prompt, plus the K-1 draft rows spec_prime wrote at the end).
+inline constexpr uint32_t kEdpMtpPrimeBytes = 72;
+
+struct EdpMtpPrime {
+    uint16_t k = 0;          // --spec K, 1..8
+    uint16_t flags = 0;      // 0
+    int32_t live = 0;        // positions resident in the MTP cache
+    int32_t dr[8] = {};
+    float conf[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+};
+
+// DFlash2 meta payload: u16 L, nkv, hd, ring; i32 epoch; then int64 tags[ring].
+inline uint32_t edp_df2_meta_bytes(uint16_t ring) { return 12u + static_cast<uint32_t>(ring) * 8u; }
 
 struct EdpInfo {
     uint32_t flags = 0;
@@ -115,6 +154,53 @@ inline uint32_t edp_load_u32(const uint8_t* p) {
     return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
 }
 inline int32_t edp_load_i32(const uint8_t* p) { return static_cast<int32_t>(edp_load_u32(p)); }
+
+inline void edp_store_f32(uint8_t* p, float v) { std::memcpy(p, &v, 4); }
+inline float edp_load_f32(const uint8_t* p) { float v = 0; std::memcpy(&v, p, 4); return v; }
+
+inline void edp_store_prime(uint8_t* p, const EdpMtpPrime& r) {
+    edp_store_u16(p, r.k);
+    edp_store_u16(p + 2, r.flags);
+    edp_store_i32(p + 4, r.live);
+    for (int i = 0; i < 8; ++i) edp_store_i32(p + 8 + 4 * i, r.dr[i]);
+    for (int i = 0; i < 8; ++i) edp_store_f32(p + 40 + 4 * i, r.conf[i]);
+}
+
+inline bool edp_load_prime(const uint8_t* p, uint32_t n, EdpMtpPrime& r, std::string& err) {
+    if (p == nullptr || n != kEdpMtpPrimeBytes) { err = "edp: MTP prime record has the wrong size"; return false; }
+    r.k = edp_load_u16(p);
+    r.flags = edp_load_u16(p + 2);
+    r.live = edp_load_i32(p + 4);
+    if (r.flags != 0) { err = "edp: MTP prime flags are not zero"; return false; }
+    if (r.k < 1 || r.k > 8) { err = "edp: MTP spec K is out of range"; return false; }
+    if (r.live < 1) { err = "edp: MTP cache length is empty"; return false; }
+    for (int i = 0; i < 8; ++i) r.dr[i] = edp_load_i32(p + 8 + 4 * i);
+    for (int i = 0; i < 8; ++i) r.conf[i] = edp_load_f32(p + 40 + 4 * i);
+    return true;
+}
+
+// Writes the 12-byte geometry prefix. `tags` is int64[ring], or null when ring is 0.
+inline void edp_store_df2_meta(uint8_t* p, uint16_t layers, uint16_t nkv, uint16_t hd, uint16_t ring, int32_t epoch, const int64_t* tags) {
+    edp_store_u16(p, layers);
+    edp_store_u16(p + 2, nkv);
+    edp_store_u16(p + 4, hd);
+    edp_store_u16(p + 6, ring);
+    edp_store_i32(p + 8, epoch);
+    if (ring && tags) std::memcpy(p + 12, tags, static_cast<size_t>(ring) * 8u);
+}
+
+inline bool edp_load_df2_meta(const uint8_t* p, uint32_t n, uint16_t& layers, uint16_t& nkv, uint16_t& hd, uint16_t& ring, int32_t& epoch, const int64_t*& tags, std::string& err) {
+    if (p == nullptr || n < 12) { err = "edp: DFlash2 meta is too short"; return false; }
+    layers = edp_load_u16(p);
+    nkv = edp_load_u16(p + 2);
+    hd = edp_load_u16(p + 4);
+    ring = edp_load_u16(p + 6);
+    epoch = edp_load_i32(p + 8);
+    if (n != edp_df2_meta_bytes(ring)) { err = "edp: DFlash2 meta size does not match the ring"; return false; }
+    if (layers < 1 || layers > 8 || nkv < 1 || hd < 1 || ring < 1) { err = "edp: DFlash2 geometry is empty"; return false; }
+    tags = reinterpret_cast<const int64_t*>(p + 12);
+    return true;
+}
 
 // Reserve the 64-byte header. Sections are appended, then edp_finish writes the header and the CRC.
 inline void edp_begin(std::vector<uint8_t>& buf) { buf.assign(kEdpHeaderBytes, 0); }

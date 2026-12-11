@@ -680,6 +680,9 @@ struct Q4Mtp::Impl {
         gpu::hc_mix(u, hn, n, c.hc, c.D, xout, s);
         if (inject) gemv_mtp(w.inject, c.hc, c.hcD(), hn, n, raw, s, q8tmp);
     }
+    std::vector<EdpSpan> edp_expect_;
+    size_t edp_at_ = 0;
+
     void moe_routed(int n) {
         const int P = n * c.top_k;
         const int grp_min = gpu::rdna23_mtp_on(device) ? 2 : 16;
@@ -1034,6 +1037,114 @@ void Q4Mtp::reset() {
     attn_state_reset(I.as, I.ast, I.s);
     cudaStreamSynchronize(I.s);
     I.last_n = 0;
+    I.edp_expect_.clear();
+    I.edp_at_ = 0;
+}
+
+namespace {
+
+bool mtp_edp_copy(cudaStream_t s, void* dst, const void* src, size_t n, cudaMemcpyKind kind, std::string& err, const char* what) {
+    if (!n) return true;
+    if (dst == nullptr || src == nullptr) { err = what; return false; }
+    if (cudaMemcpyAsync(dst, src, n, kind, s) != cudaSuccess || cudaStreamSynchronize(s) != cudaSuccess) {
+        err = what;
+        return false;
+    }
+    return true;
+}
+
+// One MTP attention layer, same pool order as the target's kind-3 sections. `pos` includes the primed draft rows.
+bool mtp_edp_spans(const AttnShape& as, const AttnState& st, int pos, int max_ctx, std::vector<EdpSpan>& out, std::string& err) {
+    out.clear();
+    if (pos < 1 || pos > max_ctx) { err = "edp: the MTP cache length is outside this context"; return false; }
+    if (st.paged) { err = "edp: a paged MTP cache is not part of this hand-off"; return false; }
+    if (!attn_state_present(st)) { err = "edp: the MTP attention state is missing"; return false; }
+    KvPoolSpec sp[4];
+    const int np = attn_kv_pool_specs(as, max_ctx, sp);
+    const int fmt = st.kv_fmt;
+    const bool seal = fmt == kKvSeal4 || fmt == kKvSeal2;
+    void* pools[4] = {};
+    int n = 0;
+    if (fmt == kKvFp16) { pools[0] = st.k_pool; pools[1] = st.v_pool; n = 2; }
+    else if (fmt == kKvInt8 || fmt == kKvFp8) { pools[0] = st.k_q; pools[1] = st.v_q; pools[2] = st.k_scale; pools[3] = st.v_scale; n = 4; }
+    else if (fmt == kKvQ4) { pools[0] = st.k_q4; pools[1] = st.v_q4; n = 2; }
+    else if (fmt == kKvK8V4) { pools[0] = st.k_q; pools[1] = st.k_scale; pools[2] = st.v_q4; n = 3; }
+    else if (seal) { pools[0] = st.seal.k_seal; pools[1] = st.seal.v_seal; n = 2; }
+    else { err = "edp: this MTP KV format is not part of the hand-off"; return false; }
+    if (n != np) { err = "edp: the MTP KV pool count does not match the format"; return false; }
+    for (int j = 0; j < n; ++j) {
+        if (!pools[j]) { err = "edp: an MTP KV pool is missing"; return false; }
+        const size_t nbytes = static_cast<size_t>(sp[j].per_cell) * static_cast<size_t>(pos);
+        if (nbytes > 0xffffffffu) { err = "edp: an MTP KV pool is larger than 4 GiB"; return false; }
+        out.push_back(EdpSpan{kEdpMtpKv, kEdpMtpLayer, static_cast<uint16_t>(j), pools[j], nbytes});
+    }
+    if (seal) {
+        const size_t aux = sealkv_aux_bytes(as.nkv, as.hd);
+        if (!st.seal.k_sink || aux == 0 || aux > 0xffffffffu) { err = "edp: the MTP SealKV aux is missing"; return false; }
+        out.push_back(EdpSpan{kEdpMtpIx, kEdpMtpLayer, kEdpMtpIxSeal, st.seal.k_sink, aux});
+    }
+    if (!st.ix_tail || !st.ix_dead || !st.ix_pooled || !st.ix_block_pos) { err = "edp: the MTP indexer state is missing"; return false; }
+    const int group = as.ixb > 0 ? as.ixb : 1;
+    const size_t tail = static_cast<size_t>(group - 1) * static_cast<size_t>(as.ixd) * sizeof(float);
+    const size_t dead = static_cast<size_t>(as.ixd) * sizeof(float);
+    const int cap = max_ctx / group + 1;
+    const int use = std::min(pos / group + 1, cap);
+    const size_t pooled = static_cast<size_t>(use) * static_cast<size_t>(as.ixd) * sizeof(float);
+    out.push_back(EdpSpan{kEdpMtpIx, kEdpMtpLayer, kEdpMtpIxTail, st.ix_tail, tail});
+    out.push_back(EdpSpan{kEdpMtpIx, kEdpMtpLayer, kEdpMtpIxDead, st.ix_dead, dead});
+    out.push_back(EdpSpan{kEdpMtpIx, kEdpMtpLayer, kEdpMtpIxPooled, st.ix_pooled, pooled});
+    out.push_back(EdpSpan{kEdpMtpIx, kEdpMtpLayer, kEdpMtpIxBlock, st.ix_block_pos, sizeof(int32_t)});
+    if (st.ix_i8 || st.ix_env) {
+        if (!st.ix_i8 || !st.ix_env) { err = "edp: the MTP fast indexer cache is only half present"; return false; }
+        size_t i8_bytes = 0, env_bytes = 0;
+        attn_halo_ix_live(pos, group, i8_bytes, env_bytes);
+        if (i8_bytes > 0xffffffffu || env_bytes > 0xffffffffu) { err = "edp: the MTP fast indexer cache does not fit one section"; return false; }
+        out.push_back(EdpSpan{kEdpMtpIx, kEdpMtpLayer, kEdpMtpIxI8, st.ix_i8, i8_bytes});
+        out.push_back(EdpSpan{kEdpMtpIx, kEdpMtpLayer, kEdpMtpIxEnv, st.ix_env, env_bytes});
+    }
+    return true;
+}
+
+}  // namespace
+
+bool Q4Mtp::edp_append(std::vector<uint8_t>& blob, uint32_t& added, int live, std::string& err) {
+    if (!p_) { err = "edp: the MTP drafter is not loaded"; return false; }
+    std::vector<EdpSpan> spans;
+    if (!mtp_edp_spans(p_->as, p_->ast, live, p_->max_ctx, spans, err)) return false;
+    if (spans.empty()) { err = "edp: the MTP cache is empty"; return false; }
+    std::vector<uint8_t> host;
+    for (const EdpSpan& sp : spans) {
+        host.resize(sp.bytes);
+        if (!mtp_edp_copy(p_->s, host.data(), sp.dev, sp.bytes, cudaMemcpyDeviceToHost, err, "edp: the MTP export copy failed")) return false;
+        if (!edp_add(blob, sp.kind, sp.layer, sp.aux, sp.bytes ? host.data() : nullptr, static_cast<uint32_t>(sp.bytes), err)) return false;
+        ++added;
+    }
+    return true;
+}
+
+bool Q4Mtp::edp_begin_install(int live, std::string& err) {
+    if (!p_) { err = "edp: the MTP drafter is not loaded"; return false; }
+    if (!mtp_edp_spans(p_->as, p_->ast, live, p_->max_ctx, p_->edp_expect_, err)) return false;
+    if (p_->edp_expect_.empty()) { err = "edp: the MTP cache is empty"; return false; }
+    p_->edp_at_ = 0;
+    return true;
+}
+
+bool Q4Mtp::edp_install(uint16_t kind, int16_t layer, uint16_t aux, const uint8_t* payload, uint32_t nbytes, std::string& err) {
+    if (!p_ || p_->edp_at_ >= p_->edp_expect_.size()) { err = "edp: an extra MTP section"; return false; }
+    const EdpSpan& sp = p_->edp_expect_[p_->edp_at_];
+    if (kind != sp.kind || layer != sp.layer || aux != sp.aux || static_cast<size_t>(nbytes) != sp.bytes) {
+        err = "edp: an MTP section does not match this worker";
+        return false;
+    }
+    if (!mtp_edp_copy(p_->s, sp.dev, payload, sp.bytes, cudaMemcpyHostToDevice, err, "edp: the MTP import copy failed")) return false;
+    ++p_->edp_at_;
+    return true;
+}
+
+bool Q4Mtp::edp_install_done(std::string& err) {
+    if (!p_ || p_->edp_expect_.empty() || p_->edp_at_ != p_->edp_expect_.size()) { err = "edp: the MTP cache is short"; return false; }
+    return true;
 }
 
 uint64_t Q4Mtp::bytes() const { return p_->warena_bytes + p_->qarena_bytes + p_->expert_bytes + p_->arena_bytes + p_->shortlist_q4.bytes; }
@@ -1589,12 +1700,57 @@ SpecDecoder::~SpecDecoder() = default;
 void SpecDecoder::reset() {
     mtp_.reset();
     mtp_pos_ = 0;
+    prime_ready_ = false;
 }
 
 void SpecDecoder::resume_at(int start) {
     // the drafter's KV pool keeps the old rows of positions < start (dense attention reads them); a gap (a few plain-decoded tokens) only costs draft quality, so nothing is cleared
     if (start == 0) reset();
     else mtp_pos_ = start;
+}
+
+bool SpecDecoder::edp_append(std::vector<uint8_t>& blob, uint32_t& added, std::string& err) {
+    EdpMtpPrime pr;
+    pr.k = static_cast<uint16_t>(K_);
+    pr.flags = 0;
+    const int extra_rows = K_ > 1 ? K_ - 1 : 0;
+    if (mtp_pos_ < 1 || mtp_pos_ > 0x7fffffff - extra_rows) { err = "edp: the MTP cache length is outside this context"; return false; }
+    pr.live = mtp_pos_ + extra_rows;
+    for (int j = 0; j < 8; ++j) { pr.dr[j] = dr_[j]; pr.conf[j] = dconf_[j]; }
+    uint8_t raw[kEdpMtpPrimeBytes];
+    edp_store_prime(raw, pr);
+    if (!edp_add(blob, kEdpMtpPrime, kEdpMtpLayer, 0, raw, kEdpMtpPrimeBytes, err)) return false;
+    ++added;
+    return mtp_.edp_append(blob, added, pr.live, err);
+}
+
+bool SpecDecoder::edp_take_prime(const uint8_t* payload, uint32_t nbytes, std::string& err) {
+    if (!edp_load_prime(payload, nbytes, prime_, err)) { prime_ready_ = false; return false; }
+    prime_ready_ = true;
+    return true;
+}
+
+bool SpecDecoder::edp_begin_kv(std::string& err) {
+    if (!prime_ready_) { err = "edp: the MTP prime record is missing"; return false; }
+    return mtp_.edp_begin_install(prime_.live, err);
+}
+
+bool SpecDecoder::edp_kv(uint16_t kind, int16_t layer, uint16_t aux, const uint8_t* payload, uint32_t nbytes, std::string& err) {
+    return mtp_.edp_install(kind, layer, aux, payload, nbytes, err);
+}
+
+bool SpecDecoder::edp_kv_done(std::string& err) {
+    if (!prime_ready_) { err = "edp: the MTP prime record is missing"; return false; }
+    return mtp_.edp_install_done(err);
+}
+
+bool SpecDecoder::arm_edp(std::string& err) {
+    if (!prime_ready_) { err = "edp: the MTP hand-off was not primed"; return false; }
+    if (static_cast<int>(prime_.k) != K_) { err = "edp: MTP --spec K does not match this worker"; return false; }
+    if (!mtp_.spec_init(K_, err)) return false;
+    for (int j = 0; j < 8; ++j) { dr_[j] = prime_.dr[j]; dconf_[j] = prime_.conf[j]; }
+    prime_ready_ = false;
+    return true;
 }
 
 bool SpecDecoder::chunk(const int* ids, int n, int done, int next_tok, std::string& err) {

@@ -256,20 +256,59 @@ def check_commands(prefill: list[str], decode: list[str]) -> None:
         raise RouterError("the decode command must include --serve and --edp-role decode")
 
 
+def _flag(argv: list[str], name: str) -> str | None:
+    if name not in argv:
+        return None
+    i = argv.index(name)
+    if i + 1 >= len(argv) or argv[i + 1].startswith("--"):
+        return None
+    return argv[i + 1]
+
+
+def drafter_of(argv: list[str]) -> tuple[str, str]:
+    """Which drafter this worker will run. DFlash2 wins when both files are passed, as the engine does."""
+    df2 = _flag(argv, "--dflash2") or _flag(argv, "--draft-model")
+    draft = _flag(argv, "--draft")
+    mtp = _flag(argv, "--mtp")
+    if df2:
+        return "dflash2", df2
+    if draft and draft.lower() in ("dflash2", "df2"):
+        return "dflash2", draft
+    if mtp:
+        return "mtp", mtp
+    return "none", ""
+
+
+def check_drafter(prefill: list[str], decode: list[str]) -> str:
+    left, right = drafter_of(prefill), drafter_of(decode)
+    if left != right:
+        raise RouterError("the prefill and decode workers must be started with the same drafter (--mtp or --dflash2)")
+    if _flag(prefill, "--spec") != _flag(decode, "--spec"):
+        raise RouterError("the prefill and decode workers must use the same --spec")
+    return left[0]
+
+
 def plan(prefill_cmd: str, decode_cmd: str, host: str, port: int) -> dict:
     prefill = command_argv(prefill_cmd)
     decode = command_argv(decode_cmd)
     check_commands(prefill, decode)
+    drafter = check_drafter(prefill, decode)
     if host not in ("127.0.0.1", "localhost"):
         raise RouterError("the HTTP API in this version listens on localhost only")
+    wired = "strata-q4-lite, Qwen4-35B-A3B, one request at a time"
+    if drafter == "mtp":
+        wired = "strata-q4-lite, Qwen4-35B-A3B, MTP, one request at a time"
+    elif drafter == "dflash2":
+        wired = "strata-q4-lite, Qwen4-35B-A3B, DFlash2, one request at a time"
     return {
         "edp": "qwen4-35b-a3b",
         "http": f"http://{host}:{port}/v1/completions",
         "prefill_cmd": prefill,
         "decode_cmd": decode,
         "kv_transport": "tcp-localhost",
-        "wired": "strata-q4-lite, Qwen4-35B-A3B, one request at a time",
-        "not_wired": "the strata qwen4exp GGUF binary, Metal, SYCL, MTP, Loop, pictures, parallel slots",
+        "drafter": drafter,
+        "wired": wired,
+        "not_wired": "the strata qwen4exp GGUF binary, Metal, SYCL, Loop, pictures, parallel slots, a separate vision role",
     }
 
 

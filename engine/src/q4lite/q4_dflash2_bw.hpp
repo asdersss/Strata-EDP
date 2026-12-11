@@ -95,6 +95,14 @@ public:
 
     std::string report() const;
 
+    // EDP: the fixed context rings, slot tags and epoch. The single-engine path does not call these.
+    // Import does not bump the epoch (reset() would invalidate the copied tags).
+    void edp_begin();
+    bool edp_append(std::vector<uint8_t>& blob, uint32_t& added, cudaStream_t stream, std::string& err);
+    bool edp_install(uint16_t kind, int16_t layer, uint16_t aux, const uint8_t* payload, uint32_t nbytes, cudaStream_t stream, std::string& err);
+    bool edp_install_done(std::string& err);
+    bool edp_installed() const { return edp_ok_; }
+
 private:
     struct Tensor {
         std::string name;
@@ -154,6 +162,9 @@ private:
     float* vring_[8] = {};
     int64_t* tag_ = nullptr;
     int32_t* d_epoch_ = nullptr;
+    int edp_kv_got_ = 0;
+    bool edp_meta_ = false;
+    bool edp_ok_ = false;
     double* rope_inv_ = nullptr;
 
     // Device metadata buffers for graph-capturable rounds

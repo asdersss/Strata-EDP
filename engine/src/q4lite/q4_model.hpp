@@ -74,6 +74,7 @@ struct Layer {
 
 // out[t][r] = W_row(r) . x_t for an S_K matrix.  N == 1 reads the packed copy of an S8_K matrix when the model built one (Ling's gemv_s8p1: aligned wide loads, bit-identical to gemv_sk).
 std::unordered_set<const uint8_t*>& s8f_skip();   // q4_model.cu
+void s8f_skip_use_device(int device);            // a layer split keeps one skip-set per card (off unless a partial load starts)
 // STRATA_Q4_D_S8F (default on, 0 = off): the decode GEMVs read the file form of the S8_K matrices (no packed copy needed; q4_gemv.cu gemv_s8f)
 inline bool d_s8f_on() { static const bool on = [] { const char* e = std::getenv("STRATA_Q4_D_S8F"); return !(e && e[0] == '0'); }(); return on; }   // default ON (STRATA_Q4_D_S8F=0 off): only matrices without a packed copy use it
 // STRATA_Q4_D_WIN=1: windows of 5..16 tokens (a speculative verify of K up to 15 drafts) run on the same GEMV as 1..4 (the per-token arithmetic is identical for every N) instead of Ling's generic gemv_sk
@@ -103,6 +104,10 @@ struct LoadOptions {
     int device = 0;
     uint64_t reserve_bytes = 0;      // VRAM to leave free (activations, KV, state)
     bool embed_on_host = false;      // keep embed_tokens in pinned host memory (12 GB cards; the lookup copies N rows)
+    int layer_lo = 0;                // first trunk layer to upload (0 = the start of the model)
+    int layer_hi = -1;               // one past the last trunk layer (-1 = every layer)
+    bool load_embed = true;         // both cards of a layer split need the token embedding
+    bool load_head = true;           // the lm_head and the final mixer; the earlier card of a split leaves them off
 };
 
 // Which routed experts live in VRAM (GpuModel::load_experts, q4_tier.cu).  The rest are read in place from pinned host memory through the slab_ptrs table.
@@ -110,6 +115,8 @@ struct ExpertPlan {
     uint64_t vram_budget = ~0ull;      // bytes of the VRAM pool for expert slabs (all of them when it is large enough)
     double vram_frac = -1.0;           // >= 0: instead, this fraction of the expert BYTES goes to VRAM (measurements)
     std::vector<uint32_t> order;       // (layer * n_exp + expert), hottest first; empty = expert id order
+    int layer_lo = 0;                  // only these layers' experts are read (-1 layer_hi = every layer, today's load)
+    int layer_hi = -1;
 };
 
 // An expert tier that has experts which are in neither the card nor pinned RAM (the SSD tier): before the routed experts of layer il run, the engine calls stage() with the

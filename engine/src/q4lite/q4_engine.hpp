@@ -7,6 +7,7 @@
 #pragma once
 
 #include "q4_model.hpp"
+#include "strata/q4lite/q4_edp_format.hpp"
 #include "strata/q4lite/q4_ple.hpp"
 
 #include <cuda_runtime.h>
@@ -49,6 +50,8 @@ struct EngineOptions {
     int moe_tc_mode = -1;        // activation split of the expert tensor-core kernels: 0 = hi + lo fp16 (22 bits), 1 = three terms, 4 = fp16 activations (-1 = STRATA_Q4_MOE_TC_MODE, else 0)
     bool allow_wide_win = true;  // allow 64-token Wide verify arena allocation when bw::wide_win_on(device) is active (false on 24 GB cards with < 512 MiB headroom)
     bool warm_df2_windows = false; // warm N=8..16 verify window kernels when DFlash2 is explicitly selected (off when DFlash2 is not selected)
+    int layer_lo = 0;            // first layer this engine runs
+    int layer_hi = -1;           // one past the last layer (-1 = every layer). A partial range is the layer-split prefill.
 };
 
 class Mixers;   // q4_mixers.hpp
@@ -159,6 +162,11 @@ public:
     using EdpAccept = std::function<bool(uint16_t kind, int16_t layer, uint16_t aux, const uint8_t* payload, uint32_t nbytes, std::string& err)>;
     bool edp_export(std::vector<uint8_t>& blob, int first_token, std::string& err, const EdpAppend& extra = {});
     bool edp_import(const uint8_t* data, size_t n, int& pos_out, int& token_out, std::string& err, const EdpAccept& accept = {});
+    // Pipeline prefill: `prev` owns the earlier layers and is not deleted by this engine. The first chunk runs
+    // there to completion, then this card. While this card runs chunk i, the first card runs chunk i+1.
+    // The residual (and the PLE conv history) crosses through pinned host memory. Not a peer copy.
+    bool set_prev_stage(Q4Engine* prev, std::string& err);
+    int device() const { return opt.device; }
 
     // test hook: named intermediates "L<il>.<tag>" of the last forward() when opt.capture: [N][width] floats
     const std::map<std::string, std::vector<float>>& captures() const { return cap_; }
@@ -169,6 +177,12 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> p_;
+    bool pull_prev_stage(int N, std::string& err);
+    bool hop_d2h(int N, std::string& err);
+    bool hop_h2d(int N, std::string& err);
+    bool launch_next_chunk(const int* ids, int N, std::string& err);
+    bool edp_stage_spans(std::vector<EdpSpan>& spans, uint32_t& gdn_s, uint32_t& gdn_h, std::string& err);
+    bool layer_split_blocks_window(std::string& err) const;
     GpuModel* m_ = nullptr;
     int pos_ = 0;
     std::map<std::string, std::vector<float>> cap_;

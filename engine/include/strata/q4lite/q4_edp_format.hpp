@@ -295,4 +295,29 @@ inline bool edp_walk(const uint8_t* data, size_t n, EdpInfo& info,
     return true;
 }
 
+// Join two stage span lists into the same order one engine would emit. A layer may repeat inside a
+// stage (GDN state then history, or several KV pools). It must not go backwards. The later stage's
+// first layer must be strictly after the earlier stage's last layer. This does not change the blob
+// layout: the joined list is written with edp_add in that order, then the PLE section, then kinds 12..16.
+inline bool edp_join_spans(const std::vector<EdpSpan>& early, const std::vector<EdpSpan>& late, std::vector<EdpSpan>& out, std::string& err) {
+    auto ordered = [](const std::vector<EdpSpan>& sp) {
+        int prev = -1;
+        for (const EdpSpan& s : sp) {
+            if (s.layer < prev) return false;
+            prev = s.layer;
+        }
+        return true;
+    };
+    if (!ordered(early) || !ordered(late)) { err = "edp: layer spans are not in order"; return false; }
+    if (!early.empty() && !late.empty() && late.front().layer <= early.back().layer) {
+        err = "edp: the later stage overlaps the earlier stage";
+        return false;
+    }
+    out.clear();
+    out.reserve(early.size() + late.size());
+    out.insert(out.end(), early.begin(), early.end());
+    out.insert(out.end(), late.begin(), late.end());
+    return true;
+}
+
 }  // namespace strata::q4lite

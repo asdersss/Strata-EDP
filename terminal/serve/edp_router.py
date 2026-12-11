@@ -13,6 +13,11 @@ the model. Each worker is one sequence. The snapshot is the same bytes as a sing
 MTP or DFlash2 when every worker was started with that drafter. Temperature 0 is the path that can
 match a single engine. A sampled decode worker starts its own random stream, so later tokens are
 not the single engine's sequence.
+
+When a prefill command uses `--layer-split` and names a card a decode command also uses, the two
+processes are not started together. The router keeps the snapshot, quits the prefill process, and
+starts decode only after that process has exited. A prefill and a decode on different cards stay
+up together, as before.
 """
 
 from __future__ import annotations
@@ -65,6 +70,8 @@ def _is_down(exc: BaseException) -> bool:
 
 
 def _engine_dead(engine) -> bool:
+    if engine is None:
+        return True
     check = getattr(engine, "alive", None)
     if not callable(check):
         return False
@@ -424,6 +431,35 @@ def _gpu_ids(argv: list[str]) -> list[str]:
     return found
 
 
+def _decode_cards(argv: list[str]) -> set[str]:
+    """Cards a decode worker will load. No `--gpu` and no `--device` means card 0, which is the engine default."""
+    found = set(_gpu_ids(argv))
+    device = _flag(argv, "--device")
+    if device:
+        found.add(device)
+    if not found:
+        found.add("0")
+    return found
+
+
+def release_schedule(prefills: list[list[str]], decodes: list[list[str]]) -> bool:
+    """True when a layer-split prefill names a card a decode worker also uses.
+
+    Those two processes cannot be resident together. The router keeps the snapshot,
+    quits the prefill process, and only then starts decode.
+    """
+    for pre in prefills:
+        if not _flag(pre, "--layer-split"):
+            continue
+        cards = set(_gpu_ids(pre))
+        if not cards:
+            continue
+        for dec in decodes:
+            if cards & _decode_cards(dec):
+                return True
+    return False
+
+
 def gpu_warnings(prefills: list[list[str]], decodes: list[list[str]]) -> list[str]:
     seen: dict[str, list[str]] = {}
     labelled = [("prefill", i, argv) for i, argv in enumerate(prefills)]
@@ -475,6 +511,14 @@ def plan(prefill_cmd, decode_cmd, host: str, port: int, queue_timeout: float = 6
         "wired": _wired(drafter, len(prefill_argv), len(decode_argv)),
         "not_wired": "the strata qwen4exp GGUF binary, Metal, SYCL, Loop, pictures, parallel slots, a separate vision role, the router splitting one worker across cards",
     }
+    if release_schedule(prefill_argv, decode_argv):
+        described["schedule"] = "release"
+        described["schedule_note"] = (
+            "The layer-split prefill uses a card the decode worker also uses. "
+            "The router starts that prefill, keeps the snapshot, quits the process, then starts decode."
+        )
+    else:
+        described["schedule"] = "resident"
     warnings = gpu_warnings(prefill_argv, decode_argv)
     if warnings:
         described["gpu_warnings"] = warnings
@@ -503,7 +547,7 @@ class WorkerPool:
         self.queue_timeout = queue_timeout
         self.configured = len(workers)
         self.workers = list(workers)
-        self._idle: deque[Worker] = deque(workers)
+        self._idle: deque[Worker] = deque(worker for worker in workers if worker.alive)
         self._tickets: deque[object] = deque()
         self._waiting = 0
         self._restarting = 0
@@ -576,6 +620,37 @@ class WorkerPool:
         with self._cv:
             return any(worker.alive and worker.index not in tried for worker in self.workers)
 
+    def snapshot(self) -> list[Worker]:
+        with self._cv:
+            return list(self.workers)
+
+    def take_running(self) -> list[Worker]:
+        """Mark the live workers of this role idle-no-more. The caller stops their processes."""
+        with self._cv:
+            running = [worker for worker in self.workers if worker.alive]
+            for worker in running:
+                worker.alive = False
+            self._idle = deque(worker for worker in self._idle if worker.alive)
+            self._cv.notify_all()
+            return running
+
+    def install(self, fresh: Worker) -> None:
+        """Put a newly started worker back in this role, replacing the parked one with the same index."""
+        leftover = None
+        with self._cv:
+            if self._closed:
+                leftover = fresh
+            else:
+                fresh.alive = True
+                fresh.retired = False
+                self.workers = [item for item in self.workers if item.index != fresh.index]
+                self._idle = deque(item for item in self._idle if item.index != fresh.index)
+                self.workers.append(fresh)
+                self._idle.append(fresh)
+            self._cv.notify_all()
+        if leftover is not None and leftover.engine is not None:
+            leftover.engine.close()
+
     def finish_restart(self, fresh: Worker | None) -> None:
         leftover = None
         with self._cv:
@@ -604,6 +679,8 @@ class WorkerPool:
             self._idle.clear()
             self._cv.notify_all()
         for worker in closing:
+            if worker.engine is None:
+                continue
             try:
                 worker.engine.close()
             except Exception:
@@ -667,7 +744,8 @@ class SubprocessEngine(LineEngine):
         line, self._buf = self._buf.split(b"\n", 1)
         return line.decode("utf-8", "replace").rstrip("\r")
 
-    def _close(self) -> None:
+    def shutdown(self, timeout: float) -> None:
+        """Ask the worker to exit and wait until the process is gone, so its cards are free."""
         if self.proc.poll() is not None:
             return
         try:
@@ -675,9 +753,16 @@ class SubprocessEngine(LineEngine):
         except (BrokenPipeError, OSError):
             pass
         try:
-            self.proc.wait(timeout=5)
+            self.proc.wait(timeout=max(0.1, timeout))
         except subprocess.TimeoutExpired:
             self.proc.kill()
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def _close(self) -> None:
+        self.shutdown(5)
 
 
 def _sampling(body: dict) -> dict:
@@ -716,13 +801,15 @@ def _workers_of(role: str, single: LineEngine, many) -> list[Worker]:
 class Router:
     def __init__(self, prefill: LineEngine, decode: LineEngine, eos: set[int], timeout: float,
                  kv_format: int | None, api_key: str, queue_timeout: float | None = None,
-                 prefills=None, decodes=None, restart=None):
+                 prefills=None, decodes=None, restart=None, release: bool = False):
         self.eos = eos
         self.timeout = timeout
         self.kv_format = kv_format
         self.api_key = api_key
         self.queue_timeout = self.timeout if queue_timeout is None else queue_timeout
         self._restart = restart
+        self.release = release
+        self._release_lock = threading.Lock()
         self.prefill_pool = WorkerPool("prefill", _workers_of("prefill", prefill, prefills), self.queue_timeout)
         self.decode_pool = WorkerPool("decode", _workers_of("decode", decode, decodes), self.queue_timeout)
         self.prefill = self.prefill_pool.workers[0].engine
@@ -731,8 +818,11 @@ class Router:
     def health(self) -> dict:
         prefill = self.prefill_pool.stats()
         decode = self.decode_pool.stats()
-        status = "ok" if prefill["alive"] and decode["alive"] else "degraded"
-        return {
+        if self.release:
+            status = "ok" if prefill["configured"] and decode["configured"] else "degraded"
+        else:
+            status = "ok" if prefill["alive"] and decode["alive"] else "degraded"
+        out = {
             "edp": "qwen4-35b-a3b",
             "status": status,
             "prefill_workers": prefill["configured"],
@@ -746,6 +836,9 @@ class Router:
             "prefill_restarting": prefill["restarting"],
             "decode_restarting": decode["restarting"],
         }
+        if self.release:
+            out["schedule"] = "release"
+        return out
 
     def _can_restart(self, worker: Worker) -> bool:
         return self._restart is not None or bool(worker.argv)
@@ -836,7 +929,40 @@ class Router:
                     break
         raise RouterError(str(last) if last else "the decode worker failed")
 
-    def generate(self, body: dict) -> dict:
+    def _stop_engine(self, engine) -> None:
+        if engine is None:
+            return
+        shutdown = getattr(engine, "shutdown", None)
+        if callable(shutdown):
+            shutdown(max(self.timeout, 5))
+            return
+        try:
+            engine.close()
+        except Exception:
+            pass
+
+    def _park(self, pool: WorkerPool) -> None:
+        for worker in pool.take_running():
+            self._stop_engine(worker.engine)
+
+    def _ensure(self, pool: WorkerPool) -> None:
+        for worker in pool.snapshot():
+            if worker.alive and not _engine_dead(worker.engine):
+                continue
+            fresh = self._spawn(worker)
+            if fresh is None:
+                raise RouterUnavailable(f"no {pool.role} worker is running")
+            pool.install(fresh)
+
+    def _acquire_release(self) -> None:
+        if self.queue_timeout == 0:
+            got = self._release_lock.acquire(blocking=False)
+        else:
+            got = self._release_lock.acquire(timeout=self.queue_timeout)
+        if not got:
+            raise RouterBusy("the cards are in use")
+
+    def _generate_resident(self, body: dict) -> dict:
         ids = _prompt_ids(body)
         max_new = int(body.get("max_tokens", body.get("max_new", 16)))
         if max_new < 1:
@@ -849,6 +975,33 @@ class Router:
             result["prefill_worker"] = pre["prefill_worker"]
             return self._payload(ids, result)
         return self._payload(ids, self._decode(ids, max_new, sampling, pre))
+
+    def _generate_release(self, body: dict) -> dict:
+        """One request when prefill and decode share a card. Only one of those processes is alive at a time."""
+        self._acquire_release()
+        try:
+            ids = _prompt_ids(body)
+            max_new = int(body.get("max_tokens", body.get("max_new", 16)))
+            if max_new < 1:
+                raise RouterError("max_new must be at least 1")
+            sampling = _sampling(body)
+            self._park(self.decode_pool)
+            self._ensure(self.prefill_pool)
+            pre = self._prefill(ids, max_new, sampling)
+            if pre["early"] is not None:
+                result = pre["early"]
+                result["prefill_worker"] = pre["prefill_worker"]
+                return self._payload(ids, result)
+            self._park(self.prefill_pool)
+            self._ensure(self.decode_pool)
+            return self._payload(ids, self._decode(ids, max_new, sampling, pre))
+        finally:
+            self._release_lock.release()
+
+    def generate(self, body: dict) -> dict:
+        if self.release:
+            return self._generate_release(body)
+        return self._generate_resident(body)
 
     def _payload(self, ids: list[int], result: dict) -> dict:
         text = " ".join(str(t) for t in result["token_ids"])
@@ -995,18 +1148,31 @@ def main(args) -> int:
             return 2
         kv = KV_ID[args.kv]
     timeout = float(args.ready_timeout)
+    release = described["schedule"] == "release"
     prefills: list[Worker] = []
+    decodes: list[Worker] = []
     try:
         prefills = _start_role(described["prefill_cmds"], "prefill", timeout)
-        decodes = _start_role(described["decode_cmds"], "decode", timeout)
+        if release:
+            sys.stderr.write(
+                "edp: the layer-split prefill uses a card the decode worker also uses. "
+                "Decode starts after that prefill process exits.\n"
+            )
+            for index, argv in enumerate(described["decode_cmds"]):
+                parked = Worker("decode", index, None, argv)
+                parked.alive = False
+                decodes.append(parked)
+        else:
+            decodes = _start_role(described["decode_cmds"], "decode", timeout)
     except (RouterError, OSError) as exc:
         for worker in prefills:
-            worker.engine.close()
+            if worker.engine is not None:
+                worker.engine.close()
         sys.stderr.write(f"edp: {exc}\n")
         return 1
     router = Router(
         prefills[0].engine, decodes[0].engine, _eos(args.eos), timeout, kv, args.api_key or "",
-        queue_timeout, prefills=prefills, decodes=decodes,
+        queue_timeout, prefills=prefills, decodes=decodes, release=release,
     )
     serve_http(router, args.host, args.port)
     return 0

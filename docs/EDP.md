@@ -198,17 +198,78 @@ The cards do not need NVLink or peer access. Between the two halves, the engine 
 
 A prompt that arrives as several chunks overlaps the two cards. While card 1 runs chunk i through its layers, card 0 runs chunk i+1 through its layers. The chunks stay the same size as a one-card prefill, so the token ids stay the same. The first chunk has to finish on card 0 before card 1 can start, and the last chunk has no successor, so a two-chunk prompt overlaps one of the two. A prompt that fits in one chunk does not overlap.
 
-The snapshot is the same EDP1 / Q4A3 version 1 blob, in the same section order, including MTP (kinds 12-14) and DFlash2 (kinds 15-16) when those workers were started with the drafter. A one-GPU decode imports it with no format change. `--edp-role prefill` works with the split. `--edp-role decode` refuses it.
+The snapshot is the same EDP1 / Q4A3 version 1 blob, in the same section order, including MTP (kinds 12-14) and DFlash2 (kinds 15-16) when those workers were started with the drafter. A one-GPU decode imports it with no format change. `--edp-role prefill` works with the split. `--edp-role decode` refuses the flag. The worker commands do not change for this hand-off: the prefill command adds `--layer-split`, and the decode command stays one card.
 
 Pass the same `--mtp` or `--dflash2` and the same `--spec` as a one-GPU prefill. MTP and DFlash2 on a split prefill need `--serve --edp-role prefill`. A verify window is not split, so `--ids` with a drafter is refused. Plain `--ids` without a drafter can run the split, including a one-token step, but the supported decode is still one card importing the blob.
 
 CUDA graphs stay off on a split stage. A one-token chunk uses the same eager kernels a longer chunk already uses.
 
-The split uses both cards. Do not start a decode worker beside it. Two 32 GB cards cannot hold a split prefill and a second copy of the model at the same time. Run the prefill, keep the snapshot, quit that process, then start decode on a card that is free.
+The split uses both cards. Two 32 GB cards cannot hold that prefill and a second copy of the model at the same time. `strata edp serve` sees the shared card and does not start decode beside the prefill. It keeps the snapshot, quits the prefill process, and starts the decode worker after that process has exited. `strata edp plan` prints `"schedule": "release"` for that pair, and `"schedule": "resident"` when the decode card is not one of the split cards. A resident pair, such as prefill on card 0 and decode on card 1 with no `--layer-split`, still starts both workers and leaves them up. `/health` stays `ok` while decode is waiting for the prefill to finish; `decode_alive` is 0 until a request needs it. The next request quits decode, starts the prefill again, and repeats the same hand-off.
 
 `DONE` on the prefill worker is `DONE <made> <prompt_tokens> <prompt_ms> ...`. `prompt_ms` is the third number. It includes both cards. `INFO` prints `tier=A` when every expert that card loaded is in VRAM, and `tier=B` when either card left experts in pinned host memory. The load lines name each card: `experts: N in VRAM, M in pinned host memory`.
 
-No measured times are given here. Compare a one-GPU prefill and a two-GPU prefill on the same machine, temperature 0, and check that the token ids match.
+Checked at `5c8b044ca` on 2× RTX 5090, chunk 1024, tier A, temperature 0. Overlapped split `prompt_ms` against one GPU: 4096 plain 274 vs 378, MTP 331 vs 435; 8192 plain 511 vs 761, MTP 644 vs 898; 16384 plain 986 vs 1528, MTP 1272 vs 1816. Greedy tokens matched. A one-GPU decode imported each snapshot by hand, and the 64 new tokens matched.
+
+The router hand-off on that same machine is still to be run. Fill in the three paths from that check, then run the serves one at a time. The router stays in the foreground. Send the curl from another terminal. Stop the router before the next serve, so the cards are free.
+
+```sh
+BIN=build-q4lite/strata-q4-lite
+MODEL=/path/to/Qwen4-35B-A3B-Compact.strata
+PLE=/path/to/Qwen4-35B-A3B-PLE-Q4.gguf
+COMMON="--model $MODEL --ple-gguf $PLE --kv int8 --max-context 32768"
+
+python3 - <<'PY'
+import json
+ids = [1, 2, 3, 4] * 1024
+json.dump({"prompt": ids, "max_tokens": 64, "temperature": 0}, open("/tmp/edp-prompt.json", "w"))
+PY
+```
+
+One-GPU EDP. Prefill on card 0, decode on card 1. Both stay up. `strata edp plan` prints `"schedule": "resident"`.
+
+```sh
+terminal/bin/strata edp serve \
+  --prefill-cmd "$BIN --serve --edp-role prefill --gpu 0 $COMMON" \
+  --decode-cmd "$BIN --serve --edp-role decode --gpu 1 $COMMON" \
+  --host 127.0.0.1 --port 8090 --kv int8 --ready-timeout 1800
+```
+
+```sh
+curl -s http://127.0.0.1:8090/v1/completions -H 'Content-Type: application/json' \
+  --data-binary @/tmp/edp-prompt.json -o /tmp/edp-one.json
+```
+
+Two-GPU prefill, then one-GPU decode on card 0. `strata edp plan` must print `"schedule": "release"`. The router log says decode starts after the prefill process exits.
+
+```sh
+terminal/bin/strata edp plan \
+  --prefill-cmd "$BIN --serve --edp-role prefill --layer-split 0,1 $COMMON" \
+  --decode-cmd "$BIN --serve --edp-role decode --gpu 0 $COMMON"
+
+terminal/bin/strata edp serve \
+  --prefill-cmd "$BIN --serve --edp-role prefill --layer-split 0,1 $COMMON" \
+  --decode-cmd "$BIN --serve --edp-role decode --gpu 0 $COMMON" \
+  --host 127.0.0.1 --port 8090 --kv int8 --ready-timeout 1800
+```
+
+```sh
+curl -s http://127.0.0.1:8090/v1/completions -H 'Content-Type: application/json' \
+  --data-binary @/tmp/edp-prompt.json -o /tmp/edp-split.json
+```
+
+The prefill `DONE` line on the router stderr is `DONE <made> <prompt_tokens> <prompt_ms> ...`. `prompt_ms` is the third number. Compare the id lists:
+
+```sh
+python3 - <<'PY'
+import hashlib, json
+one = json.load(open("/tmp/edp-one.json"))["choices"][0]["token_ids"]
+split = json.load(open("/tmp/edp-split.json"))["choices"][0]["token_ids"]
+raw = ",".join(str(t) for t in split).encode()
+print(len(one), len(split), one == split, hashlib.sha256(raw).hexdigest()[:16])
+PY
+```
+
+Repeat both serves with `--mtp $MTP --spec 2` added to every worker command (`MTP` is the same MTP file as the one-GPU run). Plain and MTP are separate runs. The id lists should match inside each pair. A mismatch is the `ERR` line, the commit, and both commands.
 
 ## Limits
 
@@ -218,7 +279,7 @@ No measured times are given here. Compare a one-GPU prefill and a two-GPU prefil
 - The prefill worker forgets the prompt after the push. The decode worker can continue a prompt that extends what it holds; this router sends a fresh hand-off every call.
 - The hand-off is copied to host RAM and then over TCP. A long context needs that much free RAM on the machine, twice for a moment (the blob, and the socket buffer).
 - One section cannot be larger than 4 GiB. A Qwen4 context of about a million tokens stays under that for the pools above.
-- Pictures, the Loop file, and `--parallel` are refused when `--edp-role` is set. Paged KV is refused at the hand-off. MTP and DFlash2 are carried only when every worker is started with that drafter. A separate vision role is not part of this step. A prefill can use `--layer-split` (the next section). Decode cannot. The router does not split a worker for you.
+- Pictures, the Loop file, and `--parallel` are refused when `--edp-role` is set. Paged KV is refused at the hand-off. MTP and DFlash2 are carried only when every worker is started with that drafter. A separate vision role is not part of this step. A prefill can use `--layer-split` (the next section). Decode cannot. The router does not split a worker across cards. When that prefill names a card the decode worker also uses, the router quits the prefill process before it starts decode.
 - Every worker in the pool must use the same MTP file or the same DFlash2 pack, the same `--kv`, and the same `--spec`. If two cards pick different speculative widths, the decode worker stops with `ERR` instead of guessing. Host draft sources (`--lookup`) are rebuilt from the token ids on the decode worker; that path was not run on a GPU for this change.
 - Failed import clears the decode worker. The next request needs a new hand-off.
 
@@ -234,7 +295,7 @@ EDP 在这里就是 prefill / decode 拆开：一个进程读提示，一个进�
 
 每个进程要装得下整个模型，这是平常的用法。`--kv`、模型文件要一致。decode 的上下文不能短于这条提示。`strata edp serve` 会自己拉起这些引擎命令，不要再手动各启动一次。只给一条 `--prefill-cmd` 和一条 `--decode-cmd` 时，还是原来的一 P 一 D。
 
-也可以只把 prefill 按层拆到两张卡：`--layer-split 0,1`，或 `--layer-split 0,1:20`（0 到 19 层在卡 0，20 到 39 层在卡 1）。不写这个参数时，行为和以前一样。每张卡只装自己的层和自己的 GDN / KV / indexer。两边都有 token embedding。输出头、MTP、DFlash2 在第二张卡。两卡之间走主机内存里的残差 `h` 和一份 PLE 卷积历史，不需要 NVLink。提示分成多段时，卡 1 在跑第 i 段，卡 0 就在跑第 i+1 段。第一段要等卡 0 跑完，最后一段没有下一段，所以只有一段的提示不会重叠。快照仍是版本 1，单卡 decode 照旧导入。decode 不能加这个参数。拆开的 prefill 占满两张卡，要先退出，再在空出来的卡上启动 decode。`DONE` 的第三个数是 `prompt_ms`。`tier=A` 表示每张卡上自己的专家都在显存里；`tier=B` 表示至少一张卡把专家留在了主机固定内存。这里没有测速数字。
+也可以只把 prefill 按层拆到两张卡：`--layer-split 0,1`，或 `--layer-split 0,1:20`（0 到 19 层在卡 0，20 到 39 层在卡 1）。不写这个参数时，行为和以前一样。每张卡只装自己的层和自己的 GDN / KV / indexer。两边都有 token embedding。输出头、MTP、DFlash2 在第二张卡。两卡之间走主机内存里的残差 `h` 和一份 PLE 卷积历史，不需要 NVLink。提示分成多段时，卡 1 在跑第 i 段，卡 0 就在跑第 i+1 段。第一段要等卡 0 跑完，最后一段没有下一段，所以只有一段的提示不会重叠。快照仍是版本 1，单卡 decode 照旧导入。decode 不能加这个参数。拆开的 prefill 占满两张卡。`strata edp serve` 发现 decode 用了其中一张卡时，不会让两个进程同时占着卡：它留下快照，退出 prefill，再启动 decode。`strata edp plan` 这时打印 `"schedule": "release"`。decode 的卡不在拆分里时，仍是 `"schedule": "resident"`，两个进程一起启动。`DONE` 的第三个数是 `prompt_ms`。`tier=A` 表示每张卡上自己的专家都在显存里；`tier=B` 表示至少一张卡把专家留在了主机固定内存。在 2× RTX 5090、提交 `5c8b044ca`、chunk 1024、tier A、温度 0 上，重叠拆分相对单卡的 `prompt_ms`：4096 纯 274 对 378，MTP 331 对 435；8192 纯 511 对 761，MTP 644 对 898；16384 纯 986 对 1528，MTP 1272 对 1816。贪心 token 一致，单卡 decode 手工导入后 64 个新 token 也一致。路由器这条交接还没有在这台机器上跑过。
 
 ```sh
 strata edp serve \

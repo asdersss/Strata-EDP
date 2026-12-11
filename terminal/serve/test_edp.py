@@ -285,6 +285,8 @@ class Router(unittest.TestCase):
         self.assertEqual(described["decode_workers"], 1)
         self.assertEqual(described["pairing"], "any prefill worker to any decode worker")
         self.assertIn("1 prefill, 1 decode", described["wired"])
+        self.assertEqual(described["schedule"], "resident")
+        self.assertNotIn("schedule_note", described)
         self.assertNotIn("gpu_warnings", described)
 
     def test_plan_accepts_a_matching_drafter_and_refuses_a_mismatch(self):
@@ -591,11 +593,85 @@ class Pool(unittest.TestCase):
             ["strata-q4-lite --serve --edp-role decode --model a.strata --gpu 1"],
             "127.0.0.1", 8090)
         self.assertTrue(split["gpu_warnings"])
+        self.assertEqual(split["schedule"], "release")
+        self.assertIn("quits the process", split["schedule_note"])
+        implied = rt.plan(
+            ["strata-q4-lite --serve --edp-role prefill --model a.strata --layer-split 0,1"],
+            ["strata-q4-lite --serve --edp-role decode --model a.strata"],
+            "127.0.0.1", 8090)
+        self.assertEqual(implied["schedule"], "release")
         clear = rt.plan(
             ["strata-q4-lite --serve --edp-role prefill --model a.strata --layer-split 0,1:20"],
             ["strata-q4-lite --serve --edp-role decode --model a.strata --gpu 2"],
             "127.0.0.1", 8090)
         self.assertNotIn("gpu_warnings", clear)
+        self.assertEqual(clear["schedule"], "resident")
+
+    def test_a_shared_card_quits_prefill_before_decode_starts(self):
+        order = []
+
+        def arm(lane, role):
+            def close():
+                order.append("quit-" + role)
+                lane.inbound.put("QUIT")
+            lane.engine._close = close
+            return lane
+
+        pre = arm(Lane("prefill", 0).ready(), "prefill")
+        spawned = []
+
+        def restart(worker):
+            order.append("start-" + worker.role)
+            lane = arm(Lane(worker.role, worker.index).ready(), worker.role)
+            spawned.append(lane)
+            return rt.Worker(worker.role, worker.index, lane.engine, list(worker.argv or [worker.role]))
+
+        pre_worker = rt.Worker("prefill", 0, pre.engine, ["prefill"])
+        dec_worker = rt.Worker("decode", 0, None, ["decode"])
+        dec_worker.alive = False
+        router = rt.Router(
+            pre.engine, None, {248046, 248044}, 5, 1, "", 5,
+            prefills=[pre_worker], decodes=[dec_worker], restart=restart, release=True,
+        )
+        health = router.health()
+        self.assertEqual(health["status"], "ok")
+        self.assertEqual(health["schedule"], "release")
+        self.assertEqual(health["prefill_alive"], 1)
+        self.assertEqual(health["decode_alive"], 0)
+        result = router.generate({"prompt": [1, 2, 3, 4], "max_tokens": 4, "temperature": 0})
+        self.assertEqual(order, ["quit-prefill", "start-decode"])
+        ids = result["choices"][0]["token_ids"]
+        self.assertEqual(ids[0], 1000)
+        self.assertEqual(result["edp"]["prefill_worker"], 0)
+        self.assertEqual(result["edp"]["decode_worker"], 0)
+        self.assertGreater(spawned[0].imported[0], 0)
+        order.clear()
+        again = router.generate({"prompt": [1, 2, 3, 4], "max_tokens": 4, "temperature": 0})
+        self.assertEqual(order, ["quit-decode", "start-prefill", "quit-prefill", "start-decode"])
+        self.assertEqual(again["choices"][0]["token_ids"][0], ids[0])
+        router.close()
+
+    def test_shutdown_returns_after_the_process_exits(self):
+        script = (
+            "import sys\n"
+            "sys.stdout.write('INFO engine=x edp=prefill\\nREADY 8 stop\\n')\n"
+            "sys.stdout.flush()\n"
+            "for line in sys.stdin:\n"
+            "    if line.strip() == 'QUIT':\n"
+            "        break\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "worker.py")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(script)
+            engine = rt.SubprocessEngine([sys.executable, "-u", path])
+            try:
+                rt.wait_ready(engine, 5, "prefill")
+                engine.shutdown(5)
+                self.assertIsNotNone(engine.proc.poll())
+            finally:
+                if engine.proc.poll() is None:
+                    engine.proc.kill()
 
     def test_any_prefill_can_hand_off_to_any_decode(self):
         prefills = [Lane("prefill", i).ready() for i in range(3)]

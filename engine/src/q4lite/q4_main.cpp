@@ -495,7 +495,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         o.device = o.split.dev1;   // logits, the head, MTP and DFlash2 live on the later card
-        std::fprintf(stderr, "q4-lite: layer-split gpu %d layers [0, %d), gpu %d layers [%d, %d). The hop is the residual h (hc*D floats per token) and the PLE conv history, through pinned host memory. Each card loads only its own layers. Decode stays one card. The elastic expert tier stays off.\n",
+        std::fprintf(stderr, "q4-lite: layer-split gpu %d layers [0, %d), gpu %d layers [%d, %d). The hop is the residual h (hc*D floats per token) and the PLE conv history, through pinned host memory. While card 1 runs a chunk, card 0 runs the next one. Each card loads only its own layers. Decode stays one card. The elastic expert tier stays off.\n",
                      o.split.dev0, o.split.cut, o.split.dev1, o.split.cut, nlay);
     }
     if (!o.mtp.empty()) {   // CUDA and HIP

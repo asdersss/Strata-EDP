@@ -329,6 +329,10 @@ struct Q4Engine::Impl {
     float* hop_ple = nullptr;          // pinned PLE conv history
     float* hop_taps = nullptr;         // pinned DFlash2 taps for one chunk
     size_t hop_h_bytes = 0, hop_ple_bytes = 0, hop_taps_bytes = 0;
+    cudaEvent_t ev_hop_h2d = nullptr;  // recorded on this card after the residual H2D, so the next chunk's D2H can reuse the pinned buffer
+    bool pipe_have = false;            // the first card has already run the next chunk; its residual is in the hop buffers
+    int pipe_n = 0;
+    std::vector<int> pipe_ids;
     bool tree_req = false;
     bool cond_req = false;
     const gpu::BwTree16Dev* tree_cur = nullptr;
@@ -677,7 +681,11 @@ void Q4Engine::destroy() {
     if (I.hop_h) { cudaFreeHost(I.hop_h); I.hop_h = nullptr; }
     if (I.hop_ple) { cudaFreeHost(I.hop_ple); I.hop_ple = nullptr; }
     if (I.hop_taps) { cudaFreeHost(I.hop_taps); I.hop_taps = nullptr; }
+    if (I.ev_hop_h2d) { cudaEventDestroy(I.ev_hop_h2d); I.ev_hop_h2d = nullptr; }
     I.hop_h_bytes = I.hop_ple_bytes = I.hop_taps_bytes = 0;
+    I.pipe_have = false;
+    I.pipe_n = 0;
+    I.pipe_ids.clear();
     I.prev = nullptr;
     for (cudaGraphExec_t g : I.gexec) if (g) cudaGraphExecDestroy(g);
     I.gexec.clear();
@@ -801,6 +809,9 @@ void Q4Engine::set_graphs(bool on) { if (p_) p_->graphs = on && p_->graphs; }
 
 void Q4Engine::reset() {
     Impl& I = *p_;
+    I.pipe_have = false;
+    I.pipe_n = 0;
+    I.pipe_ids.clear();
     if (I.prev) {
         cudaSetDevice(I.prev->opt.device);
         I.prev->reset();
@@ -886,8 +897,23 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         return false;
     }
     if (I.prev) {
-        if (!I.prev->forward(ids, N, 0, nullptr, err, nullptr)) return false;
-        if (!pull_prev_stage(N, err)) return false;
+        // A previous call already ran this chunk on the first card while this card ran the chunk before it.
+        // Adopt that residual. Otherwise run the first card now (the first chunk of a prompt, or a one-chunk prompt).
+        if (I.pipe_have) {
+            bool same = I.pipe_n == N && static_cast<int>(I.pipe_ids.size()) == N;
+            for (int i = 0; same && i < N; ++i) same = I.pipe_ids[i] == ids[i];
+            if (!same) {
+                err = "layer-split: this chunk is not the one the first card already ran";
+                return false;
+            }
+            if (!cu_ok(cudaSetDevice(opt.device), "layer-split cudaSetDevice", err)) return false;
+            s8f_skip_use_device(opt.device);
+            if (!hop_h2d(N, err)) return false;
+            I.pipe_have = false;
+        } else {
+            if (!I.prev->forward(ids, N, 0, nullptr, err, nullptr)) return false;
+            if (!pull_prev_stage(N, err)) return false;
+        }
     } else if (stage_partial) {
         if (!cu_ok(cudaSetDevice(opt.device), "layer-split cudaSetDevice", err)) return false;
         s8f_skip_use_device(opt.device);
@@ -2228,6 +2254,20 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (!run_layer(il)) return false;
     }
     if (opt.layer_hi == c.n_layers) f_final(s);   // the earlier card stops on the residual h; the final mixer lives on the last card
+    // This card's kernels are queued. Run the next chunk on the first card now, so the two cards overlap.
+    // hint_next is the next forward()'s ids (the serve loop sets it for every chunk but the last).
+    // A picture row list, a capture, or a profile sync would make that prefetch wrong, so those stay serial.
+    std::vector<int> pipe_next;
+    if (I.prev && !I.hint.empty() && !opt.profile && !opt.capture && embd_in == nullptr && !I.loop)
+        pipe_next.assign(I.hint.begin(), I.hint.end());
+    if (!pipe_next.empty()) {
+        if (!launch_next_chunk(pipe_next.data(), static_cast<int>(pipe_next.size()), err)) {
+            cudaSetDevice(opt.device);
+            s8f_skip_use_device(opt.device);
+            cudaStreamSynchronize(s);
+            return false;
+        }
+    }
     if (I.ple && I.has_ple && !I.hint.empty() && !opt.profile) {
         // the whole chunk is queued: gather the PLE rows of the next chunk (host hash + table reads) while the GPU works
         const int n2 = static_cast<int>(I.hint.size());
@@ -2243,6 +2283,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         }
         I.hint.clear();
     }
+    if (I.prev) I.hint.clear();   // a split stage must not keep a stale next-chunk hint into the following forward()
     capture(c.n_layers, "mixer_out", I.x, D);
     sec("hc_final");
     if (n_logits > 0 && logits) {
@@ -2650,9 +2691,13 @@ bool Q4Engine::set_prev_stage(Q4Engine* prev, std::string& err) {
     }
     if (prev->opt.device == opt.device) { err = "layer-split: the two stages are the same card"; return false; }
     Impl& I = *p_;
+    if (I.ev_hop_h2d) { cudaEventDestroy(I.ev_hop_h2d); I.ev_hop_h2d = nullptr; }
     if (I.hop_h) { cudaFreeHost(I.hop_h); I.hop_h = nullptr; }
     if (I.hop_ple) { cudaFreeHost(I.hop_ple); I.hop_ple = nullptr; }
     I.hop_h_bytes = I.hop_ple_bytes = 0;
+    I.pipe_have = false;
+    I.pipe_n = 0;
+    I.pipe_ids.clear();
     I.prev = prev;
     I.graphs = false;
     prev->p_->graphs = false;
@@ -2681,26 +2726,33 @@ bool Q4Engine::set_prev_stage(Q4Engine* prev, std::string& err) {
             return false;
         }
     }
+    if (cudaEventCreateWithFlags(&I.ev_hop_h2d, cudaEventDisableTiming) != cudaSuccess) {
+        I.ev_hop_h2d = nullptr;
+        cudaFreeHost(I.hop_h);
+        I.hop_h = nullptr;
+        I.hop_h_bytes = 0;
+        if (I.hop_ple) { cudaFreeHost(I.hop_ple); I.hop_ple = nullptr; I.hop_ple_bytes = 0; }
+        I.prev = nullptr;
+        err = "layer-split: the hop event failed";
+        return false;
+    }
     return true;
 }
 
-bool Q4Engine::pull_prev_stage(int N, std::string& err) {
+// Device is the earlier card. Copies that card's finished residual into the pinned hop. Does not sync.
+bool Q4Engine::hop_d2h(int N, std::string& err) {
     Impl& I = *p_;
     Q4Engine* prev = I.prev;
     if (!prev || !prev->p_ || !prev->p_->h) { err = "layer-split: the earlier stage is missing"; return false; }
-    if (!cu_ok(cudaSetDevice(prev->opt.device), "layer-split cudaSetDevice", err)) return false;
-    s8f_skip_use_device(prev->opt.device);
     const size_t hb = static_cast<size_t>(N) * static_cast<size_t>(m_->cfg.hcD()) * sizeof(float);
     if (hb > I.hop_h_bytes || !I.hop_h) { err = "layer-split: the chunk is larger than the residual hop"; return false; }
     if (!cu_ok(cudaMemcpyAsync(I.hop_h, prev->p_->h, hb, cudaMemcpyDeviceToHost, prev->p_->s), "layer-split residual D2H", err)) return false;
     const bool hop_ple = I.hop_ple && I.ple_hist && prev->p_->ple_hist && I.hop_ple_bytes;
     if (hop_ple && !cu_ok(cudaMemcpyAsync(I.hop_ple, prev->p_->ple_hist, I.hop_ple_bytes, cudaMemcpyDeviceToHost, prev->p_->s), "layer-split PLE D2H", err)) return false;
-    size_t tb = 0;
-    const bool hop_taps = I.n_taps > 0 && prev->p_->n_taps > 0;
-    if (hop_taps) {
+    if (I.n_taps > 0 && prev->p_->n_taps > 0) {
         if (I.n_taps != prev->p_->n_taps) { err = "layer-split: the two stages do not share the DFlash2 tap list"; return false; }
         if (!I.d_taps || !prev->p_->d_taps) { err = "layer-split: DFlash2 taps are missing on a stage"; return false; }
-        tb = static_cast<size_t>(N) * static_cast<size_t>(I.n_taps) * static_cast<size_t>(m_->cfg.D) * sizeof(float);
+        const size_t tb = static_cast<size_t>(N) * static_cast<size_t>(I.n_taps) * static_cast<size_t>(m_->cfg.D) * sizeof(float);
         if (tb > I.hop_taps_bytes) {
             if (I.hop_taps) cudaFreeHost(I.hop_taps);
             I.hop_taps = nullptr;
@@ -2714,12 +2766,60 @@ bool Q4Engine::pull_prev_stage(int N, std::string& err) {
         }
         if (!cu_ok(cudaMemcpyAsync(I.hop_taps, prev->p_->d_taps, tb, cudaMemcpyDeviceToHost, prev->p_->s), "layer-split taps D2H", err)) return false;
     }
+    return true;
+}
+
+// Device is this card. Copies the pinned hop onto this card and records the event that frees the hop buffer.
+bool Q4Engine::hop_h2d(int N, std::string& err) {
+    Impl& I = *p_;
+    Q4Engine* prev = I.prev;
+    const size_t hb = static_cast<size_t>(N) * static_cast<size_t>(m_->cfg.hcD()) * sizeof(float);
+    if (!I.hop_h || hb > I.hop_h_bytes) { err = "layer-split: the chunk is larger than the residual hop"; return false; }
+    if (!cu_ok(cudaMemcpyAsync(I.h, I.hop_h, hb, cudaMemcpyHostToDevice, I.s), "layer-split residual H2D", err)) return false;
+    const bool hop_ple = I.hop_ple && I.ple_hist && prev && prev->p_ && prev->p_->ple_hist && I.hop_ple_bytes;
+    if (hop_ple && !cu_ok(cudaMemcpyAsync(I.ple_hist, I.hop_ple, I.hop_ple_bytes, cudaMemcpyHostToDevice, I.s), "layer-split PLE H2D", err)) return false;
+    if (I.n_taps > 0 && prev && prev->p_ && prev->p_->n_taps > 0 && I.hop_taps && I.d_taps) {
+        const size_t tb = static_cast<size_t>(N) * static_cast<size_t>(I.n_taps) * static_cast<size_t>(m_->cfg.D) * sizeof(float);
+        if (tb > I.hop_taps_bytes) { err = "layer-split: the tap hop is short"; return false; }
+        if (!cu_ok(cudaMemcpyAsync(I.d_taps, I.hop_taps, tb, cudaMemcpyHostToDevice, I.s), "layer-split taps H2D", err)) return false;
+    }
+    if (I.ev_hop_h2d && !cu_ok(cudaEventRecord(I.ev_hop_h2d, I.s), "layer-split hop event", err)) return false;
+    return true;
+}
+
+bool Q4Engine::pull_prev_stage(int N, std::string& err) {
+    Impl& I = *p_;
+    Q4Engine* prev = I.prev;
+    if (!prev || !prev->p_) { err = "layer-split: the earlier stage is missing"; return false; }
+    if (!cu_ok(cudaSetDevice(prev->opt.device), "layer-split cudaSetDevice", err)) return false;
+    s8f_skip_use_device(prev->opt.device);
+    if (!hop_d2h(N, err)) return false;
     if (!cu_ok(cudaStreamSynchronize(prev->p_->s), "layer-split hop", err)) return false;
     if (!cu_ok(cudaSetDevice(opt.device), "layer-split cudaSetDevice", err)) return false;
     s8f_skip_use_device(opt.device);
-    if (!cu_ok(cudaMemcpyAsync(I.h, I.hop_h, hb, cudaMemcpyHostToDevice, I.s), "layer-split residual H2D", err)) return false;
-    if (hop_ple && !cu_ok(cudaMemcpyAsync(I.ple_hist, I.hop_ple, I.hop_ple_bytes, cudaMemcpyHostToDevice, I.s), "layer-split PLE H2D", err)) return false;
-    if (hop_taps && !cu_ok(cudaMemcpyAsync(I.d_taps, I.hop_taps, tb, cudaMemcpyHostToDevice, I.s), "layer-split taps H2D", err)) return false;
+    return hop_h2d(N, err);
+}
+
+// The current chunk is already queued on this card. Run ids[0..N) on the first card and leave its residual in the hop.
+// This call waits for the first card. It does not wait for this card, so the two overlap.
+bool Q4Engine::launch_next_chunk(const int* ids, int N, std::string& err) {
+    Impl& I = *p_;
+    Q4Engine* prev = I.prev;
+    if (!prev || !prev->p_ || N < 1) { err = "layer-split: the next chunk is missing"; return false; }
+    if (!prev->forward(ids, N, 0, nullptr, err, nullptr)) return false;
+    if (!I.ev_hop_h2d || !cu_ok(cudaStreamWaitEvent(prev->p_->s, I.ev_hop_h2d, 0), "layer-split hop wait", err)) {
+        if (err.empty()) err = "layer-split: the hop event is missing";
+        return false;
+    }
+    if (!cu_ok(cudaSetDevice(prev->opt.device), "layer-split cudaSetDevice", err)) return false;
+    s8f_skip_use_device(prev->opt.device);
+    if (!hop_d2h(N, err)) return false;
+    if (!cu_ok(cudaStreamSynchronize(prev->p_->s), "layer-split next chunk", err)) return false;
+    I.pipe_ids.assign(ids, ids + N);
+    I.pipe_n = N;
+    I.pipe_have = true;
+    if (!cu_ok(cudaSetDevice(opt.device), "layer-split cudaSetDevice", err)) return false;
+    s8f_skip_use_device(opt.device);
     return true;
 }
 
@@ -2734,6 +2834,7 @@ bool Q4Engine::edp_export(std::vector<uint8_t>& blob, int first_token, std::stri
     if (!p_ || !m_ || !p_->mix) { err = "edp: engine is not initialised"; return false; }
     Impl& I = *p_;
     if (I.nslots != 1 || I.cur != 0) { err = "edp: one sequence per worker in this version"; return false; }
+    if (I.pipe_have) { err = "edp: the first card still holds a chunk the second card has not run"; return false; }
     if (pos_ < 1) { err = "edp: nothing has been read"; return false; }
     std::vector<EdpSpan> spans, early, late;
     uint32_t gdn_s = 0, gdn_h = 0;

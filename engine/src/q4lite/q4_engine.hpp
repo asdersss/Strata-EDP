@@ -162,8 +162,9 @@ public:
     using EdpAccept = std::function<bool(uint16_t kind, int16_t layer, uint16_t aux, const uint8_t* payload, uint32_t nbytes, std::string& err)>;
     bool edp_export(std::vector<uint8_t>& blob, int first_token, std::string& err, const EdpAppend& extra = {});
     bool edp_import(const uint8_t* data, size_t n, int& pos_out, int& token_out, std::string& err, const EdpAccept& accept = {});
-    // Pipeline prefill: `prev` owns the earlier layers and is not deleted by this engine. forward() runs it, then
-    // copies the finished residual (and the PLE conv history) through pinned host memory. Not a peer copy.
+    // Pipeline prefill: `prev` owns the earlier layers and is not deleted by this engine. The first chunk runs
+    // there to completion, then this card. While this card runs chunk i, the first card runs chunk i+1.
+    // The residual (and the PLE conv history) crosses through pinned host memory. Not a peer copy.
     bool set_prev_stage(Q4Engine* prev, std::string& err);
     int device() const { return opt.device; }
 
@@ -177,6 +178,9 @@ private:
     struct Impl;
     std::unique_ptr<Impl> p_;
     bool pull_prev_stage(int N, std::string& err);
+    bool hop_d2h(int N, std::string& err);
+    bool hop_h2d(int N, std::string& err);
+    bool launch_next_chunk(const int* ids, int N, std::string& err);
     bool edp_stage_spans(std::vector<EdpSpan>& spans, uint32_t& gdn_s, uint32_t& gdn_h, std::string& err);
     bool layer_split_blocks_window(std::string& err) const;
     GpuModel* m_ = nullptr;

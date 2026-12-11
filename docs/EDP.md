@@ -196,6 +196,8 @@ Each card loads only its own layers, and only its own GDN, KV and indexer state.
 
 The cards do not need NVLink or peer access. Between the two halves, the engine copies the finished residual through pinned host memory. That residual is `h`, `hc` by `D` floats per token. It also copies the one PLE conv history, because a PLE layer can sit on either side of the cut. The copy is not the main engine's mid-layer hand-off. q4lite finishes a layer, including the inject, before the next layer starts.
 
+A prompt that arrives as several chunks overlaps the two cards. While card 1 runs chunk i through its layers, card 0 runs chunk i+1 through its layers. The chunks stay the same size as a one-card prefill, so the token ids stay the same. The first chunk has to finish on card 0 before card 1 can start, and the last chunk has no successor, so a two-chunk prompt overlaps one of the two. A prompt that fits in one chunk does not overlap.
+
 The snapshot is the same EDP1 / Q4A3 version 1 blob, in the same section order, including MTP (kinds 12-14) and DFlash2 (kinds 15-16) when those workers were started with the drafter. A one-GPU decode imports it with no format change. `--edp-role prefill` works with the split. `--edp-role decode` refuses it.
 
 Pass the same `--mtp` or `--dflash2` and the same `--spec` as a one-GPU prefill. MTP and DFlash2 on a split prefill need `--serve --edp-role prefill`. A verify window is not split, so `--ids` with a drafter is refused. Plain `--ids` without a drafter can run the split, including a one-token step, but the supported decode is still one card importing the blob.
@@ -232,7 +234,7 @@ EDP 在这里就是 prefill / decode 拆开：一个进程读提示，一个进�
 
 每个进程要装得下整个模型，这是平常的用法。`--kv`、模型文件要一致。decode 的上下文不能短于这条提示。`strata edp serve` 会自己拉起这些引擎命令，不要再手动各启动一次。只给一条 `--prefill-cmd` 和一条 `--decode-cmd` 时，还是原来的一 P 一 D。
 
-也可以只把 prefill 按层拆到两张卡：`--layer-split 0,1`，或 `--layer-split 0,1:20`（0 到 19 层在卡 0，20 到 39 层在卡 1）。不写这个参数时，行为和以前一样。每张卡只装自己的层和自己的 GDN / KV / indexer。两边都有 token embedding。输出头、MTP、DFlash2 在第二张卡。两卡之间走主机内存里的残差 `h` 和一份 PLE 卷积历史，不需要 NVLink。快照仍是版本 1，单卡 decode 照旧导入。decode 不能加这个参数。拆开的 prefill 占满两张卡，要先退出，再在空出来的卡上启动 decode。`DONE` 的第三个数是 `prompt_ms`。`tier=A` 表示每张卡上自己的专家都在显存里；`tier=B` 表示至少一张卡把专家留在了主机固定内存。这里没有测速数字。
+也可以只把 prefill 按层拆到两张卡：`--layer-split 0,1`，或 `--layer-split 0,1:20`（0 到 19 层在卡 0，20 到 39 层在卡 1）。不写这个参数时，行为和以前一样。每张卡只装自己的层和自己的 GDN / KV / indexer。两边都有 token embedding。输出头、MTP、DFlash2 在第二张卡。两卡之间走主机内存里的残差 `h` 和一份 PLE 卷积历史，不需要 NVLink。提示分成多段时，卡 1 在跑第 i 段，卡 0 就在跑第 i+1 段。第一段要等卡 0 跑完，最后一段没有下一段，所以只有一段的提示不会重叠。快照仍是版本 1，单卡 decode 照旧导入。decode 不能加这个参数。拆开的 prefill 占满两张卡，要先退出，再在空出来的卡上启动 decode。`DONE` 的第三个数是 `prompt_ms`。`tier=A` 表示每张卡上自己的专家都在显存里；`tier=B` 表示至少一张卡把专家留在了主机固定内存。这里没有测速数字。
 
 ```sh
 strata edp serve \

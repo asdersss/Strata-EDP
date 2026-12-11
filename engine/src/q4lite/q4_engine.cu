@@ -329,7 +329,7 @@ struct Q4Engine::Impl {
     float* hop_ple = nullptr;          // pinned PLE conv history
     float* hop_taps = nullptr;         // pinned DFlash2 taps for one chunk
     size_t hop_h_bytes = 0, hop_ple_bytes = 0, hop_taps_bytes = 0;
-    cudaEvent_t ev_hop_h2d = nullptr;  // recorded on this card after the residual H2D, so the next chunk's D2H can reuse the pinned buffer
+    cudaEvent_t ev_hop_h2d = nullptr;  // created on this card; recorded on this card's stream after the residual H2D, so the next chunk's D2H can reuse the pinned buffer
     bool pipe_have = false;            // the first card has already run the next chunk; its residual is in the hop buffers
     int pipe_n = 0;
     std::vector<int> pipe_ids;
@@ -681,7 +681,11 @@ void Q4Engine::destroy() {
     if (I.hop_h) { cudaFreeHost(I.hop_h); I.hop_h = nullptr; }
     if (I.hop_ple) { cudaFreeHost(I.hop_ple); I.hop_ple = nullptr; }
     if (I.hop_taps) { cudaFreeHost(I.hop_taps); I.hop_taps = nullptr; }
-    if (I.ev_hop_h2d) { cudaEventDestroy(I.ev_hop_h2d); I.ev_hop_h2d = nullptr; }
+    if (I.ev_hop_h2d) {
+        cudaSetDevice(opt.device);   // the event belongs to this card; destroy on that device
+        cudaEventDestroy(I.ev_hop_h2d);
+        I.ev_hop_h2d = nullptr;
+    }
     I.hop_h_bytes = I.hop_ple_bytes = I.hop_taps_bytes = 0;
     I.pipe_have = false;
     I.pipe_n = 0;
@@ -2691,7 +2695,6 @@ bool Q4Engine::set_prev_stage(Q4Engine* prev, std::string& err) {
     }
     if (prev->opt.device == opt.device) { err = "layer-split: the two stages are the same card"; return false; }
     Impl& I = *p_;
-    if (I.ev_hop_h2d) { cudaEventDestroy(I.ev_hop_h2d); I.ev_hop_h2d = nullptr; }
     if (I.hop_h) { cudaFreeHost(I.hop_h); I.hop_h = nullptr; }
     if (I.hop_ple) { cudaFreeHost(I.hop_ple); I.hop_ple = nullptr; }
     I.hop_h_bytes = I.hop_ple_bytes = 0;
@@ -2726,6 +2729,18 @@ bool Q4Engine::set_prev_stage(Q4Engine* prev, std::string& err) {
             return false;
         }
     }
+    // cudaEventCreate binds the event to the current device. The earlier card's load is what
+    // just ran, so that device is current here. hop_h2d records the event on this card's stream.
+    // A foreign event recorded there fails the first forward with "invalid resource handle".
+    if (!cu_ok(cudaSetDevice(opt.device), "layer-split cudaSetDevice", err)) {
+        cudaFreeHost(I.hop_h);
+        I.hop_h = nullptr;
+        I.hop_h_bytes = 0;
+        if (I.hop_ple) { cudaFreeHost(I.hop_ple); I.hop_ple = nullptr; I.hop_ple_bytes = 0; }
+        I.prev = nullptr;
+        return false;
+    }
+    if (I.ev_hop_h2d) { cudaEventDestroy(I.ev_hop_h2d); I.ev_hop_h2d = nullptr; }
     if (cudaEventCreateWithFlags(&I.ev_hop_h2d, cudaEventDisableTiming) != cudaSuccess) {
         I.ev_hop_h2d = nullptr;
         cudaFreeHost(I.hop_h);
@@ -2773,6 +2788,8 @@ bool Q4Engine::hop_d2h(int N, std::string& err) {
 bool Q4Engine::hop_h2d(int N, std::string& err) {
     Impl& I = *p_;
     Q4Engine* prev = I.prev;
+    if (!cu_ok(cudaSetDevice(opt.device), "layer-split cudaSetDevice", err)) return false;
+    s8f_skip_use_device(opt.device);
     const size_t hb = static_cast<size_t>(N) * static_cast<size_t>(m_->cfg.hcD()) * sizeof(float);
     if (!I.hop_h || hb > I.hop_h_bytes) { err = "layer-split: the chunk is larger than the residual hop"; return false; }
     if (!cu_ok(cudaMemcpyAsync(I.h, I.hop_h, hb, cudaMemcpyHostToDevice, I.s), "layer-split residual H2D", err)) return false;
@@ -2807,12 +2824,14 @@ bool Q4Engine::launch_next_chunk(const int* ids, int N, std::string& err) {
     Q4Engine* prev = I.prev;
     if (!prev || !prev->p_ || N < 1) { err = "layer-split: the next chunk is missing"; return false; }
     if (!prev->forward(ids, N, 0, nullptr, err, nullptr)) return false;
+    // The event lives on this card and was recorded after the previous H2D. The earlier card's
+    // stream waits for it, then the next D2H may reuse the pinned buffer. Cross-device wait is legal.
+    if (!cu_ok(cudaSetDevice(prev->opt.device), "layer-split cudaSetDevice", err)) return false;
+    s8f_skip_use_device(prev->opt.device);
     if (!I.ev_hop_h2d || !cu_ok(cudaStreamWaitEvent(prev->p_->s, I.ev_hop_h2d, 0), "layer-split hop wait", err)) {
         if (err.empty()) err = "layer-split: the hop event is missing";
         return false;
     }
-    if (!cu_ok(cudaSetDevice(prev->opt.device), "layer-split cudaSetDevice", err)) return false;
-    s8f_skip_use_device(prev->opt.device);
     if (!hop_d2h(N, err)) return false;
     if (!cu_ok(cudaStreamSynchronize(prev->p_->s), "layer-split next chunk", err)) return false;
     I.pipe_ids.assign(ids, ids + N);

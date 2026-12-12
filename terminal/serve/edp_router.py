@@ -9,10 +9,12 @@ commands is 5P3D). One of each is the original pair. A prefill worker is free ag
 pushed, so the next prompt can be read while another answer is still being written.
 
 The workers are `strata-q4-lite --serve --edp-role prefill|decode`. This process does not load
-the model. Each worker is one sequence. The snapshot is the same bytes as a single pair, including
-MTP or DFlash2 when every worker was started with that drafter. Temperature 0 is the path that can
-match a single engine. A sampled decode worker starts its own random stream, so later tokens are
-not the single engine's sequence.
+the model. Each worker is one sequence unless the prefill command sets `--edp-prefill-batch N`
+(2 to 16). That opt-in reads up to N queued prompts in one prefill and pushes one snapshot per
+prompt. Decode stays one sequence. The snapshot is the same bytes as a single pair, including
+MTP or DFlash2 when every worker was started with that drafter. The batch flag does not run with
+a drafter or with `--layer-split`. Temperature 0 is the path that can match a single engine.
+A sampled decode worker starts its own random stream, so later tokens are not the single engine's sequence.
 
 When a prefill command uses `--layer-split` and names a card a decode command also uses, the two
 processes are not started together. The router keeps the snapshot, quits the prefill process, and
@@ -236,7 +238,12 @@ def prefill_phase(prefill: LineEngine, token_ids: list[int], max_new: int, sampl
         raise RouterError("the hand-off did not arrive")
     if caught:
         raise RouterError(str(caught[0]))
-    blob = box.get("blob")
+    return _finish_prefill(plines, box.get("blob"), token_ids, max_new, eos, kv_format)
+
+
+def _finish_prefill(plines: list[str], blob, token_ids: list[int], max_new: int, eos: set[int],
+                    kv_format: int | None) -> dict:
+    """Check one prompt's lines and snapshot. The same checks for a lone GEN and for one item of a batch."""
     if blob is None:
         raise RouterError("the prefill worker finished without a hand-off")
     try:
@@ -264,6 +271,100 @@ def prefill_phase(prefill: LineEngine, token_ids: list[int], max_new: int, sampl
         finish = "stop" if token in eos or reason == "stop" else "length"
         early = {"token_ids": [token], "finish": finish, "info": info, "bytes": len(blob)}
     return {"early": early, "blob": blob, "info": info, "token": token}
+
+
+def _batch_item_lines(lines: list[str]) -> tuple[list[list[str]], int | None]:
+    """Group a batch reply by EITEM. The EBATCH_DONE line closes the last item and is not part of it."""
+    items: list[list[str]] = []
+    current: list[str] | None = None
+    done_n = None
+    for line in lines:
+        if line.startswith("EBATCH_DONE "):
+            if current is not None:
+                items.append(current)
+                current = None
+            done_n = _numbers(line, 1)[0]
+            break
+        if line.startswith("EITEM "):
+            if current is not None:
+                items.append(current)
+            current = [line]
+            continue
+        if current is None:
+            current = []
+        current.append(line)
+    if current:
+        items.append(current)
+    return items, done_n
+
+
+def prefill_batch_phase(prefill: LineEngine, requests: list[tuple[list[int], int, dict]], eos: set[int],
+                        timeout: float, kv_format: int | None = None) -> list:
+    """Read several prompts on one prefill worker. One snapshot per prompt. A bad item does not drop the others once the batch has finished."""
+    n = len(requests)
+    if n < 2:
+        raise RouterError("an EDP prefill batch needs at least two prompts")
+    for token_ids, max_new, _sampling in requests:
+        if max_new < 1:
+            raise RouterError("max_new must be at least 1")
+        if not token_ids:
+            raise RouterError("empty prompt")
+    listeners = []
+    accepters = []
+    boxes: list[dict] = []
+    caught: list[list] = []
+    try:
+        for _ in range(n):
+            listener = listen_localhost()
+            listeners.append(listener)
+            box: dict = {}
+            boxes.append(box)
+            this_caught: list = []
+            caught.append(this_caught)
+
+            def accept(listener=listener, box=box, this_caught=this_caught) -> None:
+                try:
+                    box["blob"] = accept_blob(listener, timeout)
+                except Exception as exc:  # noqa: BLE001 - reported with this prompt after the batch reply
+                    this_caught.append(exc)
+                finally:
+                    _close_socket(listener)
+
+            thread = threading.Thread(target=accept, daemon=True)
+            accepters.append(thread)
+            thread.start()
+        prefill.send(f"EBATCH {n}")
+        for (token_ids, max_new, sampling), listener in zip(requests, listeners):
+            port = listener.getsockname()[1]
+            prefill.send(_gen(max_new, token_ids, sampling, f"127.0.0.1:{port}"))
+        plines = prefill.read_until(("EBATCH_DONE ",), timeout)
+    except Exception:
+        for thread, listener in zip(accepters, listeners):
+            _release_transfer(thread, listener)
+        raise
+    for thread in accepters:
+        thread.join(timeout)
+    for listener in listeners:
+        _close_socket(listener)
+    groups, done_n = _batch_item_lines(plines)
+    if done_n != n or len(groups) != n:
+        raise RouterError("the prefill worker did not finish every prompt in the batch")
+    out = []
+    for index, ((token_ids, max_new, _sampling), group, box, this_caught, thread) in enumerate(
+            zip(requests, groups, boxes, caught, accepters)):
+        try:
+            if thread.is_alive():
+                raise RouterError("the hand-off did not arrive")
+            if this_caught:
+                raise RouterError(str(this_caught[0]))
+            eitem = next((line for line in group if line.startswith("EITEM ")), None)
+            if eitem is None or _numbers(eitem, 1)[0] != index:
+                raise RouterError("the prefill worker did not mark this prompt")
+            body = [line for line in group if not line.startswith("EITEM ")]
+            out.append(_finish_prefill(body, box.get("blob"), token_ids, max_new, eos, kv_format))
+        except RouterError as exc:
+            out.append(exc)
+    return out
 
 
 def decode_phase(decode: LineEngine, token_ids: list[int], max_new: int, sampling: dict, timeout: float, pre: dict) -> dict:
@@ -364,7 +465,50 @@ def _refuse_parallel(argv: list[str], role: str) -> None:
     i = argv.index("--parallel")
     n = argv[i + 1] if i + 1 < len(argv) else ""
     if n != "1":
-        raise RouterError(f"the {role} worker must not use --parallel (one sequence per worker)")
+        raise RouterError(
+            f"the {role} worker must not use --parallel "
+            "(one sequence per worker; --edp-prefill-batch reads several prompts on one prefill worker)"
+        )
+
+
+def prefill_batch_n(argv) -> int:
+    """How many prompts this prefill command reads together. Absent or 1 is one prompt at a time."""
+    if not argv or "--edp-prefill-batch" not in argv:
+        return 1
+    raw = _flag(argv, "--edp-prefill-batch")
+    if raw is None or not raw.isdigit():
+        raise RouterError("--edp-prefill-batch must be 1 to 16")
+    n = int(raw)
+    if n < 1 or n > 16:
+        raise RouterError("--edp-prefill-batch must be 1 to 16")
+    return n
+
+
+def prefill_group_size(n_waiting: int, worker_batch: int) -> int:
+    """How many of the waiting prompts one prefill worker takes. 1 unless that worker opted in."""
+    if n_waiting < 1:
+        return 0
+    cap = worker_batch if isinstance(worker_batch, int) and worker_batch > 1 else 1
+    return min(int(n_waiting), cap)
+
+
+def _check_prefill_batch(argv: list[str], role: str) -> None:
+    present = "--edp-prefill-batch" in argv
+    if role != "prefill":
+        if present:
+            raise RouterError("the decode worker must not use --edp-prefill-batch")
+        return
+    if prefill_batch_n(argv) <= 1:
+        return
+    if _flag(argv, "--mtp") or _flag(argv, "--dflash2") or _flag(argv, "--draft-model"):
+        raise RouterError(
+            "--edp-prefill-batch does not run with --mtp or --dflash2 "
+            "(the drafter holds one sequence; leave the flag off to prefill one prompt at a time with the drafter)"
+        )
+    if "--layer-split" in argv:
+        raise RouterError("--edp-prefill-batch does not run with --layer-split")
+    if any(flag in argv for flag in ("--loop", "--loop-file", "--loop-adapter")):
+        raise RouterError("--edp-prefill-batch does not run with the Loop file")
 
 
 def check_commands(prefills: list[list[str]], decodes: list[list[str]]) -> None:
@@ -376,10 +520,12 @@ def check_commands(prefills: list[list[str]], decodes: list[list[str]]) -> None:
         if "--serve" not in argv or command_role(argv) != "prefill":
             raise RouterError("the prefill command must include --serve and --edp-role prefill")
         _refuse_parallel(argv, "prefill")
+        _check_prefill_batch(argv, "prefill")
     for argv in decodes:
         if "--serve" not in argv or command_role(argv) != "decode":
             raise RouterError("the decode command must include --serve and --edp-role decode")
         _refuse_parallel(argv, "decode")
+        _check_prefill_batch(argv, "decode")
 
 
 def _flag(argv: list[str], name: str) -> str | None:
@@ -477,16 +623,19 @@ def gpu_warnings(prefills: list[list[str]], decodes: list[list[str]]) -> list[st
     return notes
 
 
-def _wired(drafter: str, n_prefill: int, n_decode: int) -> str:
+def _wired(drafter: str, n_prefill: int, n_decode: int, prefill_batch: int = 1) -> str:
     head = "strata-q4-lite, Qwen4-35B-A3B"
     if drafter == "mtp":
         head += ", MTP"
     elif drafter == "dflash2":
         head += ", DFlash2"
-    return f"{head}, {n_prefill} prefill, {n_decode} decode"
+    text = f"{head}, {n_prefill} prefill, {n_decode} decode"
+    if prefill_batch > 1:
+        text += f", prefill batch {prefill_batch}"
+    return text
 
 
-def plan(prefill_cmd, decode_cmd, host: str, port: int, queue_timeout: float = 600) -> dict:
+def plan(prefill_cmd, decode_cmd, host: str, port: int, queue_timeout: float = 600, prefill_batch_wait: float = 0.02) -> dict:
     prefill_argv = [command_argv(text) for text in command_strings(prefill_cmd)]
     decode_argv = [command_argv(text) for text in command_strings(decode_cmd)]
     check_commands(prefill_argv, decode_argv)
@@ -495,6 +644,10 @@ def plan(prefill_cmd, decode_cmd, host: str, port: int, queue_timeout: float = 6
         raise RouterError("the HTTP API in this version listens on localhost only")
     if queue_timeout < 0:
         raise RouterError("--queue-timeout must be zero or more")
+    if prefill_batch_wait < 0:
+        raise RouterError("--prefill-batch-wait must be zero or more")
+    batches = [prefill_batch_n(argv) for argv in prefill_argv]
+    batch_n = max(batches) if batches else 1
     described = {
         "edp": "qwen4-35b-a3b",
         "http": f"http://{host}:{port}/v1/completions",
@@ -505,12 +658,19 @@ def plan(prefill_cmd, decode_cmd, host: str, port: int, queue_timeout: float = 6
         "prefill_workers": len(prefill_argv),
         "decode_workers": len(decode_argv),
         "queue_timeout": queue_timeout,
+        "prefill_batch": batch_n,
+        "prefill_batches": batches,
+        "prefill_batch_wait": prefill_batch_wait,
         "kv_transport": "tcp-localhost",
         "pairing": "any prefill worker to any decode worker",
         "drafter": drafter,
-        "wired": _wired(drafter, len(prefill_argv), len(decode_argv)),
-        "not_wired": "the strata qwen4exp GGUF binary, Metal, SYCL, Loop, pictures, parallel slots, a separate vision role, the router splitting one worker across cards",
+        "wired": _wired(drafter, len(prefill_argv), len(decode_argv), batch_n),
+        "not_wired": "the strata qwen4exp GGUF binary, Metal, SYCL, Loop, pictures, --parallel, a separate vision role, the router splitting one worker across cards",
     }
+    if len(set(batches)) > 1:
+        described["prefill_batch_note"] = (
+            "prefill workers do not all use the same --edp-prefill-batch; each worker reads up to its own count"
+        )
     if release_schedule(prefill_argv, decode_argv):
         described["schedule"] = "release"
         described["schedule_note"] = (
@@ -533,6 +693,7 @@ class Worker:
         self.index = index
         self.engine = engine
         self.argv = list(argv) if argv else None
+        self.prefill_batch = prefill_batch_n(self.argv) if role == "prefill" else 1
         self.alive = True
         self.retired = False
 
@@ -553,6 +714,12 @@ class WorkerPool:
         self._restarting = 0
         self._closed = False
         self._cv = threading.Condition()
+
+    def max_prefill_batch(self) -> int:
+        """Largest opt-in among prefill workers that are still up. 1 is one prompt at a time."""
+        with self._cv:
+            caps = [worker.prefill_batch for worker in self.workers if worker.alive and worker.role == "prefill"]
+        return max(caps) if caps else 1
 
     def stats(self) -> dict:
         with self._cv:
@@ -798,18 +965,37 @@ def _workers_of(role: str, single: LineEngine, many) -> list[Worker]:
     return out
 
 
+class _PrefillJob:
+    """One request waiting to be read with whatever else is already queued."""
+
+    def __init__(self, ids: list[int], max_new: int, sampling: dict):
+        self.ids = ids
+        self.max_new = max_new
+        self.sampling = sampling
+        self.claimed = False
+        self.pre = None
+        self.error = None
+
+
 class Router:
     def __init__(self, prefill: LineEngine, decode: LineEngine, eos: set[int], timeout: float,
                  kv_format: int | None, api_key: str, queue_timeout: float | None = None,
-                 prefills=None, decodes=None, restart=None, release: bool = False):
+                 prefills=None, decodes=None, restart=None, release: bool = False,
+                 prefill_batch_wait: float = 0.02):
         self.eos = eos
         self.timeout = timeout
         self.kv_format = kv_format
         self.api_key = api_key
         self.queue_timeout = self.timeout if queue_timeout is None else queue_timeout
+        self.prefill_batch_wait = max(0.0, float(prefill_batch_wait))
         self._restart = restart
         self.release = release
         self._release_lock = threading.Lock()
+        self._batch_q: deque = deque()
+        self._batch_lock = threading.Lock()
+        self._batch_cv = threading.Condition(self._batch_lock)
+        self._batch_sealer = False
+        self._batch_token = 0
         self.prefill_pool = WorkerPool("prefill", _workers_of("prefill", prefill, prefills), self.queue_timeout)
         self.decode_pool = WorkerPool("decode", _workers_of("decode", decode, decodes), self.queue_timeout)
         self.prefill = self.prefill_pool.workers[0].engine
@@ -835,6 +1021,7 @@ class Router:
             "decode_waiting": decode["waiting"],
             "prefill_restarting": prefill["restarting"],
             "decode_restarting": decode["restarting"],
+            "prefill_batch": self.prefill_pool.max_prefill_batch(),
         }
         if self.release:
             out["schedule"] = "release"
@@ -900,11 +1087,121 @@ class Router:
                 pool.release(worker)
 
     def _prefill(self, ids: list[int], max_new: int, sampling: dict) -> dict:
-        def run(worker: Worker) -> dict:
-            pre = prefill_phase(worker.engine, ids, max_new, sampling, self.eos, self.timeout, self.kv_format)
-            pre["prefill_worker"] = worker.index
-            return pre
-        return self._on(self.prefill_pool, run)
+        # A shared card (release) and a worker that did not opt in stay one prompt, one forward.
+        if self.release or self.prefill_pool.max_prefill_batch() <= 1:
+            def run(worker: Worker) -> dict:
+                pre = prefill_phase(worker.engine, ids, max_new, sampling, self.eos, self.timeout, self.kv_format)
+                pre["prefill_worker"] = worker.index
+                return pre
+            return self._on(self.prefill_pool, run)
+        return self._prefill_coalesced(ids, max_new, sampling)
+
+    def _clear_batch_sealer(self, token: int) -> None:
+        with self._batch_lock:
+            if self._batch_sealer and self._batch_token == token:
+                self._batch_sealer = False
+                self._batch_token += 1
+                self._batch_cv.notify_all()
+
+    def _prefill_coalesced(self, ids: list[int], max_new: int, sampling: dict) -> dict:
+        """Wait briefly for other prompts, then one prefill worker reads that group together."""
+        job = _PrefillJob(ids, max_new, sampling)
+        with self._batch_lock:
+            self._batch_q.append(job)
+            self._batch_cv.notify_all()
+        while job.pre is None and job.error is None:
+            token = None
+            with self._batch_lock:
+                if job.pre is not None or job.error is not None:
+                    break
+                if job.claimed or self._batch_sealer:
+                    self._batch_cv.wait()
+                    continue
+                self._batch_sealer = True
+                token = self._batch_token
+            try:
+                self._seal_prefill_batch(token)
+            finally:
+                self._clear_batch_sealer(token)
+        if job.error is not None:
+            raise job.error
+        return job.pre
+
+    def _seal_prefill_batch(self, token: int) -> None:
+        group: list[_PrefillJob] = []
+        worker = None
+        try:
+            cap = max(1, self.prefill_pool.max_prefill_batch())
+            deadline = time.monotonic() + self.prefill_batch_wait
+            with self._batch_lock:
+                while len(self._batch_q) < cap:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._batch_cv.wait(remaining)
+                n = prefill_group_size(len(self._batch_q), cap)
+                for _ in range(n):
+                    item = self._batch_q.popleft()
+                    item.claimed = True
+                    group.append(item)
+            # Another prefill worker can form its own group while this one runs.
+            self._clear_batch_sealer(token)
+            if not group:
+                return
+            worker = self.prefill_pool.acquire()
+            keep = prefill_group_size(len(group), worker.prefill_batch)
+            extra = group[keep:]
+            group = group[:keep]
+            if extra:
+                with self._batch_lock:
+                    for item in reversed(extra):
+                        item.claimed = False
+                        self._batch_q.appendleft(item)
+                    self._batch_cv.notify_all()
+            if group:
+                self._run_prefill_group(worker, group)
+        except Exception as exc:
+            err = exc if isinstance(exc, RouterError) else RouterError(str(exc))
+            for item in group:
+                if item.pre is None and item.error is None:
+                    item.error = err
+            if worker is not None and (_is_down(exc) or _engine_dead(worker.engine)):
+                self._down(self.prefill_pool, worker)
+        finally:
+            if worker is not None and not worker.retired:
+                self.prefill_pool.release(worker)
+            with self._batch_lock:
+                for item in group:
+                    if item.pre is None and item.error is None:
+                        item.error = RouterError("the prefill batch did not finish")
+                self._batch_cv.notify_all()
+
+    def _run_prefill_group(self, worker: Worker, group: list) -> None:
+        try:
+            if len(group) == 1:
+                pre = prefill_phase(
+                    worker.engine, group[0].ids, group[0].max_new, group[0].sampling,
+                    self.eos, self.timeout, self.kv_format)
+                pre["prefill_worker"] = worker.index
+                group[0].pre = pre
+                return
+            results = prefill_batch_phase(
+                worker.engine,
+                [(job.ids, job.max_new, job.sampling) for job in group],
+                self.eos, self.timeout, self.kv_format)
+            for job, pre in zip(group, results):
+                if isinstance(pre, RouterError):
+                    job.error = pre
+                else:
+                    pre["prefill_worker"] = worker.index
+                    job.pre = pre
+        except Exception as exc:
+            err = exc if isinstance(exc, RouterError) else RouterError(str(exc))
+            for job in group:
+                if job.pre is None and job.error is None:
+                    job.error = err
+            if _is_down(exc) or _engine_dead(worker.engine):
+                self._down(self.prefill_pool, worker)
 
     def _decode(self, ids: list[int], max_new: int, sampling: dict, pre: dict) -> dict:
         """If the decode worker dies, give this same blob to another live one. An ERR does not move."""
@@ -1131,8 +1428,9 @@ def _start_role(argvs: list[list[str]], role: str, timeout: float) -> list[Worke
 def main(args) -> int:
     """`args` is the CLI namespace, or an object with the same attributes."""
     queue_timeout = float(getattr(args, "queue_timeout", 600))
+    batch_wait = float(getattr(args, "prefill_batch_wait", 0.02))
     try:
-        described = plan(args.prefill_cmd, args.decode_cmd, args.host, args.port, queue_timeout)
+        described = plan(args.prefill_cmd, args.decode_cmd, args.host, args.port, queue_timeout, batch_wait)
     except (RouterError, ValueError) as exc:
         sys.stderr.write(f"edp: {exc}\n")
         return 2
@@ -1173,6 +1471,7 @@ def main(args) -> int:
     router = Router(
         prefills[0].engine, decodes[0].engine, _eos(args.eos), timeout, kv, args.api_key or "",
         queue_timeout, prefills=prefills, decodes=decodes, release=release,
+        prefill_batch_wait=batch_wait,
     )
     serve_http(router, args.host, args.port)
     return 0
@@ -1190,6 +1489,8 @@ def _add_edp_arguments(item) -> None:
     item.add_argument("--ready-timeout", type=float, default=1800)
     item.add_argument("--queue-timeout", type=float, default=600,
                       help="seconds to wait for a free worker (0 fails at once when all of that role are busy)")
+    item.add_argument("--prefill-batch-wait", type=float, default=0.02,
+                      help="seconds to wait for more prompts before a prefill worker with --edp-prefill-batch starts (0 starts with whatever is already queued)")
     item.add_argument("--kv", default="")
 
 

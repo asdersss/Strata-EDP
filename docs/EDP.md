@@ -18,14 +18,14 @@ This page does not turn that option on, and it does not change it.
 | Roles | `--edp-role prefill` reads the prompt, samples the first answer token, and stops. `--edp-role decode` will not read a prompt until a hand-off is installed |
 | Hand-off | The prompt state moves over TCP on `127.0.0.1`. The bytes are the GDN state, the attention K/V for the tokens already read, the indexer state, and the PLE history. With `--mtp` or `--dflash2` the same blob also carries that drafter. See the layout note below |
 | Drafter | `--mtp <file>` or `--dflash2 <pack>` on every worker, the same file and the same `--spec` as the single engine. If both flags are set, DFlash2 is the one that runs. Temperature 0 still has to match one engine |
-| Router | `strata edp serve` speaks HTTP on localhost. The body is token ids. Repeat `--prefill-cmd` once per prefill worker and `--decode-cmd` once per decode worker. One of each is still a single pair. A request takes one free prefill worker, then one free decode worker. `strata edp plan` names the drafter and the counts, and refuses a pool that does not share one drafter and one `--spec` |
+| Router | `strata edp serve` speaks HTTP on localhost. The body is token ids. Repeat `--prefill-cmd` once per prefill worker and `--decode-cmd` once per decode worker. One of each is still a single pair. A request takes one free prefill worker, then one free decode worker. A prefill command may add `--edp-prefill-batch N` so that worker reads up to N waiting prompts in one forward. Each prompt still has its own snapshot. `strata edp plan` names the drafter, the counts and that batch, and refuses a pool that does not share one drafter and one `--spec` |
 
 Not wired, and left as they are:
 
 - The `strata` program that serves Unsloth GGUF Qwen4 (`qwen4exp` in the main engine). Use a single engine for that file, or [split serving](SPLIT_SERVE.md) only if you already run that program and have checked it yourself. This page does not claim that path.
 - Mac Metal, the SYCL port of the q4 mixers, the Loop file, pictures, `--parallel`, and a separate vision role. DFlash2 itself is CUDA-only, including under EDP.
 - A second machine, RDMA, or a fabric. The TCP frame is the v1 transport so a faster one can replace it later without a new snapshot layout.
-- More than one sequence inside one worker. `--parallel` is refused. A free prefill worker can read the next prompt while a decode worker is still writing another answer.
+- `--parallel` is still refused. One prefill worker reads one prompt at a time unless its command sets `--edp-prefill-batch N` (2 to 16). That opt-in reads up to N queued prompts in one forward and pushes one snapshot per prompt. Decode stays one sequence. A free prefill worker can still read the next prompt while a decode worker is still writing another answer.
 - Token text. The router does not load the tokenizer. You send ids and you get ids back.
 
 ## What you need on the test machine
@@ -81,6 +81,25 @@ A request waits until a prefill worker is free, then that worker reads the promp
 
 `edp.prefill_worker` and `edp.decode_worker` in the JSON are the indexes of the workers that served that request, in the order the commands were given. A one-token answer has no decode index.
 
+## Several prompts on one prefill worker
+
+This stays off unless the prefill command sets `--edp-prefill-batch N`. N is 2 to 16. The router can hand that worker up to N prompts that are already waiting, and the worker reads them in one forward. Each prompt is still its own snapshot on its own localhost port. Decode is unchanged: one snapshot, one sequence, any decode worker.
+
+A single waiting request is not put in that forward. The router waits `--prefill-batch-wait` seconds (0.02 unless you set it, and 0 starts with whatever is already queued) for another prompt. If none arrives, the worker reads that one prompt the same way as a worker without the flag.
+
+`--parallel` stays refused. The batch flag is only for the prefill worker. It does not run with `--mtp`, `--dflash2`, `--layer-split`, or the Loop file. DFlash2 batched prefill is not part of this step. Leave the flag off to keep a drafter and to keep reading one prompt at a time. The Strix Halo bf16 GDN state is refused with the flag, because that form is not in the snapshot. The prefill chunk (`--chunk`) has to be at least N. The card holds N copies of the prefill state.
+
+The snapshot version stays 1. An old snapshot still loads.
+
+```sh
+strata edp serve \
+  --prefill-cmd "./strata-q4-lite --serve --edp-role prefill --edp-prefill-batch 4 --gpu 0 --model Qwen4-35B-A3B-Compact.strata --ple-gguf Qwen4-35B-A3B-PLE-Q4.gguf --kv int8 --max-context 32768" \
+  --decode-cmd "./strata-q4-lite --serve --edp-role decode --gpu 1 --model Qwen4-35B-A3B-Compact.strata --ple-gguf Qwen4-35B-A3B-PLE-Q4.gguf --kv int8 --max-context 32768" \
+  --host 127.0.0.1 --port 8090 --kv int8
+```
+
+`strata edp plan` with the same prefill command prints `prefill_batch`. No GPU run has compared a joint prefill with reading each prompt alone. Temperature 0 is the comparison to make when a GPU is available: the first-token ids, then the full answers through decode, against one engine and against the flag left off.
+
 ## Send a request
 
 `POST /v1/completions` or `POST /v1/edp/generate`. `prompt` is a list of token ids from the same tokenizer the single-engine server uses. `text` in the response repeats those answer ids as decimal numbers so a client that only prints text is not blank. `token_ids` is the list.
@@ -101,7 +120,7 @@ A request of one token never calls the decode worker. An end-of-text id (`248046
 
 After the prompt has been read, and before the first answer token is fed back in:
 
-- every GatedDeltaNet layer: the recurrent state and the conv history (fixed size, not one copy per token). The recurrent state is fp32. The bf16 form is the Strix Halo fast path with two or more slots, and `--edp-role` refuses `--parallel`, so that form is not in the blob.
+- every GatedDeltaNet layer: the recurrent state and the conv history (fixed size, not one copy per token). The recurrent state is fp32. The bf16 form is the Strix Halo fast path with two or more slots. `--edp-role` refuses `--parallel`, and `--edp-prefill-batch` refuses that bf16 form, so it is not in the blob.
 - every full-attention layer: the K/V prefix for the prompt tokens, in the worker's `--kv` format, plus the indexer tail, dead key, pooled keys and block position. `--kv seal4` and `--kv seal2` also copy a fixed aux (the 128-token fp16 sink, the 256-token fp16 ring, and the sealed-until counter) beside those pools. The sealed blocks themselves stay in the K/V prefix: they end on a 16-token boundary that lags the resident position, so they fit in the same per-token prefix the other formats use.
 - the PLE conv history and the last two token ids
 - the Strix Halo fast indexer cache, only when that path is on (the compact blocks and the super-block envelopes, the live prefix). A CUDA worker does not have it. Paged KV (a page table that is not the identity) is refused.
@@ -122,6 +141,7 @@ No GPU run was done for this change. A useful first check, temperature 0, same f
 2. `strata edp serve` as above. Send the same ids.
 3. The answer ids should match. If they do not, keep the `ERR` line, the commit, and both commands. Do not treat a mismatch as a speed result.
 4. With one prefill and one decode, send a second request while the first answer is still being written. The prefill card can read it. More copies need more cards. Two RTX 5090 cards run one prefill and one decode, not five and three. The pool itself is what `terminal/serve/test_edp.py` covers without a GPU, using stand-in worker processes.
+5. With `--edp-prefill-batch 2` on the prefill worker, temperature 0, send two prompts together and compare each first-token id, then each full answer, with reading that prompt alone and with the flag left off. MTP, DFlash2 and `--layer-split` should be refused with the flag, and should still work when the flag is absent. This comparison has not been run.
 
 Build the worker before that: CUDA or HIP, the same way [QWEN4_35B.md](QWEN4_35B.md) builds `strata-q4-lite`. The layout test `q4_edp_format_test` does not need a GPU. The Python tests under `terminal/serve/test_edp.py` do not either.
 
@@ -280,6 +300,7 @@ Repeat both serves with `--mtp $MTP --spec 2` added to every worker command (`MT
 - The hand-off is copied to host RAM and then over TCP. A long context needs that much free RAM on the machine, twice for a moment (the blob, and the socket buffer).
 - One section cannot be larger than 4 GiB. A Qwen4 context of about a million tokens stays under that for the pools above.
 - Pictures, the Loop file, and `--parallel` are refused when `--edp-role` is set. Paged KV is refused at the hand-off. MTP and DFlash2 are carried only when every worker is started with that drafter. A separate vision role is not part of this step. A prefill can use `--layer-split` (the next section). Decode cannot. The router does not split a worker across cards. When that prefill names a card the decode worker also uses, the router quits the prefill process before it starts decode.
+- `--edp-prefill-batch N` on a prefill command (N from 2 to 16) reads up to N queued prompts in one forward. Each prompt still gets its own snapshot, and decode stays one sequence. Leave the flag off and the worker reads one prompt at a time, as before. One waiting request still uses that single-prompt forward, after `--prefill-batch-wait` (0.02 seconds unless you set it). The flag does not run with `--mtp`, `--dflash2`, `--layer-split`, the Loop file, or `--parallel`. The Strix Halo bf16 GDN state is refused with the flag. The prefill chunk (`--chunk`) must be at least N. N copies of the prefill state sit on that card. The snapshot version stays 1. DFlash2 batched prefill is not part of this step. A joint prefill has not been compared with a single-prompt prefill on a GPU.
 - Every worker in the pool must use the same MTP file or the same DFlash2 pack, the same `--kv`, and the same `--spec`. If two cards pick different speculative widths, the decode worker stops with `ERR` instead of guessing. Host draft sources (`--lookup`) are rebuilt from the token ids on the decode worker; that path was not run on a GPU for this change.
 - Failed import clears the decode worker. The next request needs a new hand-off.
 
@@ -305,6 +326,8 @@ strata edp serve \
 ```
 
 多 P 多 D 是把这两条参数各重复一次：五个 `--prefill-cmd`、三个 `--decode-cmd` 就是 5P3D。命令相同，只改 `--gpu`。每张卡一个进程，因为每个进程都装整份模型。两张 RTX 5090 只能跑 1P1D，跑不了 5P3D。池里每个进程的 drafter 和 `--spec` 必须一样，这样任意一个 prefill 都能把快照交给任意一个 decode。一次请求先等一个空闲的 prefill，读完就把这个进程放开，再等一个空闲的 decode；快照只属于这一次请求，不会和别的请求混在一起。某一侧都在忙时，请求会等，默认最多 600 秒（`--queue-timeout`），超时是 HTTP 503。某个进程打出 `ERR` 后还在，下一次请求还能用它。进程退出或一直不回答，路由器用同一条命令再拉起它。出事的是 prefill 时，这次请求失败。出事的是 decode、并且还有别的 decode 活着时，同一份快照会交给那个进程。`GET /health` 里能看到每一侧有多少进程、多少空闲、多少请求在等。`status` 为 `degraded` 表示有一侧已经没有进程。
+
+一条 prefill 命令加上 `--edp-prefill-batch N`（N 为 2 到 16）时，这个进程可以把排在一起的最多 N 条提示放进同一次 prefill。每条提示仍各有一份快照，decode 还是一次只接一条。不写这个参数时，还是一次读一条。只有一条请求在等时，等一小段（`--prefill-batch-wait`，默认 0.02 秒）后仍按单条 prefill 走。这个参数不能和 `--mtp`、`--dflash2`、`--layer-split`、Loop、`--parallel` 一起用。快照版本仍是 1。这一步没有在 GPU 上对过贪心 token。
 
 请求体是 token id，不是原文。路由器不带分词器。
 

@@ -3227,7 +3227,8 @@ bool Q4Engine::edp_stage_spans(std::vector<EdpSpan>& spans, uint32_t& gdn_s, uin
 bool Q4Engine::edp_export(std::vector<uint8_t>& blob, int first_token, std::string& err, const EdpAppend& extra) {
     if (!p_ || !m_ || !p_->mix) { err = "edp: engine is not initialised"; return false; }
     Impl& I = *p_;
-    if (I.nslots != 1 || I.cur != 0) { err = "edp: one sequence per worker in this version"; return false; }
+    // Several slots are the opt-in prefill batch. The blob is still one sequence: the current slot. Decode import stays one slot.
+    if (I.nslots > 1 && I.prev) { err = "edp: batched prefill does not run with --layer-split"; return false; }
     if (I.pipe_have) { err = "edp: the first card still holds a chunk the second card has not run"; return false; }
     if (pos_ < 1) { err = "edp: nothing has been read"; return false; }
     std::vector<EdpSpan> spans, early, late;
@@ -3293,7 +3294,7 @@ bool Q4Engine::edp_export(std::vector<uint8_t>& blob, int first_token, std::stri
 bool Q4Engine::edp_import(const uint8_t* data, size_t n, int& pos_out, int& token_out, std::string& err, const EdpAccept& accept) {
     if (!p_ || !m_ || !p_->mix) { err = "edp: engine is not initialised"; return false; }
     Impl& I = *p_;
-    if (I.nslots != 1 || I.cur != 0) { err = "edp: one sequence per worker in this version"; return false; }
+    if (I.nslots != 1 || I.cur != 0) { err = "edp: the decode worker takes one sequence"; return false; }
     EdpInfo info;
     size_t body = 0, end = 0;
     if (!edp_open(data, n, info, body, end, err)) return false;

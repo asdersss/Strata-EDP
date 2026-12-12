@@ -158,6 +158,28 @@ class Router(unittest.TestCase):
             except queue.Empty as exc:
                 raise rt.RouterError("the worker did not answer in time") from exc
 
+        def emit_prefill(line: str, framed: bool, slot: int) -> None:
+            parts = line.split()
+            ids = [int(x) for x in parts[-1].split(",")]
+            if 999999 in ids:
+                outbound.put("ERR EDP batch: non-finite logits")
+                return
+            push = next(p.split("=", 1)[1] for p in parts if p.startswith("edp_push="))
+            host, port_s = push.rsplit(":", 1)
+            token = 1000 + (sum(ids) % 50)
+            info = {
+                "kv_format": 1, "n_layers": 40, "pos": len(ids), "max_ctx": 8192, "first_token": token,
+                "ple0": ids[-2] if len(ids) > 1 else 0, "ple1": ids[-1],
+                "gdn_s_bytes": 8, "gdn_hist_bytes": 4, "ple_hist_bytes": 4,
+            }
+            blob = fmt.pack(info, [(fmt.KIND_GDN_S, 0, 0, b"state")])
+            wire.push_blob(host, int(port_s), blob, 5)
+            if framed:
+                outbound.put(f"EITEM {slot}")
+            outbound.put(f"T {token}")
+            outbound.put(f"EDP_KV {len(blob)} {len(ids)} {token}")
+            outbound.put(f"DONE 1 {len(ids)} 1.0 0.0 length 0 0 0 0 0")
+
         def worker() -> None:
             outbound.put(f"INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite edp={role}")
             outbound.put("READY 8192 stop")
@@ -166,22 +188,21 @@ class Router(unittest.TestCase):
                 seen.append(line)
                 if line == "QUIT" or line is None:
                     return
-                if role == "prefill" and line.startswith("GEN "):
-                    parts = line.split()
-                    ids = [int(x) for x in parts[-1].split(",")]
-                    push = next(p.split("=", 1)[1] for p in parts if p.startswith("edp_push="))
-                    host, port_s = push.rsplit(":", 1)
-                    token = 1000 + (sum(ids) % 50)
-                    info = {
-                        "kv_format": 1, "n_layers": 40, "pos": len(ids), "max_ctx": 8192, "first_token": token,
-                        "ple0": ids[-2] if len(ids) > 1 else 0, "ple1": ids[-1],
-                        "gdn_s_bytes": 8, "gdn_hist_bytes": 4, "ple_hist_bytes": 4,
-                    }
-                    blob = fmt.pack(info, [(fmt.KIND_GDN_S, 0, 0, b"state")])
-                    wire.push_blob(host, int(port_s), blob, 5)
-                    outbound.put(f"T {token}")
-                    outbound.put(f"EDP_KV {len(blob)} {len(ids)} {token}")
-                    outbound.put(f"DONE 1 {len(ids)} 1.0 0.0 length 0 0 0 0 0")
+                if role == "prefill" and line.startswith("EBATCH "):
+                    n = int(line.split()[1])
+                    gens = []
+                    for _ in range(n):
+                        nxt = inbound.get()
+                        seen.append(nxt)
+                        gens.append(nxt)
+                    if any(999999 in [int(x) for x in gen.split()[-1].split(",")] for gen in gens):
+                        outbound.put("ERR EDP batch: non-finite logits")
+                        continue
+                    for index, gen in enumerate(gens):
+                        emit_prefill(gen, n > 1, index)
+                    outbound.put(f"EBATCH_DONE {n}")
+                elif role == "prefill" and line.startswith("GEN "):
+                    emit_prefill(line, False, 0)
                 elif role == "decode" and line.startswith("EDP_PULL "):
                     _verb, host, port_s = line.split()
                     blob = wire.pull_blob(host, int(port_s), 5)
@@ -285,9 +306,153 @@ class Router(unittest.TestCase):
         self.assertEqual(described["decode_workers"], 1)
         self.assertEqual(described["pairing"], "any prefill worker to any decode worker")
         self.assertIn("1 prefill, 1 decode", described["wired"])
+        self.assertNotIn("prefill batch", described["wired"])
+        self.assertEqual(described["prefill_batch"], 1)
+        self.assertEqual(described["prefill_batches"], [1])
         self.assertEqual(described["schedule"], "resident")
         self.assertNotIn("schedule_note", described)
         self.assertNotIn("gpu_warnings", described)
+
+    def test_plan_accepts_a_prefill_batch_and_refuses_it_with_a_drafter(self):
+        described = rt.plan(
+            "strata-q4-lite --serve --edp-role prefill --model a.strata --gpu 0 --edp-prefill-batch 4",
+            "strata-q4-lite --serve --edp-role decode --model a.strata --gpu 1",
+            "127.0.0.1", 8090)
+        self.assertEqual(described["prefill_batch"], 4)
+        self.assertEqual(described["prefill_batches"], [4])
+        self.assertIn("prefill batch 4", described["wired"])
+        self.assertIn("1 prefill, 1 decode", described["wired"])
+        self.assertEqual(rt.prefill_group_size(0, 4), 0)
+        self.assertEqual(rt.prefill_group_size(3, 1), 1)
+        self.assertEqual(rt.prefill_group_size(3, 4), 3)
+        self.assertEqual(rt.prefill_group_size(5, 2), 2)
+        self.assertEqual(rt.prefill_group_size(2, 0), 1)
+        refused = [
+            ("strata-q4-lite --serve --edp-role prefill --model a.strata --edp-prefill-batch 4 --mtp m.strata",
+             "strata-q4-lite --serve --edp-role decode --model a.strata --mtp m.strata"),
+            ("strata-q4-lite --serve --edp-role prefill --model a.strata --edp-prefill-batch 4 --dflash2 d.pack",
+             "strata-q4-lite --serve --edp-role decode --model a.strata --dflash2 d.pack"),
+            ("strata-q4-lite --serve --edp-role prefill --model a.strata --edp-prefill-batch 4 --layer-split 0,1",
+             "strata-q4-lite --serve --edp-role decode --model a.strata --gpu 2"),
+            ("strata-q4-lite --serve --edp-role prefill --model a.strata --gpu 0",
+             "strata-q4-lite --serve --edp-role decode --model a.strata --edp-prefill-batch 4"),
+            ("strata-q4-lite --serve --edp-role prefill --model a.strata --edp-prefill-batch 0",
+             "strata-q4-lite --serve --edp-role decode --model a.strata"),
+            ("strata-q4-lite --serve --edp-role prefill --model a.strata --edp-prefill-batch 17",
+             "strata-q4-lite --serve --edp-role decode --model a.strata"),
+            ("strata-q4-lite --serve --edp-role prefill --model a.strata --edp-prefill-batch 4 --parallel 2",
+             "strata-q4-lite --serve --edp-role decode --model a.strata"),
+        ]
+        for prefill, decode in refused:
+            with self.assertRaises(rt.RouterError):
+                rt.plan(prefill, decode, "127.0.0.1", 8090)
+
+    def _batch_router(self, n=2, wait=0.05):
+        pre_seen, dec_seen = [], []
+        prefill = self._pair("prefill", pre_seen)
+        decode = self._pair("decode", dec_seen)
+        worker = rt.Worker(
+            "prefill", 0, prefill,
+            ["strata-q4-lite", "--serve", "--edp-role", "prefill", "--edp-prefill-batch", str(n)])
+        decode_worker = rt.Worker("decode", 0, decode, ["strata-q4-lite", "--serve", "--edp-role", "decode"])
+        router = rt.Router(
+            prefill, decode, {248046, 248044}, 5, 1, "", 5,
+            prefills=[worker], decodes=[decode_worker], prefill_batch_wait=wait)
+        return router, pre_seen, dec_seen
+
+    def test_one_request_with_the_batch_flag_stays_a_single_gen(self):
+        router, pre_seen, dec_seen = self._batch_router(2, 0.05)
+        result = router.generate({"prompt": [4, 5, 6, 7], "max_tokens": 4, "temperature": 0})
+        self.assertTrue(pre_seen[0].startswith("GEN "))
+        self.assertFalse(any(line.startswith("EBATCH ") for line in pre_seen))
+        self.assertEqual(result["choices"][0]["token_ids"][0], 1000 + (sum([4, 5, 6, 7]) % 50))
+        self.assertEqual(result["choices"][0]["token_ids"][1:], [11, 12])
+        self.assertEqual(dec_seen[1], "EDP_ARM 4,5,6,7")
+        self.assertEqual(router.health()["prefill_batch"], 2)
+
+    def test_two_prompts_are_prefilled_together_and_keep_their_snapshots(self):
+        router, pre_seen, dec_seen = self._batch_router(2, 1.0)
+        prompts = [[1, 2, 3], [8, 8, 8, 8]]
+        barrier = threading.Barrier(2)
+        bodies = []
+        errors = []
+
+        def one(prompt):
+            barrier.wait(5)
+            try:
+                bodies.append((prompt, router.generate({"prompt": prompt, "max_tokens": 4, "temperature": 0})))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=one, args=(prompt,)) for prompt in prompts]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(8)
+        self.assertEqual(errors, [])
+        self.assertEqual(pre_seen[0], "EBATCH 2")
+        self.assertTrue(pre_seen[1].startswith("GEN "))
+        self.assertTrue(pre_seen[2].startswith("GEN "))
+        self.assertFalse(any(line.startswith("EBATCH ") for line in pre_seen[1:]))
+        by_prompt = {tuple(prompt): body for prompt, body in bodies}
+        for prompt in prompts:
+            ids = by_prompt[tuple(prompt)]["choices"][0]["token_ids"]
+            self.assertEqual(ids[0], 1000 + (sum(prompt) % 50))
+            self.assertEqual(ids[1:], [11, 12])
+            self.assertEqual(by_prompt[tuple(prompt)]["edp"]["pos"], len(prompt))
+        arms = [line for line in dec_seen if line.startswith("EDP_ARM ")]
+        self.assertEqual(sorted(arms), sorted("EDP_ARM " + ",".join(str(x) for x in prompt) for prompt in prompts))
+
+    def test_three_prompts_fill_one_batch_and_leave_one_gen(self):
+        router, pre_seen, _dec_seen = self._batch_router(2, 1.0)
+        prompts = [[1, 1], [2, 2, 2], [3, 3, 3, 3]]
+        barrier = threading.Barrier(3)
+        errors = []
+        tokens = []
+
+        def one(prompt):
+            barrier.wait(5)
+            try:
+                body = router.generate({"prompt": prompt, "max_tokens": 4, "temperature": 0})
+                tokens.append((tuple(prompt), body["choices"][0]["token_ids"][0]))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=one, args=(prompt,)) for prompt in prompts]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(8)
+        self.assertEqual(errors, [])
+        self.assertEqual(pre_seen[0], "EBATCH 2")
+        self.assertEqual(sum(1 for line in pre_seen if line.startswith("EBATCH ")), 1)
+        self.assertEqual(sum(1 for line in pre_seen if line.startswith("GEN ")), 3)
+        self.assertTrue(pre_seen[3].startswith("GEN "))
+        self.assertEqual(sorted(tokens), sorted((tuple(prompt), 1000 + (sum(prompt) % 50)) for prompt in prompts))
+
+    def test_a_batch_error_fails_each_prompt_and_the_worker_stays_up(self):
+        router, pre_seen, _dec_seen = self._batch_router(2, 1.0)
+        barrier = threading.Barrier(2)
+        errors = []
+
+        def one(prompt):
+            barrier.wait(5)
+            try:
+                router.generate({"prompt": prompt, "max_tokens": 4, "temperature": 0})
+            except rt.RouterError as exc:
+                errors.append(str(exc))
+
+        threads = [threading.Thread(target=one, args=(prompt,)) for prompt in ([1, 2], [999999, 3])]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(8)
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(all("non-finite" in item for item in errors))
+        self.assertEqual(pre_seen[0], "EBATCH 2")
+        again = router.generate({"prompt": [4, 5], "max_tokens": 4, "temperature": 0})
+        self.assertEqual(again["choices"][0]["token_ids"][0], 1000 + (sum([4, 5]) % 50))
+        self.assertTrue(pre_seen[-1].startswith("GEN "))
 
     def test_plan_accepts_a_matching_drafter_and_refuses_a_mismatch(self):
         mtp = rt.plan(
@@ -476,8 +641,49 @@ class Lane:
         if self.release is not None and not self.release.is_set():
             self.release.wait(5)
 
+    def _emit_prefill(self, line, framed, slot):
+        parts = line.split()
+        ids = [int(x) for x in parts[-1].split(",")]
+        push = next(p.split("=", 1)[1] for p in parts if p.startswith("edp_push="))
+        host, port_s = push.rsplit(":", 1)
+        token = sum(ids) * 100 + self.index
+        prime = fmt.pack_mtp_prime(2, max(1, len(ids)), [self.index, token], [1.0])
+        meta = fmt.pack_df2_meta(1, 1, 1, 1, self.index + 1, [self.index])
+        info = {
+            "kv_format": 1, "n_layers": 40, "pos": len(ids), "max_ctx": 8192, "first_token": token,
+            "ple0": ids[-2] if len(ids) > 1 else 0, "ple1": ids[-1],
+            "gdn_s_bytes": 8, "gdn_hist_bytes": 4, "ple_hist_bytes": 4,
+        }
+        blob = fmt.pack(info, [
+            (fmt.KIND_GDN_S, 0, 0, b"state"),
+            (fmt.KIND_MTP_PRIME, fmt.MTP_LAYER, 0, prime),
+            (fmt.KIND_DF2_META, -1, 0, meta),
+        ])
+        wire.push_blob(host, int(port_s), blob, 5)
+        if framed:
+            self.outbound.put(f"EITEM {slot}")
+        self.outbound.put(f"T {token}")
+        self.outbound.put(f"EDP_KV {len(blob)} {len(ids)} {token}")
+        self.outbound.put(f"DONE 1 {len(ids)} 1.0 0.0 length 0 0 0 0 0")
+        with self._lock:
+            self.finished += 1
+
     def _handle(self, line):
-        if self.role == "prefill" and line.startswith("GEN "):
+        if self.role == "prefill" and line.startswith("EBATCH "):
+            n = int(line.split()[1])
+            gens = []
+            for _ in range(n):
+                nxt = self.inbound.get()
+                with self._lock:
+                    self.seen.append(nxt)
+                gens.append(nxt)
+            self._note_wave()
+            if self.hold is not None:
+                self.hold.wait(5)
+            for index, gen in enumerate(gens):
+                self._emit_prefill(gen, n > 1, index)
+            self.outbound.put(f"EBATCH_DONE {n}")
+        elif self.role == "prefill" and line.startswith("GEN "):
             started = time.monotonic()
             if self.during is not None and self.during.is_set():
                 self.during_hit = True
@@ -975,3 +1181,49 @@ class Processes(unittest.TestCase):
                 router.close()
             if "httpd" in locals():
                 httpd.shutdown()
+
+    def test_one_process_prefills_two_prompts_together(self):
+        tmp = tempfile.mkdtemp(prefix="edp-batch-")
+        self.addCleanup(lambda: os.path.exists(tmp) and __import__("shutil").rmtree(tmp, ignore_errors=True))
+        log_p = os.path.join(tmp, "prefill.log")
+        log_d = os.path.join(tmp, "decode.log")
+        argv_p, prefill = self._spawn("prefill", log_p)
+        argv_d, decode = self._spawn("decode", log_d)
+        argv_p = argv_p + ["--edp-prefill-batch", "2"]
+        router = rt.Router(
+            prefill, decode, {248046, 248044}, 5, 1, "", 5,
+            prefills=[rt.Worker("prefill", 0, prefill, argv_p)],
+            decodes=[rt.Worker("decode", 0, decode, argv_d)],
+            prefill_batch_wait=1.0,
+        )
+        prompts = [[1, 2, 3], [9, 9]]
+        barrier = threading.Barrier(2)
+        bodies = []
+        errors = []
+
+        def one(prompt):
+            barrier.wait(5)
+            try:
+                bodies.append((prompt, router.generate({"prompt": prompt, "max_tokens": 4, "temperature": 0})))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=one, args=(prompt,)) for prompt in prompts]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(8)
+        try:
+            self.assertEqual(errors, [])
+            by_prompt = {tuple(prompt): body for prompt, body in bodies}
+            for prompt in prompts:
+                ids = by_prompt[tuple(prompt)]["choices"][0]["token_ids"]
+                self.assertEqual(ids[0], 1000 + (sum(prompt) % 50))
+                self.assertEqual(ids[1], ids[0])
+                self.assertEqual(ids[2], 12)
+                self.assertEqual(by_prompt[tuple(prompt)]["edp"]["pos"], len(prompt))
+                self.assertNotEqual(prompts[0], prompts[1])
+            self.assertNotEqual(by_prompt[tuple(prompts[0])]["choices"][0]["token_ids"][0],
+                                by_prompt[tuple(prompts[1])]["choices"][0]["token_ids"][0])
+        finally:
+            router.close()

@@ -13,7 +13,8 @@
 //                          DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel|nonfinite> 0 0 <reused> 0 0
 //   stdin, any time:       STOP (end the running request at the next token / chunk boundary: DONE ... cancel)     QUIT (or EOF: free the GPU and exit)
 //   EDP (--edp-role, off unless set): a prefill worker's GEN carries edp_push=127.0.0.1:PORT. It reads the prompt, samples one token,
-//                          pushes the snapshot (q4_edp_format.hpp) to that localhost port, then `T <id>`, `EDP_KV <bytes> <pos> <token>`, DONE, and does not decode.
+//                          prints `T <id>` before the snapshot export, pushes the snapshot (q4_edp_format.hpp) to that localhost port,
+//                          then `EDP_KV <bytes> <pos> <token>`, DONE, and does not decode.
 //                          --edp-prefill-batch N (prefill only, opt-in) reads up to N prompts in one forward_segments pass (q4_serve_edp_batch.hpp). Each prompt
 //                          is still its own snapshot. One GEN stays this single-prompt path. MTP, DFlash2, --layer-split and --parallel are refused with that flag.
 //                          A decode worker takes `EDP_PULL <host> <port>` (connects and reads the frame), replies `EDP_NEED_ARM <pos> <token>`,

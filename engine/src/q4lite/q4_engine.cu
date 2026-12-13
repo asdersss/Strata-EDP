@@ -3490,6 +3490,7 @@ bool Q4Engine::edp_import(const uint8_t* data, size_t n, int& pos_out, int& toke
     if (info.ple_hist_bytes != ple_n) { err = "edp: PLE history size does not match this model"; return false; }
     size_t index = 0;
     bool ple_seen = false;
+    // edp_open already checked the CRC on this buffer. Walking it again would read the snapshot a second time.
     const bool walked = edp_walk(data, n, info, [&](uint16_t kind, int16_t layer, uint16_t aux, const uint8_t* payload, uint32_t nbytes, std::string& e) {
         if (index < spans.size()) {
             const EdpSpan& sp = spans[index];
@@ -3508,7 +3509,7 @@ bool Q4Engine::edp_import(const uint8_t* data, size_t n, int& pos_out, int& toke
         if (accept && kind >= kEdpMtpPrime) return accept(kind, layer, aux, payload, nbytes, e);
         e = "edp: unexpected section after the mixer state";
         return false;
-    }, err);
+    }, err, false);
     if (!walked || index != spans.size() || ple_seen != (ple_n != 0)) {
         reset();
         if (err.empty()) err = "edp: the hand-off did not match this model";

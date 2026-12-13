@@ -19,7 +19,10 @@
 // on a chunk boundary, a multiple of 64. A slice that starts 21 tokens off that grid groups different tokens, and
 // padding the dense kernels does not change the grouping. A prompt longer than the chunk therefore keeps a
 // continuing slice on that grid: a multiple of 64, and at least 128. A slice that finishes the prompt is kept
-// whole. Three 4096-token prompts in a 1024-token chunk are slices of 320, not 341 and 342. Tokens of one prompt
+// whole. Three 4096-token prompts in a 1024-token chunk are slices of 320, not 341 and 342. That snap can leave
+// 64 rows unused. When the long slices in the pass are not all the same length, those rows go to the longest
+// continuing slice. A 512-token prompt beside two 4096-token prompts is then 512, 384 and 128. The three equal
+// slices stay 320: giving the spare rows to one of them would make the launches unequal. Tokens of one prompt
 // stay in order and are never read twice. Each prompt still keeps its own slot and its own EDP1 / Q4A3 version 1
 // snapshot.
 #pragma once
@@ -153,6 +156,40 @@ inline bool plan_edp_prefill_pass(const std::vector<EdpPrefillCursor>& items, in
         on_grid.push_back(slice);
     }
     if (!on_grid.empty()) out.swap(on_grid);
+    // The snap can leave a whole group unused. A per-request slice of 320 rows is five 64-token groups. Beside a
+    // 512-token prompt and a 128-row slice the lengths differ, so that slice is projected on its own, below the
+    // N>=512 plan a solo chunk uses. Three equal 320-row slices are a different launch: they share one packed GEMM
+    // of 960 rows, which does take that plan. 384 rows is the per-request length a 128-token prompt beside a
+    // 512-token prompt and one 4096-token prompt already uses. Give the spare rows, one group at a time, to the
+    // longest continuing slice of a long prompt, and only when those slices are not all the same length.
+    {
+        int used = 0;
+        for (const EdpPrefillSlice& slice : out) used += slice.n;
+        int spare = chunk - used;
+        const int group = edp_prefill_gdn_group();
+        while (spare >= group) {
+            int best = -1;
+            int nlong = 0;
+            int same = -1;
+            bool uneven = false;
+            for (int i = 0; i < static_cast<int>(out.size()); ++i) {
+                const EdpPrefillSlice& slice = out[static_cast<size_t>(i)];
+                const int goal = goal_of(slice.slot);
+                if (goal <= chunk) continue;
+                if (slice.begin + slice.n >= goal) continue;
+                if (goal - (slice.begin + slice.n) < group) continue;
+                if (same < 0) same = slice.n;
+                else if (slice.n != same) uneven = true;
+                ++nlong;
+                if (best < 0 || slice.n > out[static_cast<size_t>(best)].n) best = i;
+            }
+            if (nlong < 2 || !uneven || best < 0) break;
+            out[static_cast<size_t>(best)].n += group;
+            const EdpPrefillSlice& grown = out[static_cast<size_t>(best)];
+            out[static_cast<size_t>(best)].want = grown.begin + grown.n >= goal_of(grown.slot) ? 1 : 0;
+            spare -= group;
+        }
+    }
     return !out.empty();
 }
 

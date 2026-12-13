@@ -230,8 +230,10 @@ int main() {
         check(saw_576 && saw_128, "one long prompt finishes with 576 and the other with 128");
         expect_cover(cab, 1024, "128 beside two 4096-token prompts");
     }
-    // D=512, A=4096, B=4096. The fair share left A at 341 and B at 171, 21 and 43 tokens off the GDN grid.
-    // A continues from 320 and B from 128. Both starts are multiples of 64.
+    // D=512, A=4096, B=4096. The fair share left A at 341 and B at 171. The grid snap makes those 320 and 128
+    // and leaves 64 rows unused. Those rows go to A, so the first pass is 512, 384 and 128. 384 is the
+    // per-request length C+D+A already uses. A must not be given 320. A finishes with 512 at position 3584.
+    // B still finishes with 896 at 3200. Three equal prompts are not given this spare row.
     {
         const std::vector<EdpPrefillCursor> dab = {{0, 0, 512}, {1, 0, 4096}, {2, 0, 4096}};
         std::vector<std::vector<EdpPrefillSlice>> passes;
@@ -242,17 +244,28 @@ int main() {
             const EdpPrefillSlice* a = slice_of(passes[0], 1);
             const EdpPrefillSlice* b = slice_of(passes[0], 2);
             check(d && d->n == 512 && d->want == 1, "512 finishes beside two long prompts");
-            check(a && a->n == 320 && a->begin == 0 && a->want == 0, "the first long prompt starts with 320");
+            check(a && a->n == 384 && a->begin == 0 && a->want == 0, "the first long prompt starts with 384");
             check(b && b->n == 128 && b->begin == 0 && b->want == 0, "the second long prompt starts with 128");
+            int sum = 0;
+            for (const EdpPrefillSlice& slice : passes[0]) sum += slice.n;
+            check(sum == 1024, "the spare group fills the chunk");
         }
+        bool saw_896 = false, saw_512 = false, saw_320 = false;
         for (const auto& pass : passes) {
             for (int slot : {1, 2}) {
                 const EdpPrefillSlice* slice = slice_of(pass, slot);
                 if (!slice) continue;
+                if (slice->n == 320) saw_320 = true;
                 const bool fin = slice->begin + slice->n >= 4096;
                 check(slice->begin % 64 == 0 && (fin || (slice->n % 64 == 0 && slice->n >= 128)), "a long slice stays on the GDN grid");
             }
+            const EdpPrefillSlice* a = slice_of(pass, 1);
+            const EdpPrefillSlice* b = slice_of(pass, 2);
+            if (b && b->n == 896 && b->begin == 3200 && b->want == 1) saw_896 = true;
+            if (a && a->n == 512 && a->begin == 3584 && a->want == 1) saw_512 = true;
         }
+        check(!saw_320, "neither long prompt is given a 320-row slice");
+        check(saw_896 && saw_512, "the later long prompt finishes with 896 and the earlier one with 512 at 3584");
         expect_cover(dab, 1024, "512 beside two 4096-token prompts");
     }
     // C=128, D=512, A=4096, B=4096. A's fair share is 85 rows, under one tensor-core scan, so A waits one pass.

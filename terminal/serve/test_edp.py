@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import socket
 import sys
 import tempfile
 import threading
@@ -59,7 +60,13 @@ class Format(unittest.TestCase):
             fmt.unpack_df2_meta(meta[:-1])
 
     def test_crc_matches_zlib_and_the_header_layout(self):
+        # The same values q4_edp_format_test expects from edp_crc32.
+        self.assertEqual(fmt.crc32(b""), 0)
+        self.assertEqual(fmt.crc32(b"a"), 0xE8B7BE43)
         self.assertEqual(fmt.crc32(b"123456789"), 0xCBF43926)
+        self.assertEqual(fmt.crc32(b"1234567"), 0x5003699F)
+        self.assertEqual(fmt.crc32(b"12345678"), 0x9AE0DAAF)
+        self.assertEqual(fmt.crc32(bytes(i & 255 for i in range(10000))), 0xD1FFC4FC)
         blob = fixture()
         self.assertEqual(blob[:4], b"EDP1")
         self.assertEqual(blob[4:8], b"\x01\x00\x40\x00")
@@ -142,6 +149,39 @@ class Wire(unittest.TestCase):
     def test_a_public_host_is_refused(self):
         with self.assertRaises(fmt.EdpError):
             wire.push_blob("192.0.2.1", 9, b"x", 1)
+
+
+class _ChunkReader:
+    """HTTP/1.1 chunked body. One call returns one SSE event, so a test can see a token before the rest arrives."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.buf = b""
+        while b"\r\n\r\n" not in self.buf:
+            self.buf += sock.recv(4096)
+        self.header, self.buf = self.buf.split(b"\r\n\r\n", 1)
+
+    def event(self):
+        while b"\r\n" not in self.buf:
+            more = self.sock.recv(4096)
+            if not more:
+                raise AssertionError("stream closed")
+            self.buf += more
+        line, self.buf = self.buf.split(b"\r\n", 1)
+        size = int(line.strip(), 16)
+        if size == 0:
+            return None
+        while len(self.buf) < size + 2:
+            more = self.sock.recv(4096)
+            if not more:
+                raise AssertionError("short chunk")
+            self.buf += more
+        payload = self.buf[:size]
+        self.buf = self.buf[size + 2:]
+        text = payload.decode().strip()
+        if not text.startswith("data: "):
+            raise AssertionError(text)
+        return text[6:]
 
 
 class Router(unittest.TestCase):
@@ -282,6 +322,327 @@ class Router(unittest.TestCase):
         self.assertEqual(health["prefill_workers"], 1)
         self.assertEqual(health["decode_workers"], 1)
         httpd.shutdown()
+
+    def _serve(self, prefill, decode, timeout=5, decodes=None):
+        router = rt.Router(prefill, decode, {248046}, timeout, None, "", decodes=decodes)
+        httpd = rt.bind_http(router, "127.0.0.1", 0)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        return httpd
+
+    def _events(self, raw: str) -> list:
+        out = []
+        for block in raw.split("\n\n"):
+            line = block.strip()
+            if line.startswith("data: "):
+                out.append(line[6:])
+        return out
+
+    def _token_ids(self, events: list) -> tuple[list[int], str | None]:
+        ids = []
+        finish = None
+        for item in events:
+            if item == "[DONE]":
+                break
+            obj = json.loads(item)
+            self.assertNotIn("error", obj)
+            choice = obj["choices"][0]
+            ids.extend(choice["token_ids"])
+            if choice.get("finish_reason"):
+                finish = choice["finish_reason"]
+        return ids, finish
+
+    def test_a_prefill_batch_delivers_each_token_to_its_request(self):
+        prefill = self._pair("prefill", [])
+        prompts = [([1, 2], 4, {}), ([8, 9, 10], 4, {})]
+        got = [[], []]
+        results = rt.prefill_batch_phase(
+            prefill, prompts, set(), 5, None,
+            [lambda tok, box=box: box.append(tok) for box in got])
+        self.assertEqual(got[0], [results[0]["token"]])
+        self.assertEqual(got[1], [results[1]["token"]])
+        self.assertNotEqual(got[0][0], got[1][0])
+
+    def test_one_streamed_token_does_not_call_decode(self):
+        pre_seen, dec_seen = [], []
+        prefill = self._pair("prefill", pre_seen)
+        decode = self._pair("decode", dec_seen)
+        httpd = self._serve(prefill, decode)
+        host, port = httpd.server_address
+        body = json.dumps({"prompt": [9], "max_tokens": 1, "stream": True}).encode()
+        req = urllib.request.Request(
+            f"http://{host}:{port}/v1/completions", data=body, method="POST",
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            raw = resp.read().decode()
+        ids, finish = self._token_ids(self._events(raw))
+        self.assertEqual(len(ids), 1)
+        self.assertEqual(finish, "length")
+        self.assertEqual(dec_seen, [])
+        self.assertEqual(len(pre_seen), 1)
+        httpd.shutdown()
+
+    def test_stream_false_stays_one_json_body(self):
+        prefill = self._pair("prefill", [])
+        decode = self._pair("decode", [])
+        httpd = self._serve(prefill, decode)
+        host, port = httpd.server_address
+        body = json.dumps({"prompt": [1, 2, 3], "max_tokens": 3, "stream": False}).encode()
+        req = urllib.request.Request(
+            f"http://{host}:{port}/v1/completions", data=body, method="POST",
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            self.assertIn("application/json", resp.headers.get("Content-Type", ""))
+            payload = json.loads(resp.read().decode())
+        self.assertEqual(payload["choices"][0]["token_ids"][1:], [11, 12])
+        self.assertEqual(payload["choices"][0]["finish_reason"], "length")
+        httpd.shutdown()
+
+    def test_a_stream_returns_the_same_ids_as_one_json_body(self):
+        prefill = self._pair("prefill", [])
+        decode = self._pair("decode", [])
+        httpd = self._serve(prefill, decode)
+        host, port = httpd.server_address
+        body = json.dumps({"prompt": [1, 2, 3], "max_tokens": 3, "temperature": 0, "stream": True}).encode()
+        req = urllib.request.Request(
+            f"http://{host}:{port}/v1/completions", data=body, method="POST",
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            self.assertIn("text/event-stream", resp.headers.get("Content-Type", ""))
+            raw = resp.read().decode()
+        events = self._events(raw)
+        ids, finish = self._token_ids(events)
+        self.assertEqual(ids[0], 1000 + (sum([1, 2, 3]) % 50))
+        self.assertEqual(ids[1:], [11, 12])
+        self.assertEqual(finish, "length")
+        self.assertEqual(events[-1], "[DONE]")
+        final = json.loads(events[-2])
+        self.assertEqual(final["usage"]["prompt_tokens"], 3)
+        self.assertEqual(final["usage"]["completion_tokens"], 3)
+        self.assertEqual(final["choices"][0]["token_ids"], [])
+        httpd.shutdown()
+
+    def test_a_stream_sends_the_first_token_before_the_handoff(self):
+        saw_first = threading.Event()
+        saw_decode = threading.Event()
+        pushed = threading.Event()
+        second = threading.Event()
+        pre_in, pre_out = queue.Queue(), queue.Queue()
+        dec_in, dec_out = queue.Queue(), queue.Queue()
+
+        def engine(role, inbound, outbound):
+            def write(line):
+                inbound.put(line)
+
+            def readline(timeout):
+                try:
+                    return outbound.get(timeout=timeout)
+                except queue.Empty as exc:
+                    raise rt.RouterError("the worker did not answer in time") from exc
+
+            threading.Thread(target=self._hold_worker, args=(role, inbound, outbound, saw_first, saw_decode, pushed, second), daemon=True).start()
+            made = rt.LineEngine(write, readline)
+            rt.wait_ready(made, 5, role)
+            return made
+
+        prefill = engine("prefill", pre_in, pre_out)
+        decode = engine("decode", dec_in, dec_out)
+        httpd = self._serve(prefill, decode, timeout=8)
+        host, port = httpd.server_address
+        sock = socket.create_connection((host, port), timeout=8)
+        raw = json.dumps({"prompt": [4, 5, 6, 7], "max_tokens": 8, "temperature": 0, "stream": True}).encode()
+        sock.sendall(
+            f"POST /v1/completions HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(raw)}\r\nConnection: close\r\n\r\n".encode() + raw)
+        sock.settimeout(8)
+        reader = _ChunkReader(sock)
+        self.assertIn(b" 200 ", reader.header.split(b"\r\n", 1)[0])
+        first = json.loads(reader.event())
+        self.assertEqual(first["choices"][0]["token_ids"], [42])
+        self.assertFalse(pushed.is_set())
+        saw_first.set()
+        ids = [42]
+        finish = None
+        while True:
+            data = reader.event()
+            if data == "[DONE]":
+                break
+            obj = json.loads(data)
+            self.assertNotIn("error", obj)
+            choice = obj["choices"][0]
+            if choice["token_ids"] == [11]:
+                self.assertFalse(second.is_set())
+                saw_decode.set()
+            ids.extend(choice["token_ids"])
+            if choice.get("finish_reason"):
+                finish = choice["finish_reason"]
+        self.assertEqual(ids, [42, 11, 12])
+        self.assertEqual(finish, "length")
+        sock.close()
+        httpd.shutdown()
+
+    def _hold_worker(self, role, inbound, outbound, saw_first, saw_decode, pushed, second):
+        outbound.put(f"INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite edp={role}")
+        outbound.put("READY 8192 stop")
+        while True:
+            line = inbound.get()
+            if line == "QUIT" or line is None:
+                return
+            if role == "prefill" and line.startswith("GEN "):
+                parts = line.split()
+                ids = [int(x) for x in parts[-1].split(",")]
+                push = next(p.split("=", 1)[1] for p in parts if p.startswith("edp_push="))
+                host, port_s = push.rsplit(":", 1)
+                token = 42
+                outbound.put(f"T {token}")
+                saw_first.wait(3)
+                pushed.set()
+                info = {
+                    "kv_format": 1, "n_layers": 40, "pos": len(ids), "max_ctx": 8192, "first_token": token,
+                    "gdn_s_bytes": 8, "gdn_hist_bytes": 4, "ple_hist_bytes": 4,
+                }
+                blob = fmt.pack(info, [(fmt.KIND_GDN_S, 0, 0, b"state")])
+                wire.push_blob(host, int(port_s), blob, 5)
+                outbound.put(f"EDP_KV {len(blob)} {len(ids)} {token}")
+                outbound.put(f"DONE 1 {len(ids)} 1.0 0.0 length 0 0 0 0 0")
+            elif role == "decode" and line.startswith("EDP_PULL "):
+                _verb, host, port_s = line.split()
+                blob = wire.pull_blob(host, int(port_s), 5)
+                info, _ = fmt.unpack(blob)
+                outbound.put(f"EDP_NEED_ARM {info['pos']} {info['first_token']}")
+            elif role == "decode" and line.startswith("EDP_ARM "):
+                outbound.put("EDP_OK 4 42")
+            elif role == "decode" and line.startswith("GEN "):
+                outbound.put("T 11")
+                saw_decode.wait(3)
+                second.set()
+                outbound.put("T 12")
+                outbound.put("DONE 2 5 1.0 2.0 length 0 0 4 0 0")
+            else:
+                outbound.put("ERR unexpected " + line.split()[0])
+
+    def test_a_push_failure_after_the_first_token_is_an_error(self):
+        pre_seen, dec_seen = [], []
+        prefill = self._scripted("prefill", pre_seen, self._push_then_fail)
+        decode = self._pair("decode", dec_seen)
+        httpd = self._serve(prefill, decode)
+        host, port = httpd.server_address
+        body = json.dumps({"prompt": [8, 9], "max_tokens": 4, "stream": True}).encode()
+        req = urllib.request.Request(
+            f"http://{host}:{port}/v1/completions", data=body, method="POST",
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            raw = resp.read().decode()
+        self.assertIn('"token_ids": [77]', raw)
+        self.assertIn("snapshot export failed", raw)
+        self.assertNotIn('"finish_reason": "stop"', raw)
+        self.assertNotIn('"finish_reason": "length"', raw)
+        self.assertIn("data: [DONE]", raw)
+        self.assertEqual(dec_seen, [])
+        httpd.shutdown()
+
+    def test_a_failure_before_any_token_stays_one_json_error(self):
+        prefill = self._pair("prefill", [])
+        decode = self._pair("decode", [])
+        httpd = self._serve(prefill, decode)
+        host, port = httpd.server_address
+        body = json.dumps({"prompt": [999999], "max_tokens": 4, "stream": True}).encode()
+        req = urllib.request.Request(
+            f"http://{host}:{port}/v1/completions", data=body, method="POST",
+            headers={"Content-Type": "application/json"})
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            urllib.request.urlopen(req, timeout=5)
+        self.assertEqual(raised.exception.code, 400)
+        self.assertIn("application/json", raised.exception.headers.get("Content-Type", ""))
+        self.assertIn("non-finite", raised.exception.read().decode())
+        httpd.shutdown()
+
+    def test_stream_must_be_a_boolean(self):
+        seen = []
+        prefill = self._pair("prefill", seen)
+        decode = self._pair("decode", [])
+        httpd = self._serve(prefill, decode)
+        host, port = httpd.server_address
+        body = json.dumps({"prompt": [1], "max_tokens": 1, "stream": "yes"}).encode()
+        req = urllib.request.Request(
+            f"http://{host}:{port}/v1/completions", data=body, method="POST",
+            headers={"Content-Type": "application/json"})
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            urllib.request.urlopen(req, timeout=5)
+        self.assertEqual(raised.exception.code, 400)
+        self.assertIn("stream must be true or false", raised.exception.read().decode())
+        self.assertEqual(seen, [])
+        httpd.shutdown()
+
+    def test_a_decode_failure_after_a_token_does_not_ask_the_next_worker(self):
+        prefill = self._pair("prefill", [])
+        first_seen, second_seen = [], []
+        first = self._scripted("decode", first_seen, self._decode_then_die)
+        second = self._pair("decode", second_seen)
+        httpd = self._serve(prefill, first, decodes=[first, second])
+        host, port = httpd.server_address
+        body = json.dumps({"prompt": [1, 2, 3], "max_tokens": 4, "stream": True}).encode()
+        req = urllib.request.Request(
+            f"http://{host}:{port}/v1/completions", data=body, method="POST",
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            raw = resp.read().decode()
+        self.assertIn('"token_ids": [11]', raw)
+        self.assertIn("decode failed after 1 token", raw)
+        self.assertNotIn('"finish_reason": "length"', raw)
+        self.assertNotIn('"finish_reason": "stop"', raw)
+        self.assertEqual(second_seen, [])
+        httpd.shutdown()
+
+    def _scripted(self, role, seen, step):
+        inbound, outbound = queue.Queue(), queue.Queue()
+
+        def write(line):
+            inbound.put(line)
+
+        def readline(timeout):
+            try:
+                return outbound.get(timeout=timeout)
+            except queue.Empty as exc:
+                raise rt.RouterError("the worker did not answer in time") from exc
+
+        def worker():
+            outbound.put(f"INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite edp={role}")
+            outbound.put("READY 8192 stop")
+            while True:
+                line = inbound.get()
+                seen.append(line)
+                if line == "QUIT" or line is None:
+                    return
+                step(line, outbound)
+
+        threading.Thread(target=worker, daemon=True).start()
+        engine = rt.LineEngine(write, readline)
+        rt.wait_ready(engine, 5, role)
+        return engine
+
+    def _push_then_fail(self, line, outbound):
+        if line.startswith("GEN "):
+            outbound.put("T 77")
+            outbound.put("ERR snapshot export failed")
+        else:
+            outbound.put("ERR unexpected " + line.split()[0])
+
+    def _decode_then_die(self, line, outbound):
+        if line.startswith("EDP_PULL "):
+            _verb, host, port_s = line.split()
+            blob = wire.pull_blob(host, int(port_s), 5)
+            self._die_info, _ = fmt.unpack(blob)
+            info = self._die_info
+            outbound.put(f"EDP_NEED_ARM {info['pos']} {info['first_token']}")
+        elif line.startswith("EDP_ARM "):
+            info = self._die_info
+            outbound.put(f"EDP_OK {info['pos']} {info['first_token']}")
+        elif line.startswith("GEN "):
+            outbound.put("T 11")
+            outbound.put(None)
+        else:
+            outbound.put("ERR unexpected " + line.split()[0])
 
     def test_text_prompts_and_a_missing_role_are_refused(self):
         router = rt.Router(rt.LineEngine(lambda _l: None, lambda _t: ""), rt.LineEngine(lambda _l: None, lambda _t: ""), set(), 1, None, "")

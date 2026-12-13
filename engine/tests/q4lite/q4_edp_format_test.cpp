@@ -13,6 +13,16 @@ static void check(bool ok, const char* what) {
     if (!ok) { std::fprintf(stderr, "FAIL %s\n", what); ++g_fail; }
 }
 
+// The bit loop is the old edp_crc32. It stays in the test so a faster implementation has to return the same value.
+static uint32_t crc_bits(const uint8_t* p, size_t n) {
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; ++i) {
+        c ^= p[i];
+        for (int b = 0; b < 8; ++b) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+    }
+    return c ^ 0xFFFFFFFFu;
+}
+
 static std::vector<uint8_t> fixture(std::string& err) {
     std::vector<uint8_t> buf;
     edp_begin(buf);
@@ -45,6 +55,21 @@ int main(int argc, char** argv) {
     }
     const uint8_t known[] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
     check(edp_crc32(known, 9) == 0xCBF43926u, "crc32 of 123456789");
+    check(edp_crc32(nullptr, 0) == 0u, "crc32 of empty");
+    const uint8_t one[] = {'a'};
+    check(edp_crc32(one, 1) == 0xE8B7BE43u, "crc32 of a");
+    check(edp_crc32(known, 7) == 0x5003699Fu, "crc32 of 7 bytes");
+    check(edp_crc32(known, 8) == 0x9AE0DAAFu, "crc32 of 8 bytes");
+    std::vector<uint8_t> wide(10000);
+    for (size_t i = 0; i < wide.size(); ++i) wide[i] = static_cast<uint8_t>(i & 255);
+    check(edp_crc32(wide.data(), wide.size()) == 0xD1FFC4FCu, "crc32 of 10000 bytes");
+    check(edp_crc32(wide.data(), wide.size()) == crc_bits(wide.data(), wide.size()), "fast crc matches the bit loop");
+    for (size_t n = 0; n <= 64; ++n) {
+        if (edp_crc32(wide.data(), n) != crc_bits(wide.data(), n)) {
+            check(false, "fast crc mismatches the bit loop below 64 bytes");
+            break;
+        }
+    }
 
     const std::vector<uint8_t> blob = fixture(err);
     check(err.empty(), "fixture error");
@@ -68,12 +93,29 @@ int main(int argc, char** argv) {
     check(sections == 1 && info.pos == 4 && info.first_token == 7 && info.n_layers == 40, "walk header");
     check(info.ple0 == 1 && info.ple1 == 2 && info.gdn_s_bytes == 8, "ple and gdn sizes");
 
+    size_t body = 0, end = 0;
     std::vector<uint8_t> bad = blob;
     bad[20] ^= 0x1;
     check(!edp_walk(bad.data(), bad.size(), info, [](uint16_t, int16_t, uint16_t, const uint8_t*, uint32_t, std::string&) { return true; }, err), "bad crc rejected");
     check(err.find("CRC") != std::string::npos, "crc error text");
+    // The trailer alone is wrong. A second pass can skip the CRC after the first pass accepted these bytes.
+    std::vector<uint8_t> torn = blob;
+    torn.back() ^= 0xff;
+    check(!edp_open(torn.data(), torn.size(), info, body, end, err), "torn trailer rejected");
+    check(edp_open(torn.data(), torn.size(), info, body, end, err, false), "open can skip a crc the caller already checked");
+    int skipped = 0;
+    check(edp_walk(torn.data(), torn.size(), info, [&](uint16_t, int16_t, uint16_t, const uint8_t*, uint32_t, std::string&) {
+        ++skipped;
+        return true;
+    }, err, false), "walk can skip a crc the caller already checked");
+    check(skipped == 1 && info.pos == 4, "skipped crc still reads the section");
+    std::vector<uint8_t> smashed = torn;
+    smashed[0] = 'X';
+    check(!edp_walk(smashed.data(), smashed.size(), info, [](uint16_t, int16_t, uint16_t, const uint8_t*, uint32_t, std::string&) { return true; }, err, false), "bad magic still rejected");
+    size_t body_ok = 0, end_ok = 0;
+    check(edp_open(blob.data(), blob.size(), info, body_ok, end_ok, err), "open checks the crc once");
+    check(edp_walk(blob.data(), blob.size(), info, [](uint16_t, int16_t, uint16_t, const uint8_t*, uint32_t, std::string&) { return true; }, err, false), "import's second pass does not read the crc again");
 
-    size_t body = 0, end = 0;
     check(!edp_open(blob.data(), 10, info, body, end, err), "short blob rejected");
 
     std::vector<uint8_t> other = blob;

@@ -110,6 +110,16 @@ curl -s http://127.0.0.1:8090/v1/completions \
   -d '{"prompt":[1,2,3,4],"max_tokens":32,"temperature":0}'
 ```
 
+`"stream": true` sends each token as soon as the worker prints it. The body is `text/event-stream`. The prefill worker prints the first token before it exports the snapshot, and that token is the first event. Each later token from the decode worker is its own event. The last event carries `finish_reason`, `usage` and `edp`, and then the stream sends `data: [DONE]`.
+
+```sh
+curl -N http://127.0.0.1:8090/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":[1,2,3,4],"max_tokens":32,"temperature":0,"stream":true}'
+```
+
+`"stream": false`, and a request that leaves `stream` out, still returns one JSON object after the whole answer is ready. A hand-off or a decode failure after a token has already been sent ends the stream with `{"error":{"type":"server_error","message":...}}` and `data: [DONE]`. That ending has no `finish_reason` of `stop` or `length`. A failure before any token is still an HTTP error and one JSON object. The early first token is the single-prompt prefill, which is the default. A prefill command with `--edp-prefill-batch` prints each prompt's token after that prompt's snapshot has been pushed. The stream sends the token when that line arrives.
+
 `GET /health` returns `edp` and `status`. `status` is `ok` when at least one prefill worker and one decode worker are up, and `degraded` when a role has none left. The same object counts the workers, how many are idle, and how many requests are waiting for that role.
 
 Temperature 0 is the setting to compare against one engine. The first token is sampled on the prefill worker. Later tokens are sampled on the decode worker. With temperature 0 both are greedy, so the ids can match a single engine. With temperature above 0 the decode worker starts a fresh random stream, so the rest of the answer will not match one process token for token.
@@ -131,7 +141,7 @@ A blob with none of those drafter sections is the same layout as before. The ver
 
 The published per-token K/V sizes in [QWEN4_35B.md](QWEN4_35B.md) are only the attention pools (10 layers). The hand-off is larger because of the GDN state, the indexer and the PLE history. At int8 the attention pools are 10,560 bytes per token. On top of that, the 30 GDN layers are 62,914,560 bytes of recurrent state (30 × 32 × 128 × 128 × 4) and 2,949,120 bytes of conv history (30 × 8192 × 3 × 4), whatever the prompt length. Seal4 pools are 5,680 bytes per token across the 10 layers, seal2 pools are 3,120, and each seal layer adds 786,448 bytes of aux. Those figures are sizes of the buffers, not a speed. The indexer pooled keys may live in the elastic KV range on a Blackwell card; the bytes of the live prefix are the same.
 
-The decode worker checks the model tag `Q4A3`, the layer count, `--kv`, the GDN and PLE sizes, and each section. A mismatch is `ERR` and the worker drops the resident state.
+The decode worker checks the model tag `Q4A3`, the layer count, `--kv`, the GDN and PLE sizes, and each section. A mismatch is `ERR` and the worker drops the resident state. The last four bytes are a CRC-32, the same value zlib computes. The decode worker checks that value once, when it opens the snapshot. The snapshot version stays 1.
 
 ## What to run when the GPU machine is ready
 
@@ -336,6 +346,8 @@ curl -s http://127.0.0.1:8090/v1/completions \
   -H 'Content-Type: application/json' \
   -d '{"prompt":[1,2,3,4],"max_tokens":32,"temperature":0}'
 ```
+
+`"stream": true` 时，每采样一个 token 就发给客户端。正文是 `text/event-stream`。默认的单条 prefill 会在导出快照之前先打出第一个 token，这一条会成为流里的第一个事件。后面 decode 的每个 token 各是一个事件。最后一个事件带 `finish_reason`、`usage` 和 `edp`，然后是 `data: [DONE]`。不写 `stream`，或写 `"stream": false`，仍是回答结束后的一段 JSON。已经发出 token 之后，交接或 decode 失败，流以 `error` 结束，并且没有 `finish_reason` 为 `stop` 或 `length`。还没有 token 就失败时，仍是原来的 HTTP 错误和一段 JSON。`--edp-prefill-batch` 会在该条提示的快照推送之后才打出 token，流在读到这一行时发送。
 
 `temperature` 为 0 时，第一个 token 在 prefill 上取，后面的在 decode 上取，两边都是贪心，才有机会和单进程的 id 一致。带 MTP 或 DFlash2 时也是这样：投机解码不该改变 temperature 0 的 id。温度大于 0 时，decode 自己重新抽样，后面的 id 不会和单进程逐个相同。对照命令是 `python3 tools/edp/parity_temp0.py`，不加 drafter、加 `--mtp 文件.strata`、或加 `--dflash2 pack`，三种各对一次单进程。这里没有速度数字。
 

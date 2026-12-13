@@ -39,7 +39,9 @@
 // GDN S is fp32, or bf16 when the engine itself stores the recurrent state that way. The header's gdn_s_bytes is that size.
 // Seal KV pools are still kind 3. Their byte count is per_cell * pos, which covers the sealed blocks (those end on a
 // 16-token boundary that lags the resident position). Kind 9 is the fixed aux beside those pools.
-// The last 4 bytes are the IEEE CRC-32 (the zlib polynomial) of every byte before them.
+// The last 4 bytes are the IEEE CRC-32 (the zlib polynomial, the same value as zlib.crc32) of every byte before them.
+// edp_crc32 computes that value by slicing 8 bytes at a time. edp_finish writes it. edp_open checks it.
+// An import that has already called edp_open passes check_crc=false into edp_walk so the same bytes are not read again.
 #pragma once
 
 #include <cstddef>
@@ -124,12 +126,33 @@ struct EdpSpan {
     size_t bytes = 0;
 };
 
+// IEEE CRC-32, reflected, init and final XOR 0xFFFFFFFF. The same bytes as zlib.crc32.
+// Slicing-by-8: one table step per byte is the same polynomial, and eight bytes share one step.
 inline uint32_t edp_crc32(const uint8_t* p, size_t n) {
+    struct Tables {
+        uint32_t t[8][256];
+        Tables() {
+            for (uint32_t i = 0; i < 256; ++i) {
+                uint32_t c = i;
+                for (int k = 0; k < 8; ++k) c = (c & 1u) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+                t[0][i] = c;
+            }
+            for (uint32_t i = 0; i < 256; ++i)
+                for (int s = 1; s < 8; ++s) t[s][i] = (t[s - 1][i] >> 8) ^ t[0][t[s - 1][i] & 0xFFu];
+        }
+    };
+    static const Tables tables;
+    const auto& T = tables.t;
     uint32_t c = 0xFFFFFFFFu;
-    for (size_t i = 0; i < n; ++i) {
-        c ^= p[i];
-        for (int b = 0; b < 8; ++b) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+    while (n >= 8) {
+        const uint32_t lo = c ^ (static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+                                 (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24));
+        c = T[7][lo & 0xFF] ^ T[6][(lo >> 8) & 0xFF] ^ T[5][(lo >> 16) & 0xFF] ^ T[4][lo >> 24] ^
+            T[3][p[4]] ^ T[2][p[5]] ^ T[1][p[6]] ^ T[0][p[7]];
+        p += 8;
+        n -= 8;
     }
+    while (n--) c = T[0][(c ^ *p++) & 0xFF] ^ (c >> 8);
     return c ^ 0xFFFFFFFFu;
 }
 
@@ -241,8 +264,9 @@ inline bool edp_finish(std::vector<uint8_t>& buf, const EdpInfo& info, std::stri
     return true;
 }
 
-// Read the header and check the CRC. `body` is the first section byte; `end` is the CRC byte (not included).
-inline bool edp_open(const uint8_t* data, size_t n, EdpInfo& info, size_t& body, size_t& end, std::string& err) {
+// Read the header. `body` is the first section byte; `end` is the CRC byte (not included).
+// `check_crc` reads the snapshot to compare the trailer. A caller that already did that on these bytes passes false.
+inline bool edp_open(const uint8_t* data, size_t n, EdpInfo& info, size_t& body, size_t& end, std::string& err, bool check_crc = true) {
     if (data == nullptr || n < kEdpHeaderBytes + 4) { err = "edp: blob is too short"; return false; }
     if (std::memcmp(data, kEdpMagic, 4) != 0) { err = "edp: bad magic"; return false; }
     if (edp_load_u16(data + 4) != kEdpVersion) { err = "edp: unsupported version"; return false; }
@@ -250,9 +274,11 @@ inline bool edp_open(const uint8_t* data, size_t n, EdpInfo& info, size_t& body,
     if (std::memcmp(data + 8, kEdpModel, 4) != 0) { err = "edp: blob is not Qwen4-35B-A3B"; return false; }
     if (edp_load_u32(data + 60) != 0) { err = "edp: reserved header field is not zero"; return false; }
     end = n - 4;
-    const uint32_t got = edp_load_u32(data + end);
-    const uint32_t want = edp_crc32(data, end);
-    if (got != want) { err = "edp: CRC mismatch"; return false; }
+    if (check_crc) {
+        const uint32_t got = edp_load_u32(data + end);
+        const uint32_t want = edp_crc32(data, end);
+        if (got != want) { err = "edp: CRC mismatch"; return false; }
+    }
     info.flags = edp_load_u32(data + 12);
     info.kv_format = edp_load_u32(data + 16);
     info.n_layers = edp_load_u32(data + 20);
@@ -271,9 +297,10 @@ inline bool edp_open(const uint8_t* data, size_t n, EdpInfo& info, size_t& body,
 
 // Call `on` once per section. The payload pointer addresses the blob itself.
 inline bool edp_walk(const uint8_t* data, size_t n, EdpInfo& info,
-                     const std::function<bool(uint16_t, int16_t, uint16_t, const uint8_t*, uint32_t, std::string&)>& on, std::string& err) {
+                     const std::function<bool(uint16_t, int16_t, uint16_t, const uint8_t*, uint32_t, std::string&)>& on, std::string& err,
+                     bool check_crc = true) {
     size_t body = 0, end = 0;
-    if (!edp_open(data, n, info, body, end, err)) return false;
+    if (!edp_open(data, n, info, body, end, err, check_crc)) return false;
     size_t at = body;
     uint32_t seen = 0;
     while (at < end) {

@@ -52,6 +52,7 @@ class EdpError(ValueError):
 
 
 def crc32(data: bytes) -> int:
+    """IEEE CRC-32. The same value as edp_crc32 in include/strata/q4lite/q4_edp_format.hpp."""
     return zlib.crc32(data) & 0xFFFFFFFF
 
 

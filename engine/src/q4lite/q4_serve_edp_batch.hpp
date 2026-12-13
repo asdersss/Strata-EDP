@@ -10,9 +10,10 @@
 // the pass are concatenated. Each prompt keeps its own position, and attention, GDN, KV, PLE and the indexer
 // stay on that prompt's slot. Each prompt's dense and hyper-connection kernels use the length that prompt would
 // use alone at that position. A shorter slice is padded up to that length and the extra rows are dropped. A
-// 512-token prompt stays on 512 rows. The grouped expert tile uses that same solo length, not the sum of the step. A shorter prompt is kept whole
-// in the step when a longer prompt can spare the rows and still keep at least one. A prompt of the same length may
-// lend only when it keeps at least 64 rows. A long prompt continues in a later pass from the KV already written.
+// 512-token prompt stays on 512 rows. The grouped expert tile uses that same solo length, not the sum of the step.
+// A prompt that fits in the chunk is kept whole. A longer prompt's continuing slice starts on a 64-token boundary
+// and is at least 128 tokens, so the GDN scan groups the same tokens a solo chunk would. A long prompt continues
+// in a later pass from the KV already written.
 // Each prompt lives in its own slot. When its last token has been read,
 // that slot is sampled and exported as its own EDP1 snapshot, pushed to that GEN's port. Decode is unchanged:
 // one snapshot, one sequence.

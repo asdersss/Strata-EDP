@@ -10,12 +10,18 @@
 // A pass holds at most `chunk` rows. The shortest remainder is served first, and the rows are shared the same way
 // as q4_serve_batch.hpp (one chunk of rows for every prompt that is still being read). If a shorter prompt can
 // finish in this pass by taking rows from a longer prompt, and that longer prompt still keeps at least one row,
-// the shorter prompt is not cut. Prompts of the same length may lend rows only when the donor keeps at least 64.
-// A one-row remainder must not strip a donor down to a single token. A 512-token prompt beside a longer one then
-// stays one 512-token slice when the chunk can hold it (a 1024-token chunk would otherwise cut it into 448 + 64).
-// Three prompts of the same length stay the fair share (341, 341 and 342 in a 1024-token chunk). Tokens
-// of one prompt stay in order and are never read twice. Each prompt still keeps its own slot and its own EDP1 /
-// Q4A3 version 1 snapshot.
+// the shorter prompt is not cut. A prompt of the same length may lend only when it keeps at least 128 rows.
+// 128 is the shortest GDN call that uses the tensor-core scan. A 512-token prompt beside a longer one stays one
+// 512-token slice when the chunk can hold it.
+//
+// GDN then groups those rows from the first token of the call (q4_gdn.cu: T64 = N/64*64, then the window kernels
+// for the remainder). The tensor-core scan is not used below 128 tokens. A solo forward of a long prompt starts
+// on a chunk boundary, a multiple of 64. A slice that starts 21 tokens off that grid groups different tokens, and
+// padding the dense kernels does not change the grouping. A prompt longer than the chunk therefore keeps a
+// continuing slice on that grid: a multiple of 64, and at least 128. A slice that finishes the prompt is kept
+// whole. Three 4096-token prompts in a 1024-token chunk are slices of 320, not 341 and 342. Tokens of one prompt
+// stay in order and are never read twice. Each prompt still keeps its own slot and its own EDP1 / Q4A3 version 1
+// snapshot.
 #pragma once
 
 #include <algorithm>
@@ -42,6 +48,30 @@ struct EdpPrefillSlice {
     int n = 0;
     int want = 0;   // 1 when this slice ends the prompt (its last row's logits are the first-token logits)
 };
+
+// GDN's prefill scan (q4_gdn.cu) consumes groups of this many tokens from the first token of the call.
+inline int edp_prefill_gdn_group() { return 64; }
+
+// Shortest call that uses the tensor-core GDN scan. gdn_tc_scan returns without launching when T is smaller.
+inline int edp_prefill_gdn_min() { return 128; }
+
+// Rows of one slice that stay on the solo GDN grid. `want` is the fair-share length and `remain` is how many
+// tokens of this prompt are still unread. A prompt that fits in one solo forward is unchanged. A slice that
+// finishes the prompt is unchanged. A chunk smaller than one group is unchanged. A continuing slice of a longer
+// prompt is a whole number of groups and at least one tensor-core scan. Returns 0 when the slice cannot move
+// without leaving the grid. The pass keeps the fair share only when every slice would return 0.
+inline int edp_prefill_gdn_rows(int begin, int want, int remain, int goal, int chunk) {
+    if (want < 1 || remain < 1 || goal < 1) return 0;
+    const int take = std::min(want, remain);
+    const int group = edp_prefill_gdn_group();
+    if (chunk < group || goal <= chunk) return take;
+    if (begin < 0) begin = 0;
+    if (begin + take >= goal) return take;
+    if (begin % group != 0) return take;
+    const int n = take - (take % group);
+    if (n < edp_prefill_gdn_min()) return 0;
+    return n;
+}
 
 // One joint pass. `out` is in the order the rows are concatenated. Returns false when nothing is left to read.
 inline bool plan_edp_prefill_pass(const std::vector<EdpPrefillCursor>& items, int chunk, std::vector<EdpPrefillSlice>& out) {
@@ -75,11 +105,8 @@ inline bool plan_edp_prefill_pass(const std::vector<EdpPrefillCursor>& items, in
         out.push_back(slice);
     }
     // Finish a shorter prompt by taking rows from a longer one. A longer prompt keeps at least one row. A prompt of
-    // the same length may lend only when it keeps at least 64 rows. A one-token remainder gap must not move
-    // hundreds of rows onto one prompt and leave another with a single row: that single row takes the 1-token
-    // gate, and the other slice then crosses the 512-row FP8 plan. Two prompts of the same length can still lend
-    // at the end of a mixed batch, which is how one of them finishes in one slice instead of a short tail. The
-    // sum of the pass does not change, and no prompt drops out.
+    // the same length may lend only when it keeps at least 128 rows, the shortest tensor-core GDN scan. Leaving
+    // the donor on a 64-row slice would scan those tokens on the window path. The sum of the pass does not change.
     auto goal_of = [&](int slot) {
         for (const EdpPrefillCursor& item : items)
             if (item.slot == slot) return item.goal;
@@ -99,8 +126,8 @@ inline bool plan_edp_prefill_pass(const std::vector<EdpPrefillCursor>& items, in
             if (j == best) continue;
             const int donor_goal = goal_of(out[static_cast<size_t>(j)].slot);
             if (donor_goal < best_goal) continue;
-            // Same length: keep 64 rows. One row is the 1-token gate. A longer prompt keeps one row.
-            const int keep = donor_goal == best_goal ? 64 : 1;
+            // Same length: keep a tensor-core scan. A longer prompt keeps one row.
+            const int keep = donor_goal == best_goal ? edp_prefill_gdn_min() : 1;
             const int can = out[static_cast<size_t>(j)].n - keep;
             if (can >= best_need && can > spare) { donor = j; spare = can; }
         }
@@ -112,6 +139,20 @@ inline bool plan_edp_prefill_pass(const std::vector<EdpPrefillCursor>& items, in
             out[static_cast<size_t>(k)].want = slice.begin + slice.n >= goal_of(slice.slot) ? 1 : 0;
         }
     }
+    // Put a long prompt back on the GDN grid. A continuing slice that would start off that grid, or that would
+    // be shorter than the tensor-core scan, waits for the next pass. If the grid cannot move any slice, keep
+    // the fair share so a small chunk still makes progress.
+    std::vector<EdpPrefillSlice> on_grid;
+    on_grid.reserve(out.size());
+    for (EdpPrefillSlice slice : out) {
+        const int goal = goal_of(slice.slot);
+        const int n = edp_prefill_gdn_rows(slice.begin, slice.n, goal - slice.begin, goal, chunk);
+        if (n < 1) continue;
+        slice.n = n;
+        slice.want = slice.begin + slice.n >= goal ? 1 : 0;
+        on_grid.push_back(slice);
+    }
+    if (!on_grid.empty()) out.swap(on_grid);
     return !out.empty();
 }
 

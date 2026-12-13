@@ -617,6 +617,8 @@ public:
         const bool reuse_s = use_halo_ && N >= 16 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
         // Different scheduled lengths: project each request the way gdn() projects a forward of that many tokens
         // (the fused input GEMM when it applies). One packed GEMM would pick its tile from the sum of the lengths.
+        // gdn_run below groups tokens from the first row of this call (T64 = N/64*64). A long prompt's slice has
+        // to start on a multiple of 64, or this call groups different tokens than a solo chunk.
         auto project_gdn = [&](const float* xp, const float* xrp, int n, float* qkv, float* z, float* a, float* b) {
             const bool reuse_n = use_halo_ && n >= 16 && gpu::g_dense_tc_min_n > 0 && n >= gpu::g_dense_tc_min_n;
             bool fused = false;

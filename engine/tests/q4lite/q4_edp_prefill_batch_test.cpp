@@ -109,9 +109,10 @@ int main() {
         const std::vector<int> loc = edp_prefill_cu_seqlens(tri[0]);
         int sum = 0;
         for (const EdpPrefillSlice& slice : tri[0]) sum += slice.n;
-        check(loc.size() == 4 && loc[0] == 0 && loc[3] == sum && sum == 512, "three-length prefix sum");
+        check(loc.size() == 4 && loc[0] == 0 && loc[3] == sum && sum == 492, "three-length prefix sum");
         check(tri[0][0].slot == 0 && tri[0][0].n == 64 && tri[0][0].want == 1, "shortest of three finishes first");
         check(tri[0][1].slot == 1 && tri[0][1].n == 300 && tri[0][1].want == 1, "a 300-token prompt finishes when the chunk can hold it");
+        check(tri[0][2].slot == 2 && tri[0][2].n == 128 && tri[0][2].begin == 0, "the long prompt takes a 128-token group");
     }
     // C=128, D=512, A=4096. A 1024-token chunk used to cut D into 448 + 64. D stays one 512-token slice when the
     // chunk can hold it, and the pass still contains all three prompts. A 512-token chunk cannot.
@@ -168,81 +169,118 @@ int main() {
         check(plan_edp_prefill_pass(alike, 2048, ab), "two long prompts");
         check(ab.size() == 2 && ab[0].n == 1024 && ab[1].n == 1024 && ab[0].want == 0 && ab[1].want == 0, "equal long prompts are not reshaped");
     }
-    // Three equal 4096-token prompts at chunk 1024. The fair share is 341, 341 and 342, and every pass stays
-    // that way. Donation used to see a one-token remainder gap and move 341 rows, so one prompt finished in a
-    // 682-token slice and another was left with one token. Two copies stay 512 and 512.
+    // Three equal 4096-token prompts at chunk 1024. The fair share is 341, 341 and 342. That leaves the third
+    // prompt 22 tokens off the GDN grid. Each continuing slice is trimmed to 320, so the three prompts stay
+    // identical. They finish together with 256. Two copies stay 512 and 512.
     {
         const std::vector<EdpPrefillCursor> copies = {{0, 0, 4096}, {1, 0, 4096}, {2, 0, 4096}};
         std::vector<std::vector<EdpPrefillSlice>> passes;
         check(edp_prefill_schedule(copies, 1024, passes, err), "three 4096-token prompts");
         check(!passes.empty() && passes[0].size() == 3, "three equal prompts share the first pass");
         if (!passes.empty() && passes[0].size() == 3) {
-            check(passes[0][0].slot == 0 && passes[0][0].n == 341 && passes[0][0].begin == 0, "first of three takes 341");
-            check(passes[0][1].slot == 1 && passes[0][1].n == 341 && passes[0][1].begin == 0, "second of three takes 341");
-            check(passes[0][2].slot == 2 && passes[0][2].n == 342 && passes[0][2].begin == 0, "third of three takes 342");
+            check(passes[0][0].slot == 0 && passes[0][0].n == 320 && passes[0][0].begin == 0, "first of three takes 320");
+            check(passes[0][1].slot == 1 && passes[0][1].n == 320 && passes[0][1].begin == 0, "second of three takes 320");
+            check(passes[0][2].slot == 2 && passes[0][2].n == 320 && passes[0][2].begin == 0, "third of three takes 320");
         }
         for (const auto& pass : passes) {
             check(pass.size() == 3, "three equal prompts stay in one pass");
             int sum = 0;
             for (const EdpPrefillSlice& slice : pass) {
                 sum += slice.n;
-                check(slice.n == 341 || slice.n == 342, "an equal 4096-token slice stays 341 or 342");
-                check(slice.n < 512, "an equal 4096-token slice stays under the FP8 row count");
+                check(slice.n == 320 || slice.n == 256, "an equal 4096-token slice is 320 or the 256-token finish");
+                check(slice.begin % 64 == 0 && slice.n % 64 == 0 && slice.n >= 128, "an equal slice stays on the GDN grid");
             }
-            check(sum == 1024, "three equal prompts fill the chunk");
+            check(sum == 960 || sum == 768, "three equal prompts use whole GDN groups");
         }
+        check(!passes.empty() && passes.back().size() == 3 && passes.back()[0].n == 256 && passes.back()[1].n == 256 && passes.back()[2].n == 256,
+              "three equal prompts finish together");
         expect_cover(copies, 1024, "three copies of a 4096-token prompt");
         std::vector<EdpPrefillSlice> two;
         check(plan_edp_prefill_pass({{0, 0, 4096}, {1, 0, 4096}}, 1024, two), "two copies of a long prompt");
         check(two.size() == 2 && two[0].n == 512 && two[1].n == 512 && two[0].want == 0 && two[1].want == 0, "two copies are not reshaped");
-        // The pass that used to donate. Remainders are 683, 683 and 682, all of the same full length.
         std::vector<EdpPrefillSlice> late;
-        const std::vector<EdpPrefillCursor> mid = {{0, 3413, 4096}, {1, 3413, 4096}, {2, 3414, 4096}};
-        check(plan_edp_prefill_pass(mid, 1024, late), "late pass of three equal prompts");
+        check(plan_edp_prefill_pass({{0, 3200, 4096}, {1, 3200, 4096}, {2, 3200, 4096}}, 1024, late), "late pass of three equal prompts");
         check(late.size() == 3, "the late pass is still joint");
-        int late_sum = 0;
         for (const EdpPrefillSlice& slice : late) {
-            late_sum += slice.n;
-            check(slice.n == 341 || slice.n == 342, "the late pass does not donate between equal lengths");
-            check(slice.want == 0, "the late pass does not finish a prompt early");
+            check(slice.n == 320 && slice.begin == 3200 && slice.want == 0, "the late pass stays 320 rows on the grid");
         }
-        check(late_sum == 1024, "the late pass still fills the chunk");
     }
-    // C=128, D=512, A=4096, B=4096 at chunk 1024. The first pass still finishes C and D and keeps all four prompts.
-    // Near the end the two 4096-token prompts have the same length. They lend so one finishes in a 939-token slice
-    // and the other keeps 85 rows, then 640 alone. Refusing every same-length gift left those tails at 427 and 213.
+    // C=128, A=4096, B=4096. These slices are already multiples of 64. The pass that padding matched stays:
+    // 128, 448 and 448, then one long prompt finishes with 576 and the other is left with 128.
+    {
+        const std::vector<EdpPrefillCursor> cab = {{0, 0, 128}, {1, 0, 4096}, {2, 0, 4096}};
+        std::vector<std::vector<EdpPrefillSlice>> passes;
+        check(edp_prefill_schedule(cab, 1024, passes, err), "128 beside two 4096-token prompts");
+        check(!passes.empty() && passes[0].size() == 3, "128 and two long prompts share the first pass");
+        if (!passes.empty() && passes[0].size() == 3) {
+            check(passes[0][0].n == 128 && passes[0][0].want == 1, "128 finishes first beside two long prompts");
+            check(passes[0][1].n == 448 && passes[0][1].begin == 0, "the first long prompt keeps 448");
+            check(passes[0][2].n == 448 && passes[0][2].begin == 0, "the second long prompt keeps 448");
+        }
+        bool saw_576 = false, saw_128 = false;
+        for (const auto& pass : passes) {
+            const EdpPrefillSlice* a = slice_of(pass, 1);
+            const EdpPrefillSlice* b = slice_of(pass, 2);
+            if (b && b->n == 576 && b->begin == 3520 && b->want == 1) {
+                saw_576 = true;
+                check(a && a->n == 448 && a->begin == 3520, "the other long prompt keeps 448 in that pass");
+            }
+            if (a && a->n == 128 && a->begin == 3968 && a->want == 1) saw_128 = true;
+        }
+        check(saw_576 && saw_128, "one long prompt finishes with 576 and the other with 128");
+        expect_cover(cab, 1024, "128 beside two 4096-token prompts");
+    }
+    // D=512, A=4096, B=4096. The fair share left A at 341 and B at 171, 21 and 43 tokens off the GDN grid.
+    // A continues from 320 and B from 128. Both starts are multiples of 64.
+    {
+        const std::vector<EdpPrefillCursor> dab = {{0, 0, 512}, {1, 0, 4096}, {2, 0, 4096}};
+        std::vector<std::vector<EdpPrefillSlice>> passes;
+        check(edp_prefill_schedule(dab, 1024, passes, err), "512 beside two 4096-token prompts");
+        check(!passes.empty() && passes[0].size() == 3, "512 and two long prompts share the first pass");
+        if (!passes.empty() && passes[0].size() == 3) {
+            const EdpPrefillSlice* d = slice_of(passes[0], 0);
+            const EdpPrefillSlice* a = slice_of(passes[0], 1);
+            const EdpPrefillSlice* b = slice_of(passes[0], 2);
+            check(d && d->n == 512 && d->want == 1, "512 finishes beside two long prompts");
+            check(a && a->n == 320 && a->begin == 0 && a->want == 0, "the first long prompt starts with 320");
+            check(b && b->n == 128 && b->begin == 0 && b->want == 0, "the second long prompt starts with 128");
+        }
+        for (const auto& pass : passes) {
+            for (int slot : {1, 2}) {
+                const EdpPrefillSlice* slice = slice_of(pass, slot);
+                if (!slice) continue;
+                const bool fin = slice->begin + slice->n >= 4096;
+                check(slice->begin % 64 == 0 && (fin || (slice->n % 64 == 0 && slice->n >= 128)), "a long slice stays on the GDN grid");
+            }
+        }
+        expect_cover(dab, 1024, "512 beside two 4096-token prompts");
+    }
+    // C=128, D=512, A=4096, B=4096. A's fair share is 85 rows, under one tensor-core scan, so A waits one pass.
+    // It is not started at an offset of 21. C and D still finish in the first pass.
     {
         const std::vector<EdpPrefillCursor> cdab = {{0, 0, 128}, {1, 0, 512}, {2, 0, 4096}, {3, 0, 4096}};
         std::vector<std::vector<EdpPrefillSlice>> passes;
         check(edp_prefill_schedule(cdab, 1024, passes, err), "128, 512, 4096 and 4096");
-        check(!passes.empty() && passes[0].size() == 4, "four prompts share the first pass");
-        if (!passes.empty() && passes[0].size() == 4) {
+        check(!passes.empty() && passes[0].size() == 3, "the short prompts share the first pass with one long prompt");
+        if (!passes.empty() && passes[0].size() == 3) {
             const EdpPrefillSlice* c = slice_of(passes[0], 0);
             const EdpPrefillSlice* d = slice_of(passes[0], 1);
             const EdpPrefillSlice* a = slice_of(passes[0], 2);
             const EdpPrefillSlice* b = slice_of(passes[0], 3);
-            int sum = 0;
-            for (const EdpPrefillSlice& slice : passes[0]) sum += slice.n;
             check(c && c->n == 128 && c->want == 1, "128 finishes in the four-prompt pass");
             check(d && d->n == 512 && d->want == 1, "512 stays whole in the four-prompt pass");
-            check(a && a->n == 85 && a->begin == 0 && a->want == 0, "the first 4096-token prompt keeps 85 rows");
-            check(b && b->n == 299 && b->begin == 0 && b->want == 0, "the second 4096-token prompt keeps 299 rows");
-            check(sum == 1024, "the four-prompt pass fills the chunk");
+            check(a == nullptr, "an 85-row share is not started off the GDN grid");
+            check(b && b->n == 256 && b->begin == 0 && b->want == 0, "the other long prompt starts with 256");
         }
-        bool saw_finish = false;
         for (const auto& pass : passes) {
-            check(pass.size() >= 1, "a four-prompt schedule has a slice");
             for (const EdpPrefillSlice& slice : pass) check(slice.n > 1, "no prompt is left with one token");
-            const EdpPrefillSlice* a = slice_of(pass, 2);
-            const EdpPrefillSlice* b = slice_of(pass, 3);
-            if (a && a->n == 939 && a->begin == 3157 && a->want == 1) {
-                saw_finish = true;
-                check(b && b->n == 85 && b->begin == 3371 && b->want == 0, "the other 4096-token prompt keeps 85 rows in that pass");
+            for (int slot : {2, 3}) {
+                const EdpPrefillSlice* slice = slice_of(pass, slot);
+                if (!slice) continue;
+                const bool fin = slice->begin + slice->n >= 4096;
+                check(slice->begin % 64 == 0 && (fin || (slice->n % 64 == 0 && slice->n >= 128)), "a four-prompt long slice stays on the GDN grid");
             }
         }
-        check(saw_finish, "one 4096-token prompt finishes in a 939-token slice");
-        check(!passes.empty() && passes.back().size() == 1 && passes.back()[0].slot == 3 && passes.back()[0].n == 640 && passes.back()[0].begin == 3456,
-              "the other 4096-token prompt finishes alone with 640 rows");
         expect_cover(cdab, 1024, "128, 512 and two 4096-token prompts");
     }
     // The expert tile of one prompt, not of the packed step. 256 experts, top-8: pairs = tokens * 8.
@@ -268,6 +306,14 @@ int main() {
     check(edp_prefill_kernel_rows(128, 1024) == 1024, "a 128-row tail of a long prompt uses the solo chunk");
     check(edp_prefill_kernel_rows(512, 1024) == 1024, "a 512-row slice of a long prompt uses the solo chunk");
     check(edp_prefill_kernel_rows(341, 1024) == 1024, "a 341-row slice uses the solo chunk");
+    check(edp_prefill_gdn_rows(0, 341, 4096, 4096, 1024) == 320, "341 rows of a long prompt become 320");
+    check(edp_prefill_gdn_rows(0, 342, 4096, 4096, 1024) == 320, "342 rows of a long prompt become 320");
+    check(edp_prefill_gdn_rows(0, 171, 4096, 4096, 1024) == 128, "171 rows of a long prompt become 128");
+    check(edp_prefill_gdn_rows(0, 85, 4096, 4096, 1024) == 0, "85 rows wait for the next pass");
+    check(edp_prefill_gdn_rows(0, 448, 4096, 4096, 1024) == 448, "448 rows are already on the grid");
+    check(edp_prefill_gdn_rows(3520, 576, 576, 4096, 1024) == 576, "a finishing slice stays whole");
+    check(edp_prefill_gdn_rows(0, 512, 512, 512, 1024) == 512, "a 512-token prompt is not trimmed");
+    check(edp_prefill_gdn_rows(0, 2, 8, 10, 6) == 2, "a chunk under 64 keeps the fair share");
     check(edp_prefill_kernel_rows(512, 512) == 512, "a 512-token prompt keeps its own length");
     check(edp_prefill_kernel_rows(1024, 1024) == 1024, "a full chunk stays a full chunk");
     check(edp_prefill_kernel_rows(128, 128) == 128, "a 128-token prompt keeps its own length");

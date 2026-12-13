@@ -9,8 +9,10 @@
 // Every pass of two or more prompts, including different lengths, is one forward_segments call. The tokens of
 // the pass are concatenated. Each prompt keeps its own position, and attention, GDN, KV, PLE and the indexer
 // stay on that prompt's slot. When the scheduled lengths differ, each prompt's dense projections run on that
-// prompt's own rows, so the kernel is the one a forward of that many tokens uses. A long prompt continues in a
-// later pass from the KV already written. Each prompt lives in its own slot. When its last token has been read,
+// prompt's own rows. The grouped expert tile uses the length that prompt would be read at alone in this chunk,
+// not the sum of the step. A shorter prompt is kept whole in the step when that still leaves every other prompt
+// at least one row. A long prompt continues in a later pass from the KV already written. Each prompt lives in
+// its own slot. When its last token has been read,
 // that slot is sampled and exported as its own EDP1 snapshot, pushed to that GEN's port. Decode is unchanged:
 // one snapshot, one sequence.
 //
@@ -172,16 +174,20 @@ inline int q4_serve_edp_batch(Q4Engine& E, const ServeCfg& cfg) {
                 reset_slots(n);
                 return true;
             }
-            std::vector<int> slots_v, lens, want, flat;
+            std::vector<int> slots_v, lens, want, flat, plans;
             for (const EdpPrefillSlice& slice : pass) {
                 slots_v.push_back(slice.slot);
                 lens.push_back(slice.n);
                 want.push_back(slice.want);
+                int goal = 0;
+                for (const EdpPrefillCursor& cursor : cursors)
+                    if (cursor.slot == slice.slot) goal = cursor.goal;
+                plans.push_back(edp_prefill_solo_plan(slice.begin, goal, cfg.chunk));
                 const std::vector<int>& ids = items[static_cast<size_t>(slice.slot)].q.ids;
                 flat.insert(flat.end(), ids.begin() + slice.begin, ids.begin() + slice.begin + slice.n);
             }
             std::vector<float> jl;
-            if (!E.forward_segments(slots_v.data(), lens.data(), want.data(), static_cast<int>(slots_v.size()), flat.data(), &jl, err)) {
+            if (!E.forward_segments(slots_v.data(), lens.data(), want.data(), static_cast<int>(slots_v.size()), flat.data(), &jl, err, plans.data())) {
                 proto("ERR forward: %s", err.c_str());
                 reset_slots(n);
                 return false;

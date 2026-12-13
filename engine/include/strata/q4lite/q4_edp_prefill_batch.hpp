@@ -8,8 +8,11 @@
 // A long prompt can take several passes. The next pass continues from the KV already written.
 //
 // A pass holds at most `chunk` rows. The shortest remainder is served first, and the rows are shared the same way
-// as q4_serve_batch.hpp (one chunk of rows for every prompt that is still being read). Tokens of one prompt stay
-// in order and are never read twice. Each prompt still keeps its own slot and its own EDP1 / Q4A3 version 1 snapshot.
+// as q4_serve_batch.hpp (one chunk of rows for every prompt that is still being read). If a prompt can finish in
+// this pass by taking rows from a longer prompt, and that longer prompt still keeps at least one row, the shorter
+// prompt is not cut. A 512-token prompt beside a longer one then stays one 512-token slice when the chunk can hold
+// it (a 1024-token chunk would otherwise cut it into 448 + 64). Tokens of one prompt stay in order and are never
+// read twice. Each prompt still keeps its own slot and its own EDP1 / Q4A3 version 1 snapshot.
 #pragma once
 
 #include <algorithm>
@@ -68,7 +71,60 @@ inline bool plan_edp_prefill_pass(const std::vector<EdpPrefillCursor>& items, in
         slice.want = item.done + take >= item.goal ? 1 : 0;
         out.push_back(slice);
     }
+    // Finish a shorter prompt when a longer one can spare the rows. The sum of the pass does not change, and no
+    // prompt drops out. The expert tile and the N>=512 dense plan then see the same length a solo read of that
+    // prompt would see, instead of a remainder cut to share the chunk.
+    auto goal_of = [&](int slot) {
+        for (const EdpPrefillCursor& item : items)
+            if (item.slot == slot) return item.goal;
+        return 0;
+    };
+    for (int guard = 0; guard < static_cast<int>(out.size()); ++guard) {
+        int best = -1, best_need = 0;
+        for (int i = 0; i < static_cast<int>(out.size()); ++i) {
+            const int need = goal_of(out[static_cast<size_t>(i)].slot) - (out[static_cast<size_t>(i)].begin + out[static_cast<size_t>(i)].n);
+            if (need <= 0) continue;
+            if (best < 0 || need < best_need) { best = i; best_need = need; }
+        }
+        if (best < 0) break;
+        int donor = -1, spare = 0;
+        for (int j = 0; j < static_cast<int>(out.size()); ++j) {
+            if (j == best) continue;
+            const int can = out[static_cast<size_t>(j)].n - 1;
+            if (can >= best_need && can > spare) { donor = j; spare = can; }
+        }
+        if (donor < 0) break;
+        out[static_cast<size_t>(donor)].n -= best_need;
+        out[static_cast<size_t>(best)].n += best_need;
+        for (int k : {donor, best}) {
+            const EdpPrefillSlice& slice = out[static_cast<size_t>(k)];
+            out[static_cast<size_t>(k)].want = slice.begin + slice.n >= goal_of(slice.slot) ? 1 : 0;
+        }
+    }
     return !out.empty();
+}
+
+// Token count a solo prefill would use for the forward that contains position `pos`. The expert tile follows
+// this, not the packed row count and not a slice that the chunk budget shortened. `pos` is the first token of
+// the slice in the prompt. A prompt shorter than the chunk is its own forward. A longer prompt is cut on chunk
+// boundaries the same way one prompt is.
+inline int edp_prefill_solo_plan(int pos, int goal, int chunk) {
+    if (goal < 1) return 0;
+    if (chunk < 1) return goal;
+    if (pos < 0) pos = 0;
+    if (pos >= goal) return 0;
+    const int base = (pos / chunk) * chunk;
+    return std::min(chunk, goal - base);
+}
+
+// Tile width of one grouped expert launch. pairs = tokens * top_k. The average pairs per expert picks 16, 32
+// or 64. wave_fast is the Blackwell cutoff (average >= 32 selects 64, >= 8 selects 32). Otherwise average >= 40
+// selects 64 and >= 12 selects 32. This is the rule in grouped_tc_route. A packed step passes one prompt's
+// pairs (its solo plan above), not the sum of every prompt in the step.
+inline int edp_expert_tile(int pairs, int n_exp, bool wave_fast) {
+    const int avg = pairs / std::max(1, n_exp);
+    if (wave_fast) return avg >= 32 ? 64 : avg >= 8 ? 32 : 16;
+    return avg >= 40 ? 64 : avg >= 12 ? 32 : 16;
 }
 
 // Prefix sum of one pass. loc[0] is 0, loc[j] is where slice j starts in the flat row, and loc.back() is the

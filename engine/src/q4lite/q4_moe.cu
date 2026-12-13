@@ -4,6 +4,7 @@
 #include "q4_moe.hpp"
 #include "q4_halo.hpp"
 #include "q4_prefill.hpp"
+#include "strata/q4lite/q4_edp_prefill_batch.hpp"
 #include "q4_bw.hpp"
 #include "q4_prefill_bw.hpp"
 #include "q4_rdna23.hpp"
@@ -1925,7 +1926,7 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     bool ran = false;
     // A packed step whose requests have different lengths must not pick the tile, the K split or the N>=512 FP8
     // plan from the sum. Each request's rows use the plan a forward of that many tokens would use.
-    const bool split_ok = seg_span_run(N, [&](int row0, int n) {
+    const bool split_ok = seg_span_run_mixed(N, [&](int row0, int n) {
         return dense_gemm(W, code, rows, K, qp, ep, x + static_cast<size_t>(row0) * K, n,
                           out + static_cast<size_t>(row0) * out_stride, out_stride, s);
     }, ran);
@@ -2297,7 +2298,7 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
 }
 bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
     bool ran = false;
-    const bool split_ok = seg_span_run(N, [&](int row0, int n) {
+    const bool split_ok = seg_span_run_mixed(N, [&](int row0, int n) {
         return dense_gemm(W, code, rows, K, qp, ep, x + static_cast<size_t>(row0) * K, n,
                           out + static_cast<size_t>(row0) * out_stride, out_stride, s);
     }, ran);
@@ -2308,7 +2309,7 @@ bool dense_gemm_reuse(const uint8_t* W, int code, int rows, int K, const int8_t*
     bool ran = false;
     // Reuse is the activation split of the call just before this one. A packed step splits into one fresh
     // quantisation per request, so the follow-up projection is a normal GEMM of that request's rows.
-    const bool split_ok = seg_span_run(N, [&](int row0, int n) {
+    const bool split_ok = seg_span_run_mixed(N, [&](int row0, int n) {
         return dense_gemm(W, code, rows, K, qp, ep, x + static_cast<size_t>(row0) * K, n,
                           out + static_cast<size_t>(row0) * out_stride, out_stride, s);
     }, ran);
@@ -2317,7 +2318,7 @@ bool dense_gemm_reuse(const uint8_t* W, int code, int rows, int K, const int8_t*
 }
 bool dense_gemm_fwht(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
     bool ran = false;
-    const bool split_ok = seg_span_run(N, [&](int row0, int n) {
+    const bool split_ok = seg_span_run_mixed(N, [&](int row0, int n) {
         return dense_gemm_fwht(W, code, rows, K, qp, ep, x + static_cast<size_t>(row0) * K, n,
                                out + static_cast<size_t>(row0) * out_stride, out_stride, s);
     }, ran);
@@ -2326,7 +2327,7 @@ bool dense_gemm_fwht(const uint8_t* W, int code, int rows, int K, const int8_t* 
 }
 bool dense_gemm_fwht_h16(const uint8_t* W, int code, int rows, int K, const uint16_t* y16, int N, float* out, int out_stride, cudaStream_t s) {
     bool ran = false;
-    const bool split_ok = seg_span_run(N, [&](int row0, int n) {
+    const bool split_ok = seg_span_run_mixed(N, [&](int row0, int n) {
         return dense_gemm_fwht_h16(W, code, rows, K, y16 + static_cast<size_t>(row0) * K, n,
                                    out + static_cast<size_t>(row0) * out_stride, out_stride, s);
     }, ran);
@@ -2347,27 +2348,28 @@ void dense_release() {
 }
 #endif
 
-void grouped_tc_route(GroupWork& w, const int* idx, int P, cudaStream_t s) {
+void grouped_tc_route(GroupWork& w, const int* idx, int P, cudaStream_t s, int plan_pairs) {
     static const int force = std::getenv("STRATA_Q4_TC_TN") ? std::atoi(std::getenv("STRATA_Q4_TC_TN")) : 0;
-    const int avg = P / std::max(1, w.n_exp);
-    int auto_tn = avg >= 40 ? 64 : avg >= 12 ? 32 : 16;
+    const int pairs = plan_pairs > 0 ? plan_pairs : P;
+    bool wave = false;
 #if !defined(STRATA_USE_HIP)
     int dev = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess && bw::wave_fast_on(dev)) {
-        auto_tn = avg >= 32 ? 64 : avg >= 8 ? 32 : 16;
-    }
+    if (cudaGetDevice(&dev) == cudaSuccess && bw::wave_fast_on(dev)) wave = true;
 #endif
+    const int auto_tn = edp_expert_tile(pairs, w.n_exp, wave);
     w.tn = (force == 16 || force == 32 || force == 64) ? force : auto_tn;
     w.use_code_lists = false;
+    // Route this slice's pairs. The tile width is the solo chunk's, so a short prompt is not given the packed step's tile.
     k_route<<<1, 1024, sizeof(int) * 2 * w.n_exp, s>>>(idx, P, w.n_exp, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, w.tn);
 }
 
-void grouped_tc_route_rdna23(GroupWork& w, const int* idx, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, cudaStream_t s) {
+void grouped_tc_route_rdna23(GroupWork& w, const int* idx, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, cudaStream_t s, int plan_pairs) {
     static const int force = std::getenv("STRATA_Q4_TC_TN") ? std::atoi(std::getenv("STRATA_Q4_TC_TN")) : 0;
-    const int avg = P / std::max(1, w.n_exp);
-    w.tn = (force == 16 || force == 32 || force == 64) ? force : avg >= 40 ? 64 : avg >= 12 ? 32 : 16;
+    const int pairs = plan_pairs > 0 ? plan_pairs : P;
+    const int auto_tn = edp_expert_tile(pairs, w.n_exp, false);
+    w.tn = (force == 16 || force == 32 || force == 64) ? force : auto_tn;
     if (w.n_exp > 256 || !desc) {
-        grouped_tc_route(w, idx, P, s);
+        grouped_tc_route(w, idx, P, s, pairs);
         return;
     }
     if (!w.code_tile_e) {
@@ -2378,7 +2380,7 @@ void grouped_tc_route_rdna23(GroupWork& w, const int* idx, const ExpertDesc* des
         if (!ok) {
             cudaFree(w.code_tile_e); cudaFree(w.code_tile_j); cudaFree(w.code_ntiles);
             w.code_tile_e = w.code_tile_j = w.code_ntiles = nullptr;
-            grouped_tc_route(w, idx, P, s);
+            grouped_tc_route(w, idx, P, s, pairs);
             return;
         }
         w.code_stride = cs;
@@ -2427,6 +2429,12 @@ void seg_span_pause(bool on) {
 }
 const SegSpan* seg_span_ptr() { return g_seg_spans; }
 int seg_span_count() { return g_seg_nspan; }
+bool seg_span_mixed_lengths() {
+    if (g_seg_pause != 0 || g_seg_spans == nullptr || g_seg_nspan < 2) return false;
+    const int n0 = g_seg_spans[0].n;
+    for (int i = 1; i < g_seg_nspan; ++i) if (g_seg_spans[i].n != n0) return true;
+    return false;
+}
 
 bool dense_gemm_gdn_in_fused(const uint8_t* w_qkv, int code_qkv, int rows_qkv,
                              const uint8_t* w_z,   int code_z,   int rows_z,
@@ -2435,7 +2443,7 @@ bool dense_gemm_gdn_in_fused(const uint8_t* w_qkv, int code_qkv, int rows_qkv,
                              float* out_qkv, float* out_z, float* out_a, float* out_b,
                              bool exact, cudaStream_t s) {
     bool ran = false;
-    const bool split_ok = seg_span_run(N, [&](int row0, int n) {
+    const bool split_ok = seg_span_run_mixed(N, [&](int row0, int n) {
         return dense_gemm_gdn_in_fused(w_qkv, code_qkv, rows_qkv, w_z, code_z, rows_z, w_a, w_b, hv, K,
                                       xr + static_cast<size_t>(row0) * K, x_f32 + static_cast<size_t>(row0) * K, n,
                                       out_qkv + static_cast<size_t>(row0) * rows_qkv, out_z + static_cast<size_t>(row0) * rows_z,

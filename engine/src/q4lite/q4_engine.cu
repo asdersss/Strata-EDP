@@ -11,6 +11,7 @@
 #include "q4_verify_bw.hpp"
 #include "q4_vhead_bw.hpp"
 #include "strata/q4lite/q4_edp_format.hpp"
+#include "strata/q4lite/q4_edp_prefill_batch.hpp"
 
 #include "q4_glue.hpp"
 #include "q4_mixers.hpp"
@@ -125,21 +126,56 @@ bool tc_codes_ok(const GpuModel& m, MoeScratch& ms) {
     ms.tc_mask = mask;
     return mask != 0 && (mask & ~((1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8))) == 0;
 }
+// Token count whose expert tile this slice uses. A packed step sets it to the solo chunk length of that prompt.
+thread_local int g_moe_plan_tokens = 0;
+int moe_slice_plan(int row0, int n) {
+    const gpu::SegSpan* sp = gpu::seg_span_ptr();
+    const int ns = gpu::seg_span_count();
+    for (int i = 0; i < ns && sp; ++i)
+        if (sp[i].row0 == row0 && sp[i].n == n && sp[i].plan_n > n) return sp[i].plan_n;
+    return n;
+}
 void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, int N, const int* d_idx, const float* d_xr, float* d_gu, float* d_act, float* d_ye, cudaStream_t s,
                 const uint8_t* const* slab_override = nullptr, gpu::Q8Blk* d_xr_q8 = nullptr, gpu::Q8Blk* d_act_q8 = nullptr, bool xr_q8_ready = false) {
     const Q4Cfg& c = m.cfg;
+    if (gpu::seg_span_active(N)) {
+        bool ran = false;
+        gpu::seg_span_run(N, [&](int row0, int n) {
+            const int prev = g_moe_plan_tokens;
+            g_moe_plan_tokens = moe_slice_plan(row0, n);
+            const size_t r = static_cast<size_t>(row0);
+            const int xr_stride = c.D / 64;
+            const int act_stride = c.I_moe >= 64 ? c.top_k * (c.I_moe / 64) : 0;
+            moe_routed(m, ms, grouped_min_n, il, n,
+                       d_idx + r * static_cast<size_t>(c.top_k),
+                       d_xr + r * static_cast<size_t>(c.D),
+                       d_gu + r * static_cast<size_t>(c.top_k) * 2 * static_cast<size_t>(c.I_moe),
+                       d_act + r * static_cast<size_t>(c.top_k) * static_cast<size_t>(c.I_moe),
+                       d_ye + r * static_cast<size_t>(c.top_k) * static_cast<size_t>(c.D),
+                       s, slab_override,
+                       d_xr_q8 && xr_stride > 0 ? d_xr_q8 + r * static_cast<size_t>(xr_stride) : d_xr_q8,
+                       d_act_q8 && act_stride > 0 ? d_act_q8 + r * static_cast<size_t>(act_stride) : d_act_q8,
+                       xr_q8_ready);
+            g_moe_plan_tokens = prev;
+            return true;
+        }, ran);
+        if (ran) return;
+    }
+    // kn picks the kernel family and the tile. N is the rows this call actually holds.
+    const int kn = g_moe_plan_tokens > 0 ? g_moe_plan_tokens : N;
     const int lb = il * c.n_exp;
     const int P = N * c.top_k;
+    const int plan_pairs = kn * c.top_k;
     const uint8_t* const* slabs = slab_override ? slab_override : m.d_slab_ptrs;
     static const bool use_fused = std::getenv("STRATA_Q4_FUSED") != nullptr;   // the three-kernel chain is faster at N = 1 (KEXP: 33-43 us vs 52-58 us)
-    if (use_fused && N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
+    if (use_fused && kn == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
         gpu::moe_experts_fused(m.d_sec4, m.d_experts, lb, d_idx, c.top_k, c.D, c.I_moe, d_xr, 0.0f, false, d_gu, d_ye, ms.ctr, slabs, s);
-    } else if (grouped_min_n > 0 && ms.tc && N >= ms.tc_min_n && ms.gw.perm && tc_codes_ok(m, ms)) {
-        gpu::grouped_tc_route(ms.gw, d_idx, P, s);
+    } else if (grouped_min_n > 0 && ms.tc && kn >= ms.tc_min_n && ms.gw.perm && tc_codes_ok(m, ms)) {
+        gpu::grouped_tc_route(ms.gw, d_idx, P, s, plan_pairs);
         gpu::grouped_tc_gu(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, ms.tc_mode, ms.tc_mask, s);
         gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, slabs);
         gpu::grouped_tc_dn(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_act, d_ye, ms.tc_mode, ms.tc_mask, s);
-    } else if (grouped_min_n > 0 && N >= grouped_min_n && ms.gw.perm) {
+    } else if (grouped_min_n > 0 && kn >= grouped_min_n && ms.gw.perm) {
         gpu::grouped_route(ms.gw, d_idx, P, s);
         if (d_xr_q8 && d_act_q8) {
             gpu::quant_q8(d_xr, d_xr_q8, N, c.D, false, s);
@@ -157,7 +193,7 @@ void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, in
         gpu::moe_gu(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_xr_q8, true, d_gu, s, slabs);
         gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act_q8, true, s, slabs);
         gpu::moe_dn(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_act_q8, true, d_ye, s, slabs);
-    } else if (ms.q8_max > 0 && N <= ms.q8_max) {
+    } else if (ms.q8_max > 0 && kn <= ms.q8_max) {
         // STRATA_HALO_Q4 fast form (lossy, listed in HANDOFF.md): the rotated input and the expert activations as Q8_1 blocks, the dot products on v_dot4 (q4_moe.cu's Q8 = true kernels)
         if (!xr_q8_ready) gpu::quant_q8(d_xr, ms.q8x, N, c.D, false, s);   // xr is already in the FWHT-128 domain
         gpu::moe_gu(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, ms.q8x, true, d_gu, s, slabs);
@@ -170,36 +206,58 @@ void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, in
     }
 }
 
-// owner/gpu-rdna23: its moe_routed, unchanged but for the name, for the STRATA_RDNA23 layer path below (rdna23_check_device(dev).active only):
+// owner/gpu-rdna23: its moe_routed, for the STRATA_RDNA23 layer path below (rdna23_check_device(dev).active only):
 // the RDNA2 prefill grouping, the code-list TC route and the forced grouped pass for its CPU / staged experts.
+// A packed step runs this once per request. The tile follows that request's solo chunk length.
 void moe_routed_rdna23(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, int N, const int* d_idx, const float* d_xr, float* d_gu, float* d_act, float* d_ye, cudaStream_t s,
                        const uint8_t* const* slab_ptrs = nullptr, bool rdna2_pf = false, bool tc_code_lists = false, bool force_grouped = false, const int* host_code_ntiles = nullptr,
                        int host_active_tiles = -1) {
     const Q4Cfg& c = m.cfg;
+    if (gpu::seg_span_active(N)) {
+        bool ran = false;
+        // Each request routes its own pairs. The packed host tile counts would clamp every request to the sum.
+        gpu::seg_span_run(N, [&](int row0, int n) {
+            const int prev = g_moe_plan_tokens;
+            g_moe_plan_tokens = moe_slice_plan(row0, n);
+            const size_t r = static_cast<size_t>(row0);
+            moe_routed_rdna23(m, ms, grouped_min_n, il, n,
+                              d_idx + r * static_cast<size_t>(c.top_k),
+                              d_xr + r * static_cast<size_t>(c.D),
+                              d_gu + r * static_cast<size_t>(c.top_k) * 2 * static_cast<size_t>(c.I_moe),
+                              d_act + r * static_cast<size_t>(c.top_k) * static_cast<size_t>(c.I_moe),
+                              d_ye + r * static_cast<size_t>(c.top_k) * static_cast<size_t>(c.D),
+                              s, slab_ptrs, rdna2_pf, tc_code_lists, force_grouped, nullptr, -1);
+            g_moe_plan_tokens = prev;
+            return true;
+        }, ran);
+        if (ran) return;
+    }
+    const int kn = g_moe_plan_tokens > 0 ? g_moe_plan_tokens : N;
     const int lb = il * c.n_exp;
     const int P = N * c.top_k;
+    const int plan_pairs = kn * c.top_k;
     const uint8_t* const* sp = slab_ptrs ? slab_ptrs : m.d_slab_ptrs;
     static const bool use_fused = std::getenv("STRATA_Q4_FUSED") != nullptr;   // the three-kernel chain is faster at N = 1 (KEXP: 33-43 us vs 52-58 us)
-    if (!force_grouped && use_fused && N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
+    if (!force_grouped && use_fused && kn == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
         gpu::moe_experts_fused(m.d_sec4, m.d_experts, lb, d_idx, c.top_k, c.D, c.I_moe, d_xr, 0.0f, false, d_gu, d_ye, ms.ctr, sp, s);
-    } else if (rdna2_pf && N >= 16 && ms.gw.perm) {
+    } else if (rdna2_pf && kn >= 16 && ms.gw.perm) {
         gpu::rdna2_grouped_route(ms.gw, d_idx, m.d_experts, lb, sp, P, s);
         gpu::rdna2_grouped_gu(ms.gw, m.d_sec4, m.d_experts, lb, sp, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, s, host_active_tiles);
         gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, sp);
         gpu::rdna2_grouped_dn(ms.gw, m.d_sec4, m.d_experts, lb, sp, P, c.top_k, c.D, c.I_moe, d_act, d_ye, s, host_active_tiles);
-    } else if (ms.tc && N >= ms.tc_min_n && ms.gw.perm && tc_codes_ok(m, ms)) {
+    } else if (ms.tc && kn >= ms.tc_min_n && ms.gw.perm && tc_codes_ok(m, ms)) {
         if (tc_code_lists) {
-            gpu::grouped_tc_route_rdna23(ms.gw, d_idx, m.d_experts, lb, sp, P, s);
+            gpu::grouped_tc_route_rdna23(ms.gw, d_idx, m.d_experts, lb, sp, P, s, plan_pairs);
             if (host_code_ntiles) {
                 for (int i = 0; i < 18; ++i) ms.gw.h_code_ntiles[i] = host_code_ntiles[i];
             }
         } else {
-            gpu::grouped_tc_route(ms.gw, d_idx, P, s);
+            gpu::grouped_tc_route(ms.gw, d_idx, P, s, plan_pairs);
         }
         gpu::grouped_tc_gu(ms.gw, m.d_sec4, m.d_experts, lb, sp, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, ms.tc_mode, ms.tc_mask, s);
         gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, sp);
         gpu::grouped_tc_dn(ms.gw, m.d_sec4, m.d_experts, lb, sp, P, c.top_k, c.D, c.I_moe, d_act, d_ye, ms.tc_mode, ms.tc_mask, s);
-    } else if ((force_grouped || (grouped_min_n > 0 && N >= grouped_min_n)) && ms.gw.perm) {
+    } else if ((force_grouped || (grouped_min_n > 0 && kn >= grouped_min_n)) && ms.gw.perm) {
         gpu::grouped_route(ms.gw, d_idx, P, s);
         gpu::grouped_gu(ms.gw, m.d_sec4, m.d_experts, lb, sp, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, s);
         gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, sp);
@@ -370,7 +428,7 @@ struct Q4Engine::Impl {
     Q4Engine::CondLoopResult* cond_res = nullptr;
     // forward_segments: the joint read of several prompts; segment j = n[j] consecutive tokens of slot sg_slot[j] from position sg_pos[j], starting at row sg_row0[j].  sg_lrow = the rows whose logits are wanted
     bool seg = false;
-    std::vector<int> sg_slot, sg_row0, sg_n, sg_pos, sg_lrow;
+    std::vector<int> sg_slot, sg_row0, sg_n, sg_pos, sg_lrow, sg_plan;
     std::vector<float> ple_host;
     std::vector<uint32_t> ple_rows;
     // the PLE rows of the NEXT prefill chunk, gathered on the host while the GPU runs this one (hint_next): valid for exactly these ids and this context
@@ -1001,21 +1059,27 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     }
     // Requests of different lengths share this forward. The flat row stays packed for attention, GDN, KV, PLE
     // and the indexer, which already take one segment at a time. The dense projections pick their kernel from
-    // the row count (the N>=512 FP8 plan, the K split, the cuBLAS plan). Running them on the sum put a short
-    // prompt on the long prompt's plan. Each request's rows use the plan of its own scheduled length.
+    // the scheduled row count (the N>=512 FP8 plan, the K split, the cuBLAS plan) when those counts differ.
+    // The grouped expert tile follows each prompt's solo chunk length (plan_n), not the packed sum: a 512-token
+    // prompt is a 32-wide tile, and the sum of the step is a 64-wide tile.
     std::vector<gpu::SegSpan> seg_spans;
     struct SegSpanGuard {
         bool on = false;
         ~SegSpanGuard() { if (on) gpu::seg_span_clear(); }
     } seg_guard;
     if (I.seg && I.sg_n.size() > 1) {
+        auto plan_of = [&](size_t j) {
+            int pn = I.sg_n[j];
+            if (j < I.sg_plan.size() && I.sg_plan[j] > pn) pn = I.sg_plan[j];
+            return pn;
+        };
         bool diff = false;
         for (size_t j = 1; j < I.sg_n.size(); ++j)
-            if (I.sg_n[j] != I.sg_n[0]) diff = true;
+            if (I.sg_n[j] != I.sg_n[0] || plan_of(j) != plan_of(0)) diff = true;
         if (diff) {
             seg_spans.resize(I.sg_n.size());
             for (size_t j = 0; j < I.sg_n.size(); ++j)
-                seg_spans[j] = gpu::SegSpan{I.sg_row0[j], I.sg_n[j]};
+                seg_spans[j] = gpu::SegSpan{I.sg_row0[j], I.sg_n[j], plan_of(j)};
             gpu::seg_span_set(seg_spans.data(), static_cast<int>(seg_spans.size()), N);
             seg_guard.on = true;
         }
@@ -1284,7 +1348,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     return true;
                 };
                 bool ran = false;
-                const bool split_ok = gpu::seg_span_run(N, fast_hc_rows, ran);
+                const bool split_ok = gpu::seg_span_run_mixed(N, fast_hc_rows, ran);
                 if (ran) {
                     if (split_ok) fast_hc_done = true;
                 } else if (N >= 64) {
@@ -1632,8 +1696,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 
                     // Precompute w.tn to match grouped_tc_route_rdna23 / rdna2_grouped_route (tn = 32) so we can supply exact host_code_ntiles & active tile count.
                     static const int force_tc_tn = std::getenv("STRATA_Q4_TC_TN") ? std::atoi(std::getenv("STRATA_Q4_TC_TN")) : 0;
-                    const int avg_p = P / std::max(1, c.n_exp);
-                    const int pred_tn = rdna2_pf ? 32 : ((force_tc_tn == 16 || force_tc_tn == 32 || force_tc_tn == 64) ? force_tc_tn : avg_p >= 40 ? 64 : avg_p >= 12 ? 32 : 16);
+                    const int pred_tn = rdna2_pf ? 32 : ((force_tc_tn == 16 || force_tc_tn == 32 || force_tc_tn == 64) ? force_tc_tn : edp_expert_tile(P, c.n_exp, false));
                     auto fill_cnt = [&](const uint8_t* const* sp_arr, int out_c[18]) -> int {
                         for (int i = 0; i < 18; ++i) out_c[i] = 0;
                         int tot_tiles = 0;
@@ -2779,7 +2842,7 @@ bool Q4Engine::forward_batch(const int* slots, const int* ids, int B, std::vecto
 // ---- --parallel: the joint read of several prompts (BCO).  Segment j = lens[j] consecutive tokens of slot slots[j] (distinct) from that slot's position; ids holds the segments one after the other.
 // The dense, hyper-connection, router and expert work is one pass over all the rows (each routed expert is read once for every prompt); the recurrences / attention run per segment on the slot's state.
 // logits [n][V] = the logits of the last token of each segment with want[j] != 0, in segment order.
-bool Q4Engine::forward_segments(const int* slots, const int* lens, const int* want, int nseg, const int* ids, std::vector<float>* logits, std::string& err) {
+bool Q4Engine::forward_segments(const int* slots, const int* lens, const int* want, int nseg, const int* ids, std::vector<float>* logits, std::string& err, const int* plan_n) {
     Impl& I = *p_;
     if (I.nslots < 2) { err = "forward_segments: the engine has one slot (--parallel N)"; return false; }
     if (I.loop && !I.loop_bypass) { err = "forward_segments: not with the Loop"; return false; }
@@ -2788,6 +2851,8 @@ bool Q4Engine::forward_segments(const int* slots, const int* lens, const int* wa
     int N = 0, nl = 0;
     I.sg_slot.assign(slots, slots + nseg);
     I.sg_n.assign(lens, lens + nseg);
+    if (plan_n) I.sg_plan.assign(plan_n, plan_n + nseg);
+    else I.sg_plan.clear();
     I.sg_row0.resize(nseg);
     I.sg_pos.resize(nseg);
     I.sg_lrow.clear();

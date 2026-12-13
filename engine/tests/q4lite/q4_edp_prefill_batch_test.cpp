@@ -109,9 +109,66 @@ int main() {
         const std::vector<int> loc = edp_prefill_cu_seqlens(tri[0]);
         int sum = 0;
         for (const EdpPrefillSlice& slice : tri[0]) sum += slice.n;
-        check(loc.size() == 4 && loc[0] == 0 && loc[3] == sum, "three-length prefix sum");
+        check(loc.size() == 4 && loc[0] == 0 && loc[3] == sum && sum == 512, "three-length prefix sum");
         check(tri[0][0].slot == 0 && tri[0][0].n == 64 && tri[0][0].want == 1, "shortest of three finishes first");
+        check(tri[0][1].slot == 1 && tri[0][1].n == 300 && tri[0][1].want == 1, "a 300-token prompt finishes when the chunk can hold it");
     }
+    // C=128, D=512, A=4096. A 1024-token chunk used to cut D into 448 + 64. D stays one 512-token slice when the
+    // chunk can hold it, and the pass still contains all three prompts. A 512-token chunk cannot.
+    const std::vector<EdpPrefillCursor> cda = {{0, 0, 128}, {1, 0, 512}, {2, 0, 4096}};
+    auto slice_of = [](const std::vector<EdpPrefillSlice>& pass, int slot) -> const EdpPrefillSlice* {
+        for (const EdpPrefillSlice& slice : pass)
+            if (slice.slot == slot) return &slice;
+        return nullptr;
+    };
+    for (int chunk : {1024, 2048, 4096}) {
+        std::vector<std::vector<EdpPrefillSlice>> passes;
+        check(edp_prefill_schedule(cda, chunk, passes, err), "128, 512 and 4096");
+        check(!passes.empty() && passes[0].size() == 3, "three lengths stay one joint pass");
+        if (!passes.empty() && passes[0].size() == 3) {
+            const EdpPrefillSlice* c = slice_of(passes[0], 0);
+            const EdpPrefillSlice* d = slice_of(passes[0], 1);
+            const EdpPrefillSlice* a = slice_of(passes[0], 2);
+            int sum = 0;
+            for (const EdpPrefillSlice& slice : passes[0]) sum += slice.n;
+            check(c && c->n == 128 && c->want == 1, "128 finishes in the three-length pass");
+            check(d && d->n == 512 && d->want == 1, "512 stays whole in the three-length pass");
+            check(a && a->n == chunk - 128 - 512 && a->want == 0, "4096 takes the rows that remain");
+            check(sum == chunk, "the three-length pass still fills the chunk");
+        }
+    }
+    {
+        std::vector<std::vector<EdpPrefillSlice>> passes;
+        check(edp_prefill_schedule(cda, 512, passes, err), "512-token chunk cannot hold 128+512");
+        const EdpPrefillSlice* d = !passes.empty() ? slice_of(passes[0], 1) : nullptr;
+        check(d && d->n < 512 && d->want == 0, "a 512-token chunk still splits the 512-token prompt");
+        check(!passes.empty() && passes[0].size() == 3, "the short chunk is still one joint pass");
+    }
+    // D beside C, and D beside A. Both stay joint. D is not cut when the chunk can hold 512.
+    for (const std::vector<EdpPrefillCursor>& pair : {std::vector<EdpPrefillCursor>{{0, 0, 512}, {1, 0, 128}}, std::vector<EdpPrefillCursor>{{0, 0, 512}, {1, 0, 4096}}}) {
+        std::vector<std::vector<EdpPrefillSlice>> passes;
+        check(edp_prefill_schedule(pair, 1024, passes, err), "512 beside another length");
+        const EdpPrefillSlice* d = !passes.empty() ? slice_of(passes[0], 0) : nullptr;
+        check(!passes.empty() && passes[0].size() == 2 && d && d->n == 512 && d->want == 1, "512 finishes beside the other prompt");
+    }
+    // Two 4096-token prompts still share the chunk. Neither can finish by taking the other's rows.
+    {
+        std::vector<EdpPrefillSlice> ab;
+        check(plan_edp_prefill_pass(alike, 2048, ab), "two long prompts");
+        check(ab.size() == 2 && ab[0].n == 1024 && ab[1].n == 1024 && ab[0].want == 0 && ab[1].want == 0, "equal long prompts are not reshaped");
+    }
+    // The expert tile of one prompt, not of the packed step. 256 experts, top-8: pairs = tokens * 8.
+    check(edp_expert_tile(512 * 8, 256, false) == 32 && edp_expert_tile(512 * 8, 256, true) == 32, "512 tokens is a 32-wide tile");
+    check(edp_expert_tile(128 * 8, 256, false) == 16 && edp_expert_tile(128 * 8, 256, true) == 16, "128 tokens is a 16-wide tile");
+    check(edp_expert_tile(1024 * 8, 256, true) == 64 && edp_expert_tile(2048 * 8, 256, false) == 64, "a long chunk is a 64-wide tile");
+    check(edp_expert_tile(1024 * 8, 256, false) == 32, "1024 tokens stays 32-wide without the wave cutoff");
+    check(edp_expert_tile((128 + 512 + 1408) * 8, 256, true) == 64, "the packed step would have picked the 64-wide tile");
+    check(edp_prefill_solo_plan(0, 512, 1024) == 512, "a 512-token prompt is its own forward");
+    check(edp_prefill_solo_plan(0, 128, 2048) == 128, "a 128-token prompt is its own forward");
+    check(edp_prefill_solo_plan(0, 4096, 1024) == 1024, "a long prompt's first slice plans as one chunk");
+    check(edp_prefill_solo_plan(448, 512, 1024) == 512, "a cut 512-token prompt still plans as 512");
+    check(edp_prefill_solo_plan(2048, 4096, 2048) == 2048, "the second chunk plans as one chunk");
+    check(edp_prefill_solo_plan(3968, 4096, 4096) == 4096, "a late token of a 4096 chunk still plans as 4096");
     // Three equal prompts can still take unequal slices of one chunk. That pass is still joint.
     std::vector<std::vector<EdpPrefillSlice>> uneven;
     check(edp_prefill_schedule({{0, 0, 10}, {1, 0, 10}, {2, 0, 10}}, 8, uneven, err), "three equal prompts");

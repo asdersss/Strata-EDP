@@ -13,17 +13,27 @@
 namespace strata::q4lite::gpu {
 
 // One request's rows in a packed prefill step. row0 is the prefix sum (vLLM query_start_loc, FlashAttention cu_seqlens).
-struct SegSpan { int row0 = 0; int n = 0; };
+// n is the scheduled rows. plan_n is the token count a solo forward of this prompt would use for the chunk that
+// contains those rows (0 means n). The grouped expert launch picks its tile from plan_n, not from the packed sum.
+struct SegSpan { int row0 = 0; int n = 0; int plan_n = 0; };
 
-// Set while one forward holds several requests whose scheduled lengths differ. Cleared before the function returns.
-// dense_gemm then launches once per request, so each request's rows pick the tile, the K split and the FP8 cutoff
-// of a forward of that many tokens. Equal lengths leave this unset: one packed GEMM already matches that case.
+// Set while one forward holds several requests whose scheduled lengths differ, or whose solo chunk lengths differ.
+// Cleared before the function returns. dense_gemm launches once per request only when the scheduled lengths differ,
+// so each request's rows pick the tile, the K split and the FP8 cutoff of a forward of that many tokens. The grouped
+// expert launch uses plan_n, so a short prompt is not given the long prompt's tile even when this step gave them the
+// same number of rows. Two prompts with the same scheduled length and the same solo plan leave this unset.
 void seg_span_set(const SegSpan* spans, int nspan, int packed_n);
 void seg_span_clear();
 bool seg_span_active(int N);
 void seg_span_pause(bool on);
 const SegSpan* seg_span_ptr();
 int seg_span_count();
+
+// True when the scheduled lengths in the packed step are not all the same. Dense projections split only then.
+// Equal scheduled lengths stay one GEMM: two long prompts that each take half of the chunk already match a solo
+// chunk of that size. The expert launch still splits when the solo plans differ (a 512-token prompt beside a
+// longer one can be given the same number of rows in this step and still need a different tile).
+bool seg_span_mixed_lengths();
 
 // If this N is the packed step, run fn(row0, n) for each request and set ran. Otherwise ran stays false.
 template <class F>
@@ -41,6 +51,15 @@ inline bool seg_span_run(int N, F&& fn, bool& ran) {
     seg_span_pause(false);
     ran = true;
     return ok;
+}
+
+// Same as seg_span_run, but only when the scheduled lengths differ. Dense and the fast hyper-connection path use
+// this. The grouped expert launch uses seg_span_run, so a shared row count can still take each prompt's own tile.
+template <class F>
+inline bool seg_span_run_mixed(int N, F&& fn, bool& ran) {
+    ran = false;
+    if (!seg_span_mixed_lengths()) return true;
+    return seg_span_run(N, static_cast<F&&>(fn), ran);
 }
 
 extern int g_dense_tc_min_n;   // 0 = off; batches with at least this many tokens use dense_gemm

@@ -52,6 +52,7 @@ class EdpError(ValueError):
 
 
 def crc32(data: bytes) -> int:
+    """IEEE CRC-32. The same value as edp_crc32 in include/strata/q4lite/q4_edp_format.hpp."""
     return zlib.crc32(data) & 0xFFFFFFFF
 
 
@@ -132,7 +133,8 @@ def pack(info: dict, sections: list[tuple]) -> bytes:
     return bytes(body) + struct.pack("<I", crc32(body))
 
 
-def unpack(blob: bytes) -> tuple[dict, list[tuple]]:
+def _snapshot(blob, copy_sections: bool) -> tuple[dict, list[tuple]]:
+    """Check the CRC and the section bounds. Copy payloads only when the caller needs them."""
     if len(blob) < HEADER_BYTES + 4:
         raise EdpError("blob is too short")
     if blob[:4] != MAGIC:
@@ -151,10 +153,12 @@ def unpack(blob: bytes) -> tuple[dict, list[tuple]]:
         raise EdpError("reserved header field is not zero")
     end = len(blob) - 4
     got = struct.unpack_from("<I", blob, end)[0]
-    if got != crc32(blob[:end]):
+    # A slice of the snapshot would copy every byte. The CRC reads them in place.
+    if got != crc32(memoryview(blob)[:end]):
         raise EdpError("CRC mismatch")
     at = HEADER_BYTES
     sections = []
+    seen = 0
     while at < end:
         if end - at < 12:
             raise EdpError("truncated section header")
@@ -163,12 +167,16 @@ def unpack(blob: bytes) -> tuple[dict, list[tuple]]:
             raise EdpError("section pad is not zero")
         if nbytes > end - (at + 12):
             raise EdpError("section overruns the blob")
-        payload = blob[at + 12:at + 12 + nbytes]
-        sections.append((kind, layer, aux, payload))
+        if copy_sections:
+            payload = blob[at + 12:at + 12 + nbytes]
+            if not isinstance(payload, bytes):
+                payload = bytes(payload)
+            sections.append((kind, layer, aux, payload))
         at += 12 + nbytes
+        seen += 1
     if at != end:
         raise EdpError("blob length does not match its sections")
-    if len(sections) != n_sections:
+    if seen != n_sections:
         raise EdpError("section count does not match the header")
     info = {
         "flags": flags, "kv_format": kv_format, "n_layers": n_layers, "pos": pos, "max_ctx": max_ctx,
@@ -176,6 +184,20 @@ def unpack(blob: bytes) -> tuple[dict, list[tuple]]:
         "gdn_s_bytes": gdn_s, "gdn_hist_bytes": gdn_hist, "ple_hist_bytes": ple_hist,
     }
     return info, sections
+
+
+def unpack(blob: bytes) -> tuple[dict, list[tuple]]:
+    return _snapshot(blob, True)
+
+
+def snapshot_info(blob) -> dict:
+    """Header fields. The CRC and the section bounds are checked. Payloads are not copied.
+
+    The router uses this after the prefill worker is already back in the pool. `unpack` is the
+    same check and also returns each payload.
+    """
+    info, _sections = _snapshot(blob, False)
+    return info
 
 
 # Qwen4-35B-A3B geometry the engine uses when the manifest does not override it

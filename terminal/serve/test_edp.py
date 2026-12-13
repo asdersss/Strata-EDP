@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import socket
 import sys
 import tempfile
 import threading
@@ -59,7 +60,13 @@ class Format(unittest.TestCase):
             fmt.unpack_df2_meta(meta[:-1])
 
     def test_crc_matches_zlib_and_the_header_layout(self):
+        # The same values q4_edp_format_test expects from edp_crc32.
+        self.assertEqual(fmt.crc32(b""), 0)
+        self.assertEqual(fmt.crc32(b"a"), 0xE8B7BE43)
         self.assertEqual(fmt.crc32(b"123456789"), 0xCBF43926)
+        self.assertEqual(fmt.crc32(b"1234567"), 0x5003699F)
+        self.assertEqual(fmt.crc32(b"12345678"), 0x9AE0DAAF)
+        self.assertEqual(fmt.crc32(bytes(i & 255 for i in range(10000))), 0xD1FFC4FC)
         blob = fixture()
         self.assertEqual(blob[:4], b"EDP1")
         self.assertEqual(blob[4:8], b"\x01\x00\x40\x00")
@@ -85,6 +92,18 @@ class Format(unittest.TestCase):
         with self.assertRaises(fmt.EdpError) as raised:
             fmt.unpack(bytes(other))
         self.assertIn("Qwen4", str(raised.exception))
+
+    def test_snapshot_info_matches_unpack_and_rejects_a_bad_crc(self):
+        raw = bytearray(fixture())
+        info, sections = fmt.unpack(raw)
+        self.assertEqual(sections, [(fmt.KIND_GDN_S, 3, 0, b"abcd")])
+        self.assertIsInstance(sections[0][3], bytes)
+        self.assertEqual(fmt.snapshot_info(raw), info)
+        self.assertEqual(fmt.snapshot_info(bytes(raw)), info)
+        raw[-1] ^= 0xFF
+        with self.assertRaises(fmt.EdpError) as raised:
+            fmt.snapshot_info(raw)
+        self.assertEqual(str(raised.exception), "CRC mismatch")
 
     def test_qwen4_kv_bytes_match_the_published_per_token_figures(self):
         # docs/QWEN4_35B.md: 10 full-attention layers, 2 KV heads, head dim 256.
@@ -139,9 +158,100 @@ class Wire(unittest.TestCase):
         thread.join(5)
         self.assertEqual(got, [blob])
 
+    def test_a_long_frame_is_read_in_bounded_steps(self):
+        payload = bytes((i * 17) & 255 for i in range(wire.RECV_STEP + 100))
+
+        class StepSock:
+            def __init__(self):
+                self.pos = 0
+                self.into = []
+                self.recv_calls = []
+
+            def recv(self, n):
+                self.recv_calls.append(n)
+                raise AssertionError(f"recv({n}) allocates that many bytes before a short read")
+
+            def recv_into(self, buf, nbytes=0):
+                n = nbytes or len(buf)
+                self.into.append(n)
+                take = min(n, 1 << 16, len(payload) - self.pos)
+                if take <= 0:
+                    return 0
+                buf[:take] = payload[self.pos:self.pos + take]
+                self.pos += take
+                return take
+
+        sock = StepSock()
+        got = wire.recv_exact(sock, len(payload))
+        self.assertEqual(bytes(got), payload)
+        self.assertEqual(sock.recv_calls, [])
+        self.assertTrue(sock.into)
+        self.assertTrue(all(n <= wire.RECV_STEP for n in sock.into))
+
+        class SendSock:
+            def __init__(self):
+                self.parts = []
+
+            def sendall(self, data):
+                self.parts.append(bytes(data))
+
+        out = SendSock()
+        wire.send_blob(out, payload)
+        self.assertEqual(len(out.parts[0]), 16)
+        self.assertEqual(out.parts[1], payload)
+
+        listener = wire.listen_localhost()
+        port = listener.getsockname()[1]
+        got_frame = []
+
+        def accept():
+            try:
+                got_frame.append(wire.accept_blob(listener, 5))
+            finally:
+                listener.close()
+
+        thread = threading.Thread(target=accept, daemon=True)
+        thread.start()
+        wire.push_blob("127.0.0.1", port, payload, 5)
+        thread.join(5)
+        self.assertEqual(got_frame, [payload])
+
     def test_a_public_host_is_refused(self):
         with self.assertRaises(fmt.EdpError):
             wire.push_blob("192.0.2.1", 9, b"x", 1)
+
+
+class _ChunkReader:
+    """HTTP/1.1 chunked body. One call returns one SSE event, so a test can see a token before the rest arrives."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.buf = b""
+        while b"\r\n\r\n" not in self.buf:
+            self.buf += sock.recv(4096)
+        self.header, self.buf = self.buf.split(b"\r\n\r\n", 1)
+
+    def event(self):
+        while b"\r\n" not in self.buf:
+            more = self.sock.recv(4096)
+            if not more:
+                raise AssertionError("stream closed")
+            self.buf += more
+        line, self.buf = self.buf.split(b"\r\n", 1)
+        size = int(line.strip(), 16)
+        if size == 0:
+            return None
+        while len(self.buf) < size + 2:
+            more = self.sock.recv(4096)
+            if not more:
+                raise AssertionError("short chunk")
+            self.buf += more
+        payload = self.buf[:size]
+        self.buf = self.buf[size + 2:]
+        text = payload.decode().strip()
+        if not text.startswith("data: "):
+            raise AssertionError(text)
+        return text[6:]
 
 
 class Router(unittest.TestCase):
@@ -158,6 +268,28 @@ class Router(unittest.TestCase):
             except queue.Empty as exc:
                 raise rt.RouterError("the worker did not answer in time") from exc
 
+        def emit_prefill(line: str, framed: bool, slot: int) -> None:
+            parts = line.split()
+            ids = [int(x) for x in parts[-1].split(",")]
+            if 999999 in ids:
+                outbound.put("ERR EDP batch: non-finite logits")
+                return
+            push = next(p.split("=", 1)[1] for p in parts if p.startswith("edp_push="))
+            host, port_s = push.rsplit(":", 1)
+            token = 1000 + (sum(ids) % 50)
+            info = {
+                "kv_format": 1, "n_layers": 40, "pos": len(ids), "max_ctx": 8192, "first_token": token,
+                "ple0": ids[-2] if len(ids) > 1 else 0, "ple1": ids[-1],
+                "gdn_s_bytes": 8, "gdn_hist_bytes": 4, "ple_hist_bytes": 4,
+            }
+            blob = fmt.pack(info, [(fmt.KIND_GDN_S, 0, 0, b"state")])
+            wire.push_blob(host, int(port_s), blob, 5)
+            if framed:
+                outbound.put(f"EITEM {slot}")
+            outbound.put(f"T {token}")
+            outbound.put(f"EDP_KV {len(blob)} {len(ids)} {token}")
+            outbound.put(f"DONE 1 {len(ids)} 1.0 0.0 length 0 0 0 0 0")
+
         def worker() -> None:
             outbound.put(f"INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite edp={role}")
             outbound.put("READY 8192 stop")
@@ -166,22 +298,21 @@ class Router(unittest.TestCase):
                 seen.append(line)
                 if line == "QUIT" or line is None:
                     return
-                if role == "prefill" and line.startswith("GEN "):
-                    parts = line.split()
-                    ids = [int(x) for x in parts[-1].split(",")]
-                    push = next(p.split("=", 1)[1] for p in parts if p.startswith("edp_push="))
-                    host, port_s = push.rsplit(":", 1)
-                    token = 1000 + (sum(ids) % 50)
-                    info = {
-                        "kv_format": 1, "n_layers": 40, "pos": len(ids), "max_ctx": 8192, "first_token": token,
-                        "ple0": ids[-2] if len(ids) > 1 else 0, "ple1": ids[-1],
-                        "gdn_s_bytes": 8, "gdn_hist_bytes": 4, "ple_hist_bytes": 4,
-                    }
-                    blob = fmt.pack(info, [(fmt.KIND_GDN_S, 0, 0, b"state")])
-                    wire.push_blob(host, int(port_s), blob, 5)
-                    outbound.put(f"T {token}")
-                    outbound.put(f"EDP_KV {len(blob)} {len(ids)} {token}")
-                    outbound.put(f"DONE 1 {len(ids)} 1.0 0.0 length 0 0 0 0 0")
+                if role == "prefill" and line.startswith("EBATCH "):
+                    n = int(line.split()[1])
+                    gens = []
+                    for _ in range(n):
+                        nxt = inbound.get()
+                        seen.append(nxt)
+                        gens.append(nxt)
+                    if any(999999 in [int(x) for x in gen.split()[-1].split(",")] for gen in gens):
+                        outbound.put("ERR EDP batch: non-finite logits")
+                        continue
+                    for index, gen in enumerate(gens):
+                        emit_prefill(gen, n > 1, index)
+                    outbound.put(f"EBATCH_DONE {n}")
+                elif role == "prefill" and line.startswith("GEN "):
+                    emit_prefill(line, False, 0)
                 elif role == "decode" and line.startswith("EDP_PULL "):
                     _verb, host, port_s = line.split()
                     blob = wire.pull_blob(host, int(port_s), 5)
@@ -262,6 +393,327 @@ class Router(unittest.TestCase):
         self.assertEqual(health["decode_workers"], 1)
         httpd.shutdown()
 
+    def _serve(self, prefill, decode, timeout=5, decodes=None):
+        router = rt.Router(prefill, decode, {248046}, timeout, None, "", decodes=decodes)
+        httpd = rt.bind_http(router, "127.0.0.1", 0)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        return httpd
+
+    def _events(self, raw: str) -> list:
+        out = []
+        for block in raw.split("\n\n"):
+            line = block.strip()
+            if line.startswith("data: "):
+                out.append(line[6:])
+        return out
+
+    def _token_ids(self, events: list) -> tuple[list[int], str | None]:
+        ids = []
+        finish = None
+        for item in events:
+            if item == "[DONE]":
+                break
+            obj = json.loads(item)
+            self.assertNotIn("error", obj)
+            choice = obj["choices"][0]
+            ids.extend(choice["token_ids"])
+            if choice.get("finish_reason"):
+                finish = choice["finish_reason"]
+        return ids, finish
+
+    def test_a_prefill_batch_delivers_each_token_to_its_request(self):
+        prefill = self._pair("prefill", [])
+        prompts = [([1, 2], 4, {}), ([8, 9, 10], 4, {})]
+        got = [[], []]
+        results = rt.prefill_batch_phase(
+            prefill, prompts, set(), 5, None,
+            [lambda tok, box=box: box.append(tok) for box in got])
+        self.assertEqual(got[0], [results[0]["token"]])
+        self.assertEqual(got[1], [results[1]["token"]])
+        self.assertNotEqual(got[0][0], got[1][0])
+
+    def test_one_streamed_token_does_not_call_decode(self):
+        pre_seen, dec_seen = [], []
+        prefill = self._pair("prefill", pre_seen)
+        decode = self._pair("decode", dec_seen)
+        httpd = self._serve(prefill, decode)
+        host, port = httpd.server_address
+        body = json.dumps({"prompt": [9], "max_tokens": 1, "stream": True}).encode()
+        req = urllib.request.Request(
+            f"http://{host}:{port}/v1/completions", data=body, method="POST",
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            raw = resp.read().decode()
+        ids, finish = self._token_ids(self._events(raw))
+        self.assertEqual(len(ids), 1)
+        self.assertEqual(finish, "length")
+        self.assertEqual(dec_seen, [])
+        self.assertEqual(len(pre_seen), 1)
+        httpd.shutdown()
+
+    def test_stream_false_stays_one_json_body(self):
+        prefill = self._pair("prefill", [])
+        decode = self._pair("decode", [])
+        httpd = self._serve(prefill, decode)
+        host, port = httpd.server_address
+        body = json.dumps({"prompt": [1, 2, 3], "max_tokens": 3, "stream": False}).encode()
+        req = urllib.request.Request(
+            f"http://{host}:{port}/v1/completions", data=body, method="POST",
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            self.assertIn("application/json", resp.headers.get("Content-Type", ""))
+            payload = json.loads(resp.read().decode())
+        self.assertEqual(payload["choices"][0]["token_ids"][1:], [11, 12])
+        self.assertEqual(payload["choices"][0]["finish_reason"], "length")
+        httpd.shutdown()
+
+    def test_a_stream_returns_the_same_ids_as_one_json_body(self):
+        prefill = self._pair("prefill", [])
+        decode = self._pair("decode", [])
+        httpd = self._serve(prefill, decode)
+        host, port = httpd.server_address
+        body = json.dumps({"prompt": [1, 2, 3], "max_tokens": 3, "temperature": 0, "stream": True}).encode()
+        req = urllib.request.Request(
+            f"http://{host}:{port}/v1/completions", data=body, method="POST",
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            self.assertIn("text/event-stream", resp.headers.get("Content-Type", ""))
+            raw = resp.read().decode()
+        events = self._events(raw)
+        ids, finish = self._token_ids(events)
+        self.assertEqual(ids[0], 1000 + (sum([1, 2, 3]) % 50))
+        self.assertEqual(ids[1:], [11, 12])
+        self.assertEqual(finish, "length")
+        self.assertEqual(events[-1], "[DONE]")
+        final = json.loads(events[-2])
+        self.assertEqual(final["usage"]["prompt_tokens"], 3)
+        self.assertEqual(final["usage"]["completion_tokens"], 3)
+        self.assertEqual(final["choices"][0]["token_ids"], [])
+        httpd.shutdown()
+
+    def test_a_stream_sends_the_first_token_before_the_handoff(self):
+        saw_first = threading.Event()
+        saw_decode = threading.Event()
+        pushed = threading.Event()
+        second = threading.Event()
+        pre_in, pre_out = queue.Queue(), queue.Queue()
+        dec_in, dec_out = queue.Queue(), queue.Queue()
+
+        def engine(role, inbound, outbound):
+            def write(line):
+                inbound.put(line)
+
+            def readline(timeout):
+                try:
+                    return outbound.get(timeout=timeout)
+                except queue.Empty as exc:
+                    raise rt.RouterError("the worker did not answer in time") from exc
+
+            threading.Thread(target=self._hold_worker, args=(role, inbound, outbound, saw_first, saw_decode, pushed, second), daemon=True).start()
+            made = rt.LineEngine(write, readline)
+            rt.wait_ready(made, 5, role)
+            return made
+
+        prefill = engine("prefill", pre_in, pre_out)
+        decode = engine("decode", dec_in, dec_out)
+        httpd = self._serve(prefill, decode, timeout=8)
+        host, port = httpd.server_address
+        sock = socket.create_connection((host, port), timeout=8)
+        raw = json.dumps({"prompt": [4, 5, 6, 7], "max_tokens": 8, "temperature": 0, "stream": True}).encode()
+        sock.sendall(
+            f"POST /v1/completions HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(raw)}\r\nConnection: close\r\n\r\n".encode() + raw)
+        sock.settimeout(8)
+        reader = _ChunkReader(sock)
+        self.assertIn(b" 200 ", reader.header.split(b"\r\n", 1)[0])
+        first = json.loads(reader.event())
+        self.assertEqual(first["choices"][0]["token_ids"], [42])
+        self.assertFalse(pushed.is_set())
+        saw_first.set()
+        ids = [42]
+        finish = None
+        while True:
+            data = reader.event()
+            if data == "[DONE]":
+                break
+            obj = json.loads(data)
+            self.assertNotIn("error", obj)
+            choice = obj["choices"][0]
+            if choice["token_ids"] == [11]:
+                self.assertFalse(second.is_set())
+                saw_decode.set()
+            ids.extend(choice["token_ids"])
+            if choice.get("finish_reason"):
+                finish = choice["finish_reason"]
+        self.assertEqual(ids, [42, 11, 12])
+        self.assertEqual(finish, "length")
+        sock.close()
+        httpd.shutdown()
+
+    def _hold_worker(self, role, inbound, outbound, saw_first, saw_decode, pushed, second):
+        outbound.put(f"INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite edp={role}")
+        outbound.put("READY 8192 stop")
+        while True:
+            line = inbound.get()
+            if line == "QUIT" or line is None:
+                return
+            if role == "prefill" and line.startswith("GEN "):
+                parts = line.split()
+                ids = [int(x) for x in parts[-1].split(",")]
+                push = next(p.split("=", 1)[1] for p in parts if p.startswith("edp_push="))
+                host, port_s = push.rsplit(":", 1)
+                token = 42
+                outbound.put(f"T {token}")
+                saw_first.wait(3)
+                pushed.set()
+                info = {
+                    "kv_format": 1, "n_layers": 40, "pos": len(ids), "max_ctx": 8192, "first_token": token,
+                    "gdn_s_bytes": 8, "gdn_hist_bytes": 4, "ple_hist_bytes": 4,
+                }
+                blob = fmt.pack(info, [(fmt.KIND_GDN_S, 0, 0, b"state")])
+                wire.push_blob(host, int(port_s), blob, 5)
+                outbound.put(f"EDP_KV {len(blob)} {len(ids)} {token}")
+                outbound.put(f"DONE 1 {len(ids)} 1.0 0.0 length 0 0 0 0 0")
+            elif role == "decode" and line.startswith("EDP_PULL "):
+                _verb, host, port_s = line.split()
+                blob = wire.pull_blob(host, int(port_s), 5)
+                info, _ = fmt.unpack(blob)
+                outbound.put(f"EDP_NEED_ARM {info['pos']} {info['first_token']}")
+            elif role == "decode" and line.startswith("EDP_ARM "):
+                outbound.put("EDP_OK 4 42")
+            elif role == "decode" and line.startswith("GEN "):
+                outbound.put("T 11")
+                saw_decode.wait(3)
+                second.set()
+                outbound.put("T 12")
+                outbound.put("DONE 2 5 1.0 2.0 length 0 0 4 0 0")
+            else:
+                outbound.put("ERR unexpected " + line.split()[0])
+
+    def test_a_push_failure_after_the_first_token_is_an_error(self):
+        pre_seen, dec_seen = [], []
+        prefill = self._scripted("prefill", pre_seen, self._push_then_fail)
+        decode = self._pair("decode", dec_seen)
+        httpd = self._serve(prefill, decode)
+        host, port = httpd.server_address
+        body = json.dumps({"prompt": [8, 9], "max_tokens": 4, "stream": True}).encode()
+        req = urllib.request.Request(
+            f"http://{host}:{port}/v1/completions", data=body, method="POST",
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            raw = resp.read().decode()
+        self.assertIn('"token_ids": [77]', raw)
+        self.assertIn("snapshot export failed", raw)
+        self.assertNotIn('"finish_reason": "stop"', raw)
+        self.assertNotIn('"finish_reason": "length"', raw)
+        self.assertIn("data: [DONE]", raw)
+        self.assertEqual(dec_seen, [])
+        httpd.shutdown()
+
+    def test_a_failure_before_any_token_stays_one_json_error(self):
+        prefill = self._pair("prefill", [])
+        decode = self._pair("decode", [])
+        httpd = self._serve(prefill, decode)
+        host, port = httpd.server_address
+        body = json.dumps({"prompt": [999999], "max_tokens": 4, "stream": True}).encode()
+        req = urllib.request.Request(
+            f"http://{host}:{port}/v1/completions", data=body, method="POST",
+            headers={"Content-Type": "application/json"})
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            urllib.request.urlopen(req, timeout=5)
+        self.assertEqual(raised.exception.code, 400)
+        self.assertIn("application/json", raised.exception.headers.get("Content-Type", ""))
+        self.assertIn("non-finite", raised.exception.read().decode())
+        httpd.shutdown()
+
+    def test_stream_must_be_a_boolean(self):
+        seen = []
+        prefill = self._pair("prefill", seen)
+        decode = self._pair("decode", [])
+        httpd = self._serve(prefill, decode)
+        host, port = httpd.server_address
+        body = json.dumps({"prompt": [1], "max_tokens": 1, "stream": "yes"}).encode()
+        req = urllib.request.Request(
+            f"http://{host}:{port}/v1/completions", data=body, method="POST",
+            headers={"Content-Type": "application/json"})
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            urllib.request.urlopen(req, timeout=5)
+        self.assertEqual(raised.exception.code, 400)
+        self.assertIn("stream must be true or false", raised.exception.read().decode())
+        self.assertEqual(seen, [])
+        httpd.shutdown()
+
+    def test_a_decode_failure_after_a_token_does_not_ask_the_next_worker(self):
+        prefill = self._pair("prefill", [])
+        first_seen, second_seen = [], []
+        first = self._scripted("decode", first_seen, self._decode_then_die)
+        second = self._pair("decode", second_seen)
+        httpd = self._serve(prefill, first, decodes=[first, second])
+        host, port = httpd.server_address
+        body = json.dumps({"prompt": [1, 2, 3], "max_tokens": 4, "stream": True}).encode()
+        req = urllib.request.Request(
+            f"http://{host}:{port}/v1/completions", data=body, method="POST",
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            raw = resp.read().decode()
+        self.assertIn('"token_ids": [11]', raw)
+        self.assertIn("decode failed after 1 token", raw)
+        self.assertNotIn('"finish_reason": "length"', raw)
+        self.assertNotIn('"finish_reason": "stop"', raw)
+        self.assertEqual(second_seen, [])
+        httpd.shutdown()
+
+    def _scripted(self, role, seen, step):
+        inbound, outbound = queue.Queue(), queue.Queue()
+
+        def write(line):
+            inbound.put(line)
+
+        def readline(timeout):
+            try:
+                return outbound.get(timeout=timeout)
+            except queue.Empty as exc:
+                raise rt.RouterError("the worker did not answer in time") from exc
+
+        def worker():
+            outbound.put(f"INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite edp={role}")
+            outbound.put("READY 8192 stop")
+            while True:
+                line = inbound.get()
+                seen.append(line)
+                if line == "QUIT" or line is None:
+                    return
+                step(line, outbound)
+
+        threading.Thread(target=worker, daemon=True).start()
+        engine = rt.LineEngine(write, readline)
+        rt.wait_ready(engine, 5, role)
+        return engine
+
+    def _push_then_fail(self, line, outbound):
+        if line.startswith("GEN "):
+            outbound.put("T 77")
+            outbound.put("ERR snapshot export failed")
+        else:
+            outbound.put("ERR unexpected " + line.split()[0])
+
+    def _decode_then_die(self, line, outbound):
+        if line.startswith("EDP_PULL "):
+            _verb, host, port_s = line.split()
+            blob = wire.pull_blob(host, int(port_s), 5)
+            self._die_info, _ = fmt.unpack(blob)
+            info = self._die_info
+            outbound.put(f"EDP_NEED_ARM {info['pos']} {info['first_token']}")
+        elif line.startswith("EDP_ARM "):
+            info = self._die_info
+            outbound.put(f"EDP_OK {info['pos']} {info['first_token']}")
+        elif line.startswith("GEN "):
+            outbound.put("T 11")
+            outbound.put(None)
+        else:
+            outbound.put("ERR unexpected " + line.split()[0])
+
     def test_text_prompts_and_a_missing_role_are_refused(self):
         router = rt.Router(rt.LineEngine(lambda _l: None, lambda _t: ""), rt.LineEngine(lambda _l: None, lambda _t: ""), set(), 1, None, "")
         with self.assertRaises(rt.RouterError):
@@ -285,9 +737,153 @@ class Router(unittest.TestCase):
         self.assertEqual(described["decode_workers"], 1)
         self.assertEqual(described["pairing"], "any prefill worker to any decode worker")
         self.assertIn("1 prefill, 1 decode", described["wired"])
+        self.assertNotIn("prefill batch", described["wired"])
+        self.assertEqual(described["prefill_batch"], 1)
+        self.assertEqual(described["prefill_batches"], [1])
         self.assertEqual(described["schedule"], "resident")
         self.assertNotIn("schedule_note", described)
         self.assertNotIn("gpu_warnings", described)
+
+    def test_plan_accepts_a_prefill_batch_and_refuses_it_with_a_drafter(self):
+        described = rt.plan(
+            "strata-q4-lite --serve --edp-role prefill --model a.strata --gpu 0 --edp-prefill-batch 4",
+            "strata-q4-lite --serve --edp-role decode --model a.strata --gpu 1",
+            "127.0.0.1", 8090)
+        self.assertEqual(described["prefill_batch"], 4)
+        self.assertEqual(described["prefill_batches"], [4])
+        self.assertIn("prefill batch 4", described["wired"])
+        self.assertIn("1 prefill, 1 decode", described["wired"])
+        self.assertEqual(rt.prefill_group_size(0, 4), 0)
+        self.assertEqual(rt.prefill_group_size(3, 1), 1)
+        self.assertEqual(rt.prefill_group_size(3, 4), 3)
+        self.assertEqual(rt.prefill_group_size(5, 2), 2)
+        self.assertEqual(rt.prefill_group_size(2, 0), 1)
+        refused = [
+            ("strata-q4-lite --serve --edp-role prefill --model a.strata --edp-prefill-batch 4 --mtp m.strata",
+             "strata-q4-lite --serve --edp-role decode --model a.strata --mtp m.strata"),
+            ("strata-q4-lite --serve --edp-role prefill --model a.strata --edp-prefill-batch 4 --dflash2 d.pack",
+             "strata-q4-lite --serve --edp-role decode --model a.strata --dflash2 d.pack"),
+            ("strata-q4-lite --serve --edp-role prefill --model a.strata --edp-prefill-batch 4 --layer-split 0,1",
+             "strata-q4-lite --serve --edp-role decode --model a.strata --gpu 2"),
+            ("strata-q4-lite --serve --edp-role prefill --model a.strata --gpu 0",
+             "strata-q4-lite --serve --edp-role decode --model a.strata --edp-prefill-batch 4"),
+            ("strata-q4-lite --serve --edp-role prefill --model a.strata --edp-prefill-batch 0",
+             "strata-q4-lite --serve --edp-role decode --model a.strata"),
+            ("strata-q4-lite --serve --edp-role prefill --model a.strata --edp-prefill-batch 17",
+             "strata-q4-lite --serve --edp-role decode --model a.strata"),
+            ("strata-q4-lite --serve --edp-role prefill --model a.strata --edp-prefill-batch 4 --parallel 2",
+             "strata-q4-lite --serve --edp-role decode --model a.strata"),
+        ]
+        for prefill, decode in refused:
+            with self.assertRaises(rt.RouterError):
+                rt.plan(prefill, decode, "127.0.0.1", 8090)
+
+    def _batch_router(self, n=2, wait=0.05):
+        pre_seen, dec_seen = [], []
+        prefill = self._pair("prefill", pre_seen)
+        decode = self._pair("decode", dec_seen)
+        worker = rt.Worker(
+            "prefill", 0, prefill,
+            ["strata-q4-lite", "--serve", "--edp-role", "prefill", "--edp-prefill-batch", str(n)])
+        decode_worker = rt.Worker("decode", 0, decode, ["strata-q4-lite", "--serve", "--edp-role", "decode"])
+        router = rt.Router(
+            prefill, decode, {248046, 248044}, 5, 1, "", 5,
+            prefills=[worker], decodes=[decode_worker], prefill_batch_wait=wait)
+        return router, pre_seen, dec_seen
+
+    def test_one_request_with_the_batch_flag_stays_a_single_gen(self):
+        router, pre_seen, dec_seen = self._batch_router(2, 0.05)
+        result = router.generate({"prompt": [4, 5, 6, 7], "max_tokens": 4, "temperature": 0})
+        self.assertTrue(pre_seen[0].startswith("GEN "))
+        self.assertFalse(any(line.startswith("EBATCH ") for line in pre_seen))
+        self.assertEqual(result["choices"][0]["token_ids"][0], 1000 + (sum([4, 5, 6, 7]) % 50))
+        self.assertEqual(result["choices"][0]["token_ids"][1:], [11, 12])
+        self.assertEqual(dec_seen[1], "EDP_ARM 4,5,6,7")
+        self.assertEqual(router.health()["prefill_batch"], 2)
+
+    def test_two_prompts_are_prefilled_together_and_keep_their_snapshots(self):
+        router, pre_seen, dec_seen = self._batch_router(2, 1.0)
+        prompts = [[1, 2, 3], [8, 8, 8, 8]]
+        barrier = threading.Barrier(2)
+        bodies = []
+        errors = []
+
+        def one(prompt):
+            barrier.wait(5)
+            try:
+                bodies.append((prompt, router.generate({"prompt": prompt, "max_tokens": 4, "temperature": 0})))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=one, args=(prompt,)) for prompt in prompts]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(8)
+        self.assertEqual(errors, [])
+        self.assertEqual(pre_seen[0], "EBATCH 2")
+        self.assertTrue(pre_seen[1].startswith("GEN "))
+        self.assertTrue(pre_seen[2].startswith("GEN "))
+        self.assertFalse(any(line.startswith("EBATCH ") for line in pre_seen[1:]))
+        by_prompt = {tuple(prompt): body for prompt, body in bodies}
+        for prompt in prompts:
+            ids = by_prompt[tuple(prompt)]["choices"][0]["token_ids"]
+            self.assertEqual(ids[0], 1000 + (sum(prompt) % 50))
+            self.assertEqual(ids[1:], [11, 12])
+            self.assertEqual(by_prompt[tuple(prompt)]["edp"]["pos"], len(prompt))
+        arms = [line for line in dec_seen if line.startswith("EDP_ARM ")]
+        self.assertEqual(sorted(arms), sorted("EDP_ARM " + ",".join(str(x) for x in prompt) for prompt in prompts))
+
+    def test_three_prompts_fill_one_batch_and_leave_one_gen(self):
+        router, pre_seen, _dec_seen = self._batch_router(2, 1.0)
+        prompts = [[1, 1], [2, 2, 2], [3, 3, 3, 3]]
+        barrier = threading.Barrier(3)
+        errors = []
+        tokens = []
+
+        def one(prompt):
+            barrier.wait(5)
+            try:
+                body = router.generate({"prompt": prompt, "max_tokens": 4, "temperature": 0})
+                tokens.append((tuple(prompt), body["choices"][0]["token_ids"][0]))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=one, args=(prompt,)) for prompt in prompts]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(8)
+        self.assertEqual(errors, [])
+        self.assertEqual(pre_seen[0], "EBATCH 2")
+        self.assertEqual(sum(1 for line in pre_seen if line.startswith("EBATCH ")), 1)
+        self.assertEqual(sum(1 for line in pre_seen if line.startswith("GEN ")), 3)
+        self.assertTrue(pre_seen[3].startswith("GEN "))
+        self.assertEqual(sorted(tokens), sorted((tuple(prompt), 1000 + (sum(prompt) % 50)) for prompt in prompts))
+
+    def test_a_batch_error_fails_each_prompt_and_the_worker_stays_up(self):
+        router, pre_seen, _dec_seen = self._batch_router(2, 1.0)
+        barrier = threading.Barrier(2)
+        errors = []
+
+        def one(prompt):
+            barrier.wait(5)
+            try:
+                router.generate({"prompt": prompt, "max_tokens": 4, "temperature": 0})
+            except rt.RouterError as exc:
+                errors.append(str(exc))
+
+        threads = [threading.Thread(target=one, args=(prompt,)) for prompt in ([1, 2], [999999, 3])]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(8)
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(all("non-finite" in item for item in errors))
+        self.assertEqual(pre_seen[0], "EBATCH 2")
+        again = router.generate({"prompt": [4, 5], "max_tokens": 4, "temperature": 0})
+        self.assertEqual(again["choices"][0]["token_ids"][0], 1000 + (sum([4, 5]) % 50))
+        self.assertTrue(pre_seen[-1].startswith("GEN "))
 
     def test_plan_accepts_a_matching_drafter_and_refuses_a_mismatch(self):
         mtp = rt.plan(
@@ -378,6 +974,44 @@ def _post(httpd, prompt, max_tokens=4, timeout=5):
         headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode())
+
+
+def _post_stream(httpd, prompt, max_tokens=4, timeout=8):
+    host, port = httpd.server_address
+    body = json.dumps({
+        "prompt": prompt, "max_tokens": max_tokens, "temperature": 0, "stream": True,
+    }).encode()
+    req = urllib.request.Request(
+        f"http://{host}:{port}/v1/completions", data=body, method="POST",
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if "text/event-stream" not in resp.headers.get("Content-Type", ""):
+            raise AssertionError(resp.headers.get("Content-Type", ""))
+        raw = resp.read().decode()
+    events = []
+    for block in raw.split("\n\n"):
+        line = block.strip()
+        if line.startswith("data: "):
+            events.append(line[6:])
+    return events
+
+
+def _stream_answer(events):
+    ids = []
+    finish = None
+    final = None
+    for item in events:
+        if item == "[DONE]":
+            break
+        obj = json.loads(item)
+        if "error" in obj:
+            raise AssertionError(obj["error"])
+        choice = obj["choices"][0]
+        ids.extend(choice["token_ids"])
+        if choice.get("finish_reason"):
+            finish = choice["finish_reason"]
+            final = obj
+    return ids, finish, final
 
 
 def _health(httpd):
@@ -476,8 +1110,49 @@ class Lane:
         if self.release is not None and not self.release.is_set():
             self.release.wait(5)
 
+    def _emit_prefill(self, line, framed, slot):
+        parts = line.split()
+        ids = [int(x) for x in parts[-1].split(",")]
+        push = next(p.split("=", 1)[1] for p in parts if p.startswith("edp_push="))
+        host, port_s = push.rsplit(":", 1)
+        token = sum(ids) * 100 + self.index
+        prime = fmt.pack_mtp_prime(2, max(1, len(ids)), [self.index, token], [1.0])
+        meta = fmt.pack_df2_meta(1, 1, 1, 1, self.index + 1, [self.index])
+        info = {
+            "kv_format": 1, "n_layers": 40, "pos": len(ids), "max_ctx": 8192, "first_token": token,
+            "ple0": ids[-2] if len(ids) > 1 else 0, "ple1": ids[-1],
+            "gdn_s_bytes": 8, "gdn_hist_bytes": 4, "ple_hist_bytes": 4,
+        }
+        blob = fmt.pack(info, [
+            (fmt.KIND_GDN_S, 0, 0, b"state"),
+            (fmt.KIND_MTP_PRIME, fmt.MTP_LAYER, 0, prime),
+            (fmt.KIND_DF2_META, -1, 0, meta),
+        ])
+        wire.push_blob(host, int(port_s), blob, 5)
+        if framed:
+            self.outbound.put(f"EITEM {slot}")
+        self.outbound.put(f"T {token}")
+        self.outbound.put(f"EDP_KV {len(blob)} {len(ids)} {token}")
+        self.outbound.put(f"DONE 1 {len(ids)} 1.0 0.0 length 0 0 0 0 0")
+        with self._lock:
+            self.finished += 1
+
     def _handle(self, line):
-        if self.role == "prefill" and line.startswith("GEN "):
+        if self.role == "prefill" and line.startswith("EBATCH "):
+            n = int(line.split()[1])
+            gens = []
+            for _ in range(n):
+                nxt = self.inbound.get()
+                with self._lock:
+                    self.seen.append(nxt)
+                gens.append(nxt)
+            self._note_wave()
+            if self.hold is not None:
+                self.hold.wait(5)
+            for index, gen in enumerate(gens):
+                self._emit_prefill(gen, n > 1, index)
+            self.outbound.put(f"EBATCH_DONE {n}")
+        elif self.role == "prefill" and line.startswith("GEN "):
             started = time.monotonic()
             if self.during is not None and self.during.is_set():
                 self.during_hit = True
@@ -751,6 +1426,159 @@ class Pool(unittest.TestCase):
         httpd.shutdown()
         router.close()
 
+    def test_the_next_prefill_starts_while_the_snapshot_is_checked(self):
+        prefill = Lane("prefill", 0)
+        decode = Lane("decode", 0)
+        router = _router([prefill], [decode])
+        started = threading.Event()
+        release = threading.Event()
+        seen = {}
+        calls = {"n": 0}
+        real = rt.snapshot_info
+
+        def slow(blob):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                seen["idle"] = router.prefill_pool.stats()["idle"]
+                started.set()
+                if not release.wait(5):
+                    raise rt.RouterError("the snapshot check was not released")
+            return real(blob)
+
+        rt.snapshot_info = slow
+        results = {}
+
+        def run(name, prompt):
+            try:
+                results[name] = router.generate({"prompt": prompt, "max_tokens": 4, "temperature": 0})
+            except Exception as exc:  # noqa: BLE001
+                results[name] = exc
+
+        first = threading.Thread(target=run, args=("a", [1, 2, 3, 4]))
+        second = threading.Thread(target=run, args=("b", [5, 6, 7]))
+        try:
+            first.start()
+            self.assertTrue(started.wait(5), "the snapshot check did not start")
+            self.assertEqual(seen["idle"], 1)
+            second.start()
+            deadline = time.monotonic() + 5
+            while prefill.commands < 2:
+                if time.monotonic() > deadline:
+                    self.fail("the next prompt did not start while the snapshot was being checked")
+                time.sleep(0.01)
+            release.set()
+            first.join(5)
+            second.join(5)
+            self.assertFalse(first.is_alive())
+            self.assertFalse(second.is_alive())
+        finally:
+            release.set()
+            rt.snapshot_info = real
+            router.close()
+        self.assertNotIsInstance(results.get("a"), Exception)
+        self.assertNotIsInstance(results.get("b"), Exception)
+        for name, prompt in (("a", [1, 2, 3, 4]), ("b", [5, 6, 7])):
+            ids = results[name]["choices"][0]["token_ids"]
+            self.assertEqual(ids[0], sum(prompt) * 100)
+            self.assertEqual(ids[1], ids[0])
+            self.assertEqual(results[name]["edp"]["prefill_worker"], 0)
+            self.assertEqual(results[name]["edp"]["decode_worker"], 0)
+
+    def test_a_bad_snapshot_frees_the_prefill_worker(self):
+        prefill = Lane("prefill", 0)
+        decode = Lane("decode", 0)
+        router = _router([prefill], [decode])
+        httpd = _http(router)
+        real = rt.snapshot_info
+        state = {"n": 0, "idle": None}
+
+        def reject_once(blob):
+            state["n"] += 1
+            if state["n"] == 1:
+                state["idle"] = router.prefill_pool.stats()["idle"]
+                raise fmt.EdpError("CRC mismatch")
+            return real(blob)
+
+        rt.snapshot_info = reject_once
+        try:
+            try:
+                _post(httpd, [1, 2, 3])
+                self.fail("a bad snapshot should fail the request")
+            except urllib.error.HTTPError as exc:
+                self.assertEqual(exc.code, 400)
+                self.assertIn("CRC mismatch", exc.read().decode())
+            self.assertEqual(state["idle"], 1)
+            body = _post(httpd, [1, 2, 3])
+            self.assertEqual(body["choices"][0]["token_ids"][0], sum([1, 2, 3]) * 100)
+            self.assertEqual(body["edp"]["prefill_worker"], 0)
+            self.assertEqual(len(prefill.seen), 2)
+        finally:
+            rt.snapshot_info = real
+            httpd.shutdown()
+            router.close()
+
+    def test_two_streams_use_both_workers(self):
+        release_prefill = threading.Event()
+        release_decode = threading.Event()
+        prefills_in = []
+        decodes_in = []
+        two_p = threading.Event()
+        two_d = threading.Event()
+        prefill_lock = threading.Lock()
+        decode_lock = threading.Lock()
+        prefills = [
+            Lane("prefill", i, wave=prefills_in, wave_need=2, wave_event=two_p, wave_lock=prefill_lock, release=release_prefill)
+            for i in range(2)
+        ]
+        decodes = [
+            Lane("decode", i, wave=decodes_in, wave_need=2, wave_event=two_d, wave_lock=decode_lock, release=release_decode)
+            for i in range(2)
+        ]
+        router = _router(prefills, decodes, queue_timeout=5)
+        httpd = _http(router)
+        prompts = [[1, 2, 3], [4, 5, 6, 7]]
+        errors = []
+        bodies = []
+
+        def one(prompt):
+            try:
+                bodies.append((prompt, _post_stream(httpd, prompt, timeout=8)))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=one, args=(prompt,)) for prompt in prompts]
+        for thread in threads:
+            thread.start()
+        try:
+            self.assertTrue(two_p.wait(5), "two prefill workers did not take a streamed request together")
+            release_prefill.set()
+            self.assertTrue(two_d.wait(5), "two decode workers did not take a streamed request together")
+            release_decode.set()
+            for thread in threads:
+                thread.join(8)
+        finally:
+            release_prefill.set()
+            release_decode.set()
+            httpd.shutdown()
+            router.close()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(bodies), 2)
+        used_p, used_d = set(), set()
+        for prompt, events in bodies:
+            ids, finish, final = _stream_answer(events)
+            worker = final["edp"]["prefill_worker"]
+            self.assertEqual(ids[0], sum(prompt) * 100 + worker)
+            self.assertEqual(ids[1], ids[0])
+            self.assertEqual(ids[2], 12)
+            self.assertEqual(finish, "length")
+            self.assertEqual(events[-1], "[DONE]")
+            self.assertEqual(final["usage"]["prompt_tokens"], len(prompt))
+            self.assertEqual(final["choices"][0]["token_ids"], [])
+            used_p.add(worker)
+            used_d.add(final["edp"]["decode_worker"])
+        self.assertEqual(used_p, {0, 1})
+        self.assertEqual(used_d, {0, 1})
+
     def test_a_prefill_runs_while_another_request_is_decoding(self):
         release = threading.Event()
         entered = threading.Event()
@@ -975,3 +1803,49 @@ class Processes(unittest.TestCase):
                 router.close()
             if "httpd" in locals():
                 httpd.shutdown()
+
+    def test_one_process_prefills_two_prompts_together(self):
+        tmp = tempfile.mkdtemp(prefix="edp-batch-")
+        self.addCleanup(lambda: os.path.exists(tmp) and __import__("shutil").rmtree(tmp, ignore_errors=True))
+        log_p = os.path.join(tmp, "prefill.log")
+        log_d = os.path.join(tmp, "decode.log")
+        argv_p, prefill = self._spawn("prefill", log_p)
+        argv_d, decode = self._spawn("decode", log_d)
+        argv_p = argv_p + ["--edp-prefill-batch", "2"]
+        router = rt.Router(
+            prefill, decode, {248046, 248044}, 5, 1, "", 5,
+            prefills=[rt.Worker("prefill", 0, prefill, argv_p)],
+            decodes=[rt.Worker("decode", 0, decode, argv_d)],
+            prefill_batch_wait=1.0,
+        )
+        prompts = [[1, 2, 3], [9, 9]]
+        barrier = threading.Barrier(2)
+        bodies = []
+        errors = []
+
+        def one(prompt):
+            barrier.wait(5)
+            try:
+                bodies.append((prompt, router.generate({"prompt": prompt, "max_tokens": 4, "temperature": 0})))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=one, args=(prompt,)) for prompt in prompts]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(8)
+        try:
+            self.assertEqual(errors, [])
+            by_prompt = {tuple(prompt): body for prompt, body in bodies}
+            for prompt in prompts:
+                ids = by_prompt[tuple(prompt)]["choices"][0]["token_ids"]
+                self.assertEqual(ids[0], 1000 + (sum(prompt) % 50))
+                self.assertEqual(ids[1], ids[0])
+                self.assertEqual(ids[2], 12)
+                self.assertEqual(by_prompt[tuple(prompt)]["edp"]["pos"], len(prompt))
+                self.assertNotEqual(prompts[0], prompts[1])
+            self.assertNotEqual(by_prompt[tuple(prompts[0])]["choices"][0]["token_ids"][0],
+                                by_prompt[tuple(prompts[1])]["choices"][0]["token_ids"][0])
+        finally:
+            router.close()

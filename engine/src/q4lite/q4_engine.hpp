@@ -91,7 +91,9 @@ public:
     bool forward_batch(const int* slots, const int* ids, int B, std::vector<float>* logits, std::string& err, int* argmax_out = nullptr);
     // the joint read of several prompts: segment j = lens[j] consecutive tokens of slot slots[j] (distinct) from that slot's position (ids = the segments one after the other, at most max_tokens in all);
     // the logits of the last token of each segment with want[j] != 0 come back in `logits` [n][V]
-    bool forward_segments(const int* slots, const int* lens, const int* want, int nseg, const int* ids, std::vector<float>* logits, std::string& err);
+    // plan_n, when not null, is the token count a solo read of that prompt would use for the chunk that contains
+    // this slice. The grouped expert tile follows it. Null uses each slice's own length.
+    bool forward_segments(const int* slots, const int* lens, const int* want, int nseg, const int* ids, std::vector<float>* logits, std::string& err, const int* plan_n = nullptr);
     int vocab() const { return m_ ? m_->cfg.V : 0; }
     // Runs ids[0..N) at positions pos .. pos+N-1.  Logits of the LAST n_logits of them go to `logits` [n_logits][V].
     // argmax_out (optional, n_logits ints): the greedy token of each returned logits row, computed on the device (logits may then be null: no logits D2H)
@@ -100,6 +102,8 @@ public:
     bool last_streams(std::vector<float>& out, int rows, std::string& err);
     // the ids of the NEXT forward() call (a prefill chunk): the engine gathers their PLE rows on the host while the GPU runs the current chunk.  Optional; one use (cleared by forward and reset).
     void hint_next(const int* ids, int n);
+    // SpecMoEOff++ (STRATA_Q4_PLE_SPEC_BATCH=1): issue async batch NVMe prefetch of all 16*N PLE rows right after drafting, before Layer 0 launches. No-op when switch is OFF.
+    void ple_spec_prefetch(const int* ids, int N);
 
     // ---- speculative decoding (MTP): a verify window.  forward_spec runs ids[0..N) (N >= 2, <= 16; the last committed token's successor + the drafts) as ONE window at the
     // next positions with the mixers' checkpoint armed, and returns the greedy token of EVERY row in argmax_out[0..N).  The state is then provisional: spec_commit(n_keep) keeps
@@ -122,6 +126,10 @@ public:
     bool spec_launch(const int* ids, int N, std::string& err, bool sample = false);
     bool spec_logits(float* host, int N, std::string& err);                  // blocking: the N x V logits of the sampling window
     bool spec_commit_keep(int keep, int next_tok, std::string& err);       // commit graph with the host's accepted count (keep in 1..N, next_tok: the token that follows the kept rows)
+    bool spec_commit_dev(std::string& err);                                // commit graph when d_keep and d_argmax[keep - 1] were already written on device
+    const float* logits_dev() const;                                       // device [N][V] logits of the open window
+    int* keep_dev();
+    int* argmax_dev();
     void spec_finish(int keep);
     struct SpecDev { const int* ids; const int* am; const int* keep; const int* p0; const float* R; };
     SpecDev spec_dev() const;

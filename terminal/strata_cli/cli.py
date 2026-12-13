@@ -102,6 +102,8 @@ def parser() -> argparse.ArgumentParser:
         edp_item.add_argument("--ready-timeout", type=float, default=1800, help="seconds to wait for each worker to print READY, and for one hand-off")
         edp_item.add_argument("--queue-timeout", type=float, default=600,
                               help="seconds to wait for a free worker of the role a request needs (0 fails at once when all are busy)")
+        edp_item.add_argument("--prefill-batch-wait", type=float, default=0.02,
+                              help="seconds to wait for more prompts before a prefill worker with --edp-prefill-batch starts (0 starts with whatever is already queued)")
         edp_item.add_argument("--kv", default="", help="optional check: fp16, int8, fp8, k8v4, q4_0, seal4 or seal2, must match the hand-off")
 
     profile = sp.add_parser("profile", help="edit saved serving overrides outside setup's run config")

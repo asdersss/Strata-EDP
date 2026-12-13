@@ -23,15 +23,18 @@ int main() {
     assert(sm120_sku(8, 6, "NVIDIA GeForce RTX 3090", 82, 23.6 * GiB, false) == Sm120Sku::NotSm120);
 
     const auto M = Sm120Sku::MeasuredDesktop, F = Sm120Sku::Rtx5070Desktop, U = Sm120Sku::Unmeasured, X = Sm120Sku::NotSm120;
+    // Local arrays: MSVC rejects `for (int cc : {60, ...})` (no begin/end for a braced list).
+    const int released_cc[] = {60, 61, 70, 75, 80, 86, 89, 90, 120, 121};
+    const int nv8211_cc[] = {60, 75, 80, 86, 89, 120, 121};
     // nothing set: the released path on every card
-    for (int cc : {60, 61, 70, 75, 80, 86, 89, 90, 120, 121}) {
+    for (int cc : released_cc) {
         assert(!nv8211_rule(false, cc, cc == 120 ? M : X, nullptr, nullptr, nullptr, nullptr));
         assert(!nv8211_rule(false, cc, cc == 120 ? M : X, "", "", "", ""));
     }
     // HIP never
     assert(!nv8211_rule(true, 120, M, "1", "1", "1", "1"));
     // STRATA_NV8211=1: every card; =0: none
-    for (int cc : {60, 75, 80, 86, 89, 120, 121}) assert(nv8211_rule(false, cc, cc == 120 ? U : X, "1", nullptr, nullptr, nullptr));
+    for (int cc : nv8211_cc) assert(nv8211_rule(false, cc, cc == 120 ? U : X, "1", nullptr, nullptr, nullptr));
     assert(!nv8211_rule(false, 120, M, "0", "1", "1", "1"));
     // the architecture switch: =1 on, =0 wins over STRATA_NV8211=1
     assert(nv8211_rule(false, 86, X, nullptr, "1", nullptr, nullptr));

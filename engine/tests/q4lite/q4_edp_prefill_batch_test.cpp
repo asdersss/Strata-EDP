@@ -208,6 +208,43 @@ int main() {
         }
         check(late_sum == 1024, "the late pass still fills the chunk");
     }
+    // C=128, D=512, A=4096, B=4096 at chunk 1024. The first pass still finishes C and D and keeps all four prompts.
+    // Near the end the two 4096-token prompts have the same length. They lend so one finishes in a 939-token slice
+    // and the other keeps 85 rows, then 640 alone. Refusing every same-length gift left those tails at 427 and 213.
+    {
+        const std::vector<EdpPrefillCursor> cdab = {{0, 0, 128}, {1, 0, 512}, {2, 0, 4096}, {3, 0, 4096}};
+        std::vector<std::vector<EdpPrefillSlice>> passes;
+        check(edp_prefill_schedule(cdab, 1024, passes, err), "128, 512, 4096 and 4096");
+        check(!passes.empty() && passes[0].size() == 4, "four prompts share the first pass");
+        if (!passes.empty() && passes[0].size() == 4) {
+            const EdpPrefillSlice* c = slice_of(passes[0], 0);
+            const EdpPrefillSlice* d = slice_of(passes[0], 1);
+            const EdpPrefillSlice* a = slice_of(passes[0], 2);
+            const EdpPrefillSlice* b = slice_of(passes[0], 3);
+            int sum = 0;
+            for (const EdpPrefillSlice& slice : passes[0]) sum += slice.n;
+            check(c && c->n == 128 && c->want == 1, "128 finishes in the four-prompt pass");
+            check(d && d->n == 512 && d->want == 1, "512 stays whole in the four-prompt pass");
+            check(a && a->n == 85 && a->begin == 0 && a->want == 0, "the first 4096-token prompt keeps 85 rows");
+            check(b && b->n == 299 && b->begin == 0 && b->want == 0, "the second 4096-token prompt keeps 299 rows");
+            check(sum == 1024, "the four-prompt pass fills the chunk");
+        }
+        bool saw_finish = false;
+        for (const auto& pass : passes) {
+            check(pass.size() >= 1, "a four-prompt schedule has a slice");
+            for (const EdpPrefillSlice& slice : pass) check(slice.n > 1, "no prompt is left with one token");
+            const EdpPrefillSlice* a = slice_of(pass, 2);
+            const EdpPrefillSlice* b = slice_of(pass, 3);
+            if (a && a->n == 939 && a->begin == 3157 && a->want == 1) {
+                saw_finish = true;
+                check(b && b->n == 85 && b->begin == 3371 && b->want == 0, "the other 4096-token prompt keeps 85 rows in that pass");
+            }
+        }
+        check(saw_finish, "one 4096-token prompt finishes in a 939-token slice");
+        check(!passes.empty() && passes.back().size() == 1 && passes.back()[0].slot == 3 && passes.back()[0].n == 640 && passes.back()[0].begin == 3456,
+              "the other 4096-token prompt finishes alone with 640 rows");
+        expect_cover(cdab, 1024, "128, 512 and two 4096-token prompts");
+    }
     // The expert tile of one prompt, not of the packed step. 256 experts, top-8: pairs = tokens * 8.
     check(edp_expert_tile(512 * 8, 256, false) == 32 && edp_expert_tile(512 * 8, 256, true) == 32, "512 tokens is a 32-wide tile");
     check(edp_expert_tile(128 * 8, 256, false) == 16 && edp_expert_tile(128 * 8, 256, true) == 16, "128 tokens is a 16-wide tile");

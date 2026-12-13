@@ -10,9 +10,10 @@
 // A pass holds at most `chunk` rows. The shortest remainder is served first, and the rows are shared the same way
 // as q4_serve_batch.hpp (one chunk of rows for every prompt that is still being read). If a shorter prompt can
 // finish in this pass by taking rows from a longer prompt, and that longer prompt still keeps at least one row,
-// the shorter prompt is not cut. Prompts of the same length are not reshaped. A 512-token prompt beside a longer
-// one then stays one 512-token slice when the chunk can hold it (a 1024-token chunk would otherwise cut it into
-// 448 + 64). Three prompts of the same length stay the fair share (341, 341 and 342 in a 1024-token chunk). Tokens
+// the shorter prompt is not cut. Prompts of the same length may lend rows only when the donor keeps at least 64.
+// A one-row remainder must not strip a donor down to a single token. A 512-token prompt beside a longer one then
+// stays one 512-token slice when the chunk can hold it (a 1024-token chunk would otherwise cut it into 448 + 64).
+// Three prompts of the same length stay the fair share (341, 341 and 342 in a 1024-token chunk). Tokens
 // of one prompt stay in order and are never read twice. Each prompt still keeps its own slot and its own EDP1 /
 // Q4A3 version 1 snapshot.
 #pragma once
@@ -73,11 +74,12 @@ inline bool plan_edp_prefill_pass(const std::vector<EdpPrefillCursor>& items, in
         slice.want = item.done + take >= item.goal ? 1 : 0;
         out.push_back(slice);
     }
-    // Finish a shorter prompt by taking rows from a longer one. The donor's full length has to be greater, and it
-    // keeps at least one row. Prompts of the same length keep the fair share. A one-token gap in the remainders
-    // must not move hundreds of rows onto one prompt and leave another with a single row: that single row takes
-    // the 1-token gate, and a slice of 512 or more tokens takes the FP8 dense plan. The sum of the pass does not
-    // change, and no prompt drops out.
+    // Finish a shorter prompt by taking rows from a longer one. A longer prompt keeps at least one row. A prompt of
+    // the same length may lend only when it keeps at least 64 rows. A one-token remainder gap must not move
+    // hundreds of rows onto one prompt and leave another with a single row: that single row takes the 1-token
+    // gate, and the other slice then crosses the 512-row FP8 plan. Two prompts of the same length can still lend
+    // at the end of a mixed batch, which is how one of them finishes in one slice instead of a short tail. The
+    // sum of the pass does not change, and no prompt drops out.
     auto goal_of = [&](int slot) {
         for (const EdpPrefillCursor& item : items)
             if (item.slot == slot) return item.goal;
@@ -95,8 +97,11 @@ inline bool plan_edp_prefill_pass(const std::vector<EdpPrefillCursor>& items, in
         const int best_goal = goal_of(out[static_cast<size_t>(best)].slot);
         for (int j = 0; j < static_cast<int>(out.size()); ++j) {
             if (j == best) continue;
-            if (goal_of(out[static_cast<size_t>(j)].slot) <= best_goal) continue;
-            const int can = out[static_cast<size_t>(j)].n - 1;
+            const int donor_goal = goal_of(out[static_cast<size_t>(j)].slot);
+            if (donor_goal < best_goal) continue;
+            // Same length: keep 64 rows. One row is the 1-token gate. A longer prompt keeps one row.
+            const int keep = donor_goal == best_goal ? 64 : 1;
+            const int can = out[static_cast<size_t>(j)].n - keep;
             if (can >= best_need && can > spare) { donor = j; spare = can; }
         }
         if (donor < 0) break;

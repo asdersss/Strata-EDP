@@ -1,0 +1,19 @@
+// src/q4lite/q4_nvfp4_kern.hpp - CUDA entry points for --kv nvfp4. The CPU test does not include this.
+#pragma once
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+// Append N tokens. `steps` is N records of `step_stride` int32s; record[0] is the cell position.
+// `k` and `v` are [N, nkv, hd] fp32. Pools are token-major: [cell, kv head, packed head].
+// `gs` is device fp32[2] (K, V), or null (treated as 1, 1).
+void nvfp4_append(uint8_t* k_codes, uint8_t* v_codes, uint8_t* k_scales, uint8_t* v_scales, const float* gs,
+                  const float* k, const float* v, const int32_t* steps, int step_stride, int N, int nkv, int hd,
+                  cudaStream_t stream);
+
+// Selected-token attention. Dequantizes E2M1 on the fly (portable; not the Blackwell FP4 MMA).
+// q and attn are [N, nh, hd]. sel is [N, cap]. steps[t * step_stride + 3] is the selection width.
+void nvfp4_attention(const float* q, const uint8_t* k_codes, const uint8_t* v_codes, const uint8_t* k_scales,
+                     const uint8_t* v_scales, const float* gs, const int32_t* sel, const int32_t* steps, int step_stride,
+                     int cap, int N, int nh, int nkv, int hd, float* attn, cudaStream_t stream);

@@ -59,6 +59,7 @@ public:
             if (fmt == kKvFp16) per_layer = 2 * nkv * hd * 2;
             else if (fmt == kKvInt8 || fmt == kKvFp8) per_layer = 2 * nkv * hd + 2 * nkv * (hd / 64) * 2;
             else if (fmt == kKvK8V4) per_layer = nkv * hd + nkv * (hd / 64) * 2 + nkv * (hd / 32) * 18;
+            else if (fmt == kKvNvfp4) per_layer = 2 * nkv * (hd / 2 + hd / 16);
             else per_layer = 2 * nkv * (hd / 32) * 18;   // q4_0
             return per_layer * static_cast<uint64_t>(n_attn);
         };

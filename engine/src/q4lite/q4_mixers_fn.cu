@@ -16,6 +16,7 @@
 #include "q4_kv_elastic.hpp"
 #include "q4_verify_bw.hpp"
 #include "strata/q4lite/q4_edp_format.hpp"
+#include "strata/q4lite/q4_nvfp4.hpp"
 #include "strata/q4lite/q4_edp_prefill_batch.hpp"
 
 #include "ling32_kernels.hpp"
@@ -73,6 +74,7 @@ public:
             kv_fmt = StrixRadixPagedArena::pick_kv_format_for_budget(as_, n_a, S_, max_ctx_, kv_fmt, opt.device);
         }
         if (!attn_set_kv_format(kv_fmt)) { err = "unknown --kv format"; return false; }
+        if (use_radix_ && kv_fmt == kKvNvfp4) { err = "--kv nvfp4 does not run on the paged KV arena"; return false; }
         if (!attn_global_init(as_, max_ctx_, err)) return false;
         global_ = true;
         gdn_.assign(nl * T_ * S_, {});
@@ -1155,6 +1157,7 @@ public:
             else if (fmt == kKvQ4) { pools[0] = a.st.k_q4; pools[1] = a.st.v_q4; n = 2; }
             else if (fmt == kKvK8V4) { pools[0] = a.st.k_q; pools[1] = a.st.k_scale; pools[2] = a.st.v_q4; n = 3; }
             else if (fmt == kKvSeal4 || fmt == kKvSeal2) { pools[0] = a.st.seal.k_seal; pools[1] = a.st.seal.v_seal; n = 2; }
+            else if (fmt == kKvNvfp4) { pools[0] = a.st.k_nv; pools[1] = a.st.v_nv; pools[2] = a.st.k_nv_sc; pools[3] = a.st.v_nv_sc; n = 4; }
             else { err = "edp: KV format is not part of this hand-off"; return false; }
             if (n != np || (seal != (fmt == kKvSeal4 || fmt == kKvSeal2))) { err = "edp: KV pool count does not match the format at layer " + std::to_string(il); return false; }
             for (int j = 0; j < n; ++j) {
@@ -1168,6 +1171,10 @@ public:
             if (seal) {
                 if (!a.st.seal.k_sink || seal_aux == 0 || seal_aux > 0xffffffffu) { err = "edp: SealKV aux is missing at layer " + std::to_string(il); return false; }
                 out.push_back(EdpSpan{kEdpSealAux, static_cast<int16_t>(il), 0, a.st.seal.k_sink, seal_aux});
+            }
+            if (fmt == kKvNvfp4) {
+                if (!a.st.nv_gs) { err = "edp: NVFP4 global scale is missing at layer " + std::to_string(il); return false; }
+                out.push_back(EdpSpan{kEdpNvfp4Gs, static_cast<int16_t>(il), 0, a.st.nv_gs, kNvfp4GlobalScaleBytes});
             }
             if (!a.st.ix_tail || !a.st.ix_dead || !a.st.ix_pooled || !a.st.ix_block_pos) { err = "edp: indexer state is missing at layer " + std::to_string(il); return false; }
             const int group = as_.ixb > 0 ? as_.ixb : 1;

@@ -146,7 +146,7 @@ add_library(q4lite_gpu STATIC
   ${engine_root}/src/kernels/cuda/dflash2.cu
   # Qwen4
   q4_model.cu q4_glue.cu q4_gemv.cu q4_hc.cu q4_router.cu q4_moe.cu q4_loop.cu q4_engine.cu q4_mtp.cu q4_spec.cu q4_tier.cu q4_rdna23.cu q4_specmoeoff.cu
-  q4_vhead_bw.cu q4_lru_bw.cu q4_prefill_bw.cu q4_qsa_bw.cu q4_qsa_tc_bw.cu q4_sealkv_bw.cu q4_mtp_bw.cu q4_tree_bw.cu q4_batch_bw.cu
+  q4_vhead_bw.cu q4_lru_bw.cu q4_prefill_bw.cu q4_qsa_bw.cu q4_qsa_tc_bw.cu q4_sealkv_bw.cu q4_nvfp4.cu q4_mtp_bw.cu q4_tree_bw.cu q4_batch_bw.cu
   q4_verify_bw.cu q4_dflash2_bw.cu
   # Q4-ELASTIC: the experts and the KV pools in virtual memory (core/vmm.hpp)
   q4_elastic.cu q4_kv_elastic.cu ${engine_root}/src/core/vmm.cpp)
@@ -253,6 +253,11 @@ add_test(NAME q4_mtp_q4math_test COMMAND q4_mtp_q4math_test)
 add_executable(q4_edp_format_test ${engine_root}/tests/q4lite/q4_edp_format_test.cpp)
 target_include_directories(q4_edp_format_test PRIVATE ${engine_root}/include)
 add_test(NAME q4_edp_format_test COMMAND q4_edp_format_test)
+
+# NVFP4 quant / dequant: header only, no GPU.
+add_executable(q4_nvfp4_test ${engine_root}/tests/q4lite/q4_nvfp4_test.cpp)
+target_include_directories(q4_nvfp4_test PRIVATE ${engine_root}/include)
+add_test(NAME q4_nvfp4_test COMMAND q4_nvfp4_test)
 
 # Joint EDP prefill schedule: header only, no GPU. One prompt's tokens stay in order and apart from the others.
 add_executable(q4_edp_prefill_batch_test ${engine_root}/tests/q4lite/q4_edp_prefill_batch_test.cpp)

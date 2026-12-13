@@ -32,10 +32,15 @@ KIND_MTP_KV = 13
 KIND_MTP_IX = 14
 KIND_DF2_KV = 15
 KIND_DF2_META = 16
+# Optional, one per attention layer, only when kv_format is nvfp4. Version stays 1.
+KIND_NVFP4_GS = 17
+NVFP4_GS_BYTES = 8
 MTP_LAYER = -2
 MTP_PRIME_BYTES = 72
+# kEdpMtpIx aux 7: the same two fp32 scales on the MTP attention layer.
+MTP_IX_NVFP4 = 7
 
-KV_NAME = {0: "fp16", 1: "int8", 2: "fp8", 3: "k8v4", 4: "q4_0", 5: "seal4", 6: "seal2"}
+KV_NAME = {0: "fp16", 1: "int8", 2: "fp8", 3: "k8v4", 4: "q4_0", 5: "seal4", 6: "seal2", 7: "nvfp4"}
 KV_ID = {name: num for num, name in KV_NAME.items()}
 
 # q4_qsa_two_pass.cuh, locked by static_assert in q4_attn.cu
@@ -277,6 +282,8 @@ def kv_bytes_per_cell(kv_format: int, n_kv: int = N_KV, head_dim: int = HEAD_DIM
         return n_kv * head_dim + scale + q4
     if kv_format in (5, 6):
         return seal_per_cell(kv_format, n_kv, head_dim) * 2
+    if kv_format == 7:
+        return 2 * n_kv * (head_dim // 2 + head_dim // 16)
     raise EdpError(f"unknown kv format {kv_format}")
 
 
@@ -321,6 +328,8 @@ def section_plan(pos: int, kv_format: int, n_full_layers: int | None = None, hal
             out.append((KIND_ATTN_KV, il, pool_i, each * pos))
         if aux:
             out.append((KIND_SEAL_AUX, il, 0, aux))
+        if kv_format == 7:
+            out.append((KIND_NVFP4_GS, il, 0, NVFP4_GS_BYTES))
         out.append((KIND_IX_TAIL, il, 0, tail))
         out.append((KIND_IX_DEAD, il, 0, dead))
         out.append((KIND_IX_POOLED, il, 0, pooled))
@@ -350,6 +359,10 @@ def _pool_per_cell(kv_format: int) -> tuple[int, ...]:
     if kv_format in (5, 6):
         cell = seal_per_cell(kv_format, n_kv, hd)
         return (cell, cell)
+    if kv_format == 7:
+        codes = n_kv * (hd // 2)
+        scales = n_kv * (hd // 16)
+        return (codes, codes, scales, scales)
     raise EdpError(f"unknown kv format {kv_format}")
 
 

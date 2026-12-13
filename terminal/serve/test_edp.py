@@ -115,6 +115,13 @@ class Format(unittest.TestCase):
         self.assertEqual(fmt.attention_kv_bytes(1, 4), 5760)    # q4_0
         self.assertEqual(fmt.attention_kv_bytes(1, 5), 5680)    # seal4, 10 layers, pools only
         self.assertEqual(fmt.attention_kv_bytes(1, 6), 3120)    # seal2
+        self.assertEqual(fmt.attention_kv_bytes(1, 7), 5760)    # nvfp4, E2M1 + E4M3 per 16, not q4_0
+        nv = fmt.section_plan(4, 7)
+        gs = [s for s in nv if s[0] == fmt.KIND_NVFP4_GS]
+        self.assertEqual(len(gs), 10)
+        self.assertEqual(gs[0][3], 8)
+        self.assertEqual(sum(s[3] for s in nv if s[0] == fmt.KIND_ATTN_KV), 5760 * 4)
+        self.assertNotIn(fmt.KIND_NVFP4_GS, [s[0] for s in fmt.section_plan(4, 1)])
         self.assertEqual(fmt.attention_kv_bytes(1000, 1), 10560 * 1000)
         self.assertEqual(fmt.seal_aux_bytes(), 786448)
         seal = fmt.section_plan(4, 5)

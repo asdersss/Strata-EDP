@@ -248,9 +248,15 @@ class World:
             # catalog's "no pictures on an Intel Arc on Linux" (T14). Their `sys` answers the machine's platform; everything else is the real sys.
             from strata_control import childenv
             from strata_cli.launch import catalog as launch_catalog
+            from strata_cli.launch import runner as launch_runner
             as_machine = _SysAs({"windows": "win32", "linux": "linux", "macos": "darwin"}[m.os])
             st.enter_context(mock.patch.object(childenv, "sys", as_machine))
             st.enter_context(mock.patch.object(launch_catalog, "sys", as_machine))
+            # setup_args reads WINDOWS (os.name at import) when it adds --backend sycl. A Linux or Mac machine class
+            # run on a Windows host must see that flag the way the golden, recorded on Linux, records it. A Windows
+            # machine class keeps the host value: those goldens already match a Windows host.
+            if m.os != "windows":
+                st.enter_context(mock.patch.object(launch_runner, "WINDOWS", False))
             yield self
         os.environ.clear()
         os.environ.update(saved_env)

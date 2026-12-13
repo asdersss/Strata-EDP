@@ -77,6 +77,31 @@ int main() {
     check(edp_prefill_schedule({}, 4, none, err) && none.empty(), "nothing to read");
     check(!edp_prefill_schedule({{0, 0, 4}}, 0, none, err), "chunk 0 is refused");
 
+    // A 128-token prompt beside a 4096-token prompt must not share forward_segments.
+    // Two prompts of equal length, with equal slices that all finish or all continue, still may.
+    const std::vector<EdpPrefillCursor> mixed = {{0, 0, 4096}, {1, 0, 128}};
+    const std::vector<EdpPrefillCursor> alike = {{0, 0, 4096}, {1, 0, 4096}};
+    check(!edp_prefill_same_length(mixed), "128 and 4096 are not the same length");
+    check(edp_prefill_same_length(alike), "two 4096-token prompts are the same length");
+    check(edp_prefill_same_length({}), "an empty batch has nothing to split");
+    check(!edp_prefill_joint_pass({}), "no slices is not a joint pass");
+    check(!edp_prefill_joint_pass({{0, 0, 128, 1}}), "one slice is the single-prompt forward");
+    for (int chunk : {256, 512, 1024, 2048, 4096}) {
+        std::vector<std::vector<EdpPrefillSlice>> passes;
+        check(edp_prefill_schedule(mixed, chunk, passes, err), "mixed schedule");
+        check(!passes.empty() && !edp_prefill_joint_pass(passes[0]), "the first mixed pass is not joint");
+        bool any_joint = false;
+        for (const auto& pass : passes) any_joint = any_joint || edp_prefill_joint_pass(pass);
+        check(!any_joint, "a mixed-length batch has no joint pass");
+        check(edp_prefill_schedule(alike, chunk, passes, err), "equal schedule");
+        check(!passes.empty(), "equal prompts produce a pass");
+        for (const auto& pass : passes) check(edp_prefill_joint_pass(pass), "equal lengths stay joint");
+    }
+    // Three equal prompts can still split a chunk into different slice lengths. That pass is not joint.
+    std::vector<std::vector<EdpPrefillSlice>> uneven;
+    check(edp_prefill_schedule({{0, 0, 10}, {1, 0, 10}, {2, 0, 10}}, 8, uneven, err), "three equal prompts");
+    check(!uneven.empty() && !edp_prefill_joint_pass(uneven[0]), "uneven slices are not joint");
+
     if (g_fail) {
         std::fprintf(stderr, "q4_edp_prefill_batch_test: %d failure(s)\n", g_fail);
         return 1;

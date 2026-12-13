@@ -11,8 +11,8 @@
 // stay on that prompt's slot. Each prompt's dense projections run on that prompt's own rows, including when this
 // step gave two prompts the same number of rows but their own lengths differ. The grouped expert tile uses the
 // length that prompt would be read at alone in this chunk, not the sum of the step. A shorter prompt is kept whole
-// in the step when that still leaves every other prompt
-// at least one row. A long prompt continues in a later pass from the KV already written. Each prompt lives in
+// in the step when a longer prompt can spare the rows and still keep at least one. Prompts of the same length keep
+// the fair share. A long prompt continues in a later pass from the KV already written. Each prompt lives in
 // its own slot. When its last token has been read,
 // that slot is sampled and exported as its own EDP1 snapshot, pushed to that GEN's port. Decode is unchanged:
 // one snapshot, one sequence.

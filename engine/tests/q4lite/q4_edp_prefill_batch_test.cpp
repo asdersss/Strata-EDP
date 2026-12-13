@@ -168,6 +168,46 @@ int main() {
         check(plan_edp_prefill_pass(alike, 2048, ab), "two long prompts");
         check(ab.size() == 2 && ab[0].n == 1024 && ab[1].n == 1024 && ab[0].want == 0 && ab[1].want == 0, "equal long prompts are not reshaped");
     }
+    // Three equal 4096-token prompts at chunk 1024. The fair share is 341, 341 and 342, and every pass stays
+    // that way. Donation used to see a one-token remainder gap and move 341 rows, so one prompt finished in a
+    // 682-token slice and another was left with one token. Two copies stay 512 and 512.
+    {
+        const std::vector<EdpPrefillCursor> copies = {{0, 0, 4096}, {1, 0, 4096}, {2, 0, 4096}};
+        std::vector<std::vector<EdpPrefillSlice>> passes;
+        check(edp_prefill_schedule(copies, 1024, passes, err), "three 4096-token prompts");
+        check(!passes.empty() && passes[0].size() == 3, "three equal prompts share the first pass");
+        if (!passes.empty() && passes[0].size() == 3) {
+            check(passes[0][0].slot == 0 && passes[0][0].n == 341 && passes[0][0].begin == 0, "first of three takes 341");
+            check(passes[0][1].slot == 1 && passes[0][1].n == 341 && passes[0][1].begin == 0, "second of three takes 341");
+            check(passes[0][2].slot == 2 && passes[0][2].n == 342 && passes[0][2].begin == 0, "third of three takes 342");
+        }
+        for (const auto& pass : passes) {
+            check(pass.size() == 3, "three equal prompts stay in one pass");
+            int sum = 0;
+            for (const EdpPrefillSlice& slice : pass) {
+                sum += slice.n;
+                check(slice.n == 341 || slice.n == 342, "an equal 4096-token slice stays 341 or 342");
+                check(slice.n < 512, "an equal 4096-token slice stays under the FP8 row count");
+            }
+            check(sum == 1024, "three equal prompts fill the chunk");
+        }
+        expect_cover(copies, 1024, "three copies of a 4096-token prompt");
+        std::vector<EdpPrefillSlice> two;
+        check(plan_edp_prefill_pass({{0, 0, 4096}, {1, 0, 4096}}, 1024, two), "two copies of a long prompt");
+        check(two.size() == 2 && two[0].n == 512 && two[1].n == 512 && two[0].want == 0 && two[1].want == 0, "two copies are not reshaped");
+        // The pass that used to donate. Remainders are 683, 683 and 682, all of the same full length.
+        std::vector<EdpPrefillSlice> late;
+        const std::vector<EdpPrefillCursor> mid = {{0, 3413, 4096}, {1, 3413, 4096}, {2, 3414, 4096}};
+        check(plan_edp_prefill_pass(mid, 1024, late), "late pass of three equal prompts");
+        check(late.size() == 3, "the late pass is still joint");
+        int late_sum = 0;
+        for (const EdpPrefillSlice& slice : late) {
+            late_sum += slice.n;
+            check(slice.n == 341 || slice.n == 342, "the late pass does not donate between equal lengths");
+            check(slice.want == 0, "the late pass does not finish a prompt early");
+        }
+        check(late_sum == 1024, "the late pass still fills the chunk");
+    }
     // The expert tile of one prompt, not of the packed step. 256 experts, top-8: pairs = tokens * 8.
     check(edp_expert_tile(512 * 8, 256, false) == 32 && edp_expert_tile(512 * 8, 256, true) == 32, "512 tokens is a 32-wide tile");
     check(edp_expert_tile(128 * 8, 256, false) == 16 && edp_expert_tile(128 * 8, 256, true) == 16, "128 tokens is a 16-wide tile");

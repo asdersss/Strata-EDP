@@ -145,11 +145,22 @@ int main() {
         check(!passes.empty() && passes[0].size() == 3, "the short chunk is still one joint pass");
     }
     // D beside C, and D beside A. Both stay joint. D is not cut when the chunk can hold 512.
-    for (const std::vector<EdpPrefillCursor>& pair : {std::vector<EdpPrefillCursor>{{0, 0, 512}, {1, 0, 128}}, std::vector<EdpPrefillCursor>{{0, 0, 512}, {1, 0, 4096}}}) {
+    {
         std::vector<std::vector<EdpPrefillSlice>> passes;
-        check(edp_prefill_schedule(pair, 1024, passes, err), "512 beside another length");
+        check(edp_prefill_schedule({{0, 0, 512}, {1, 0, 128}}, 1024, passes, err), "512 beside 128");
         const EdpPrefillSlice* d = !passes.empty() ? slice_of(passes[0], 0) : nullptr;
-        check(!passes.empty() && passes[0].size() == 2 && d && d->n == 512 && d->want == 1, "512 finishes beside the other prompt");
+        const EdpPrefillSlice* c = !passes.empty() ? slice_of(passes[0], 1) : nullptr;
+        check(!passes.empty() && passes[0].size() == 2 && d && d->n == 512 && d->want == 1 && c && c->n == 128, "512 and 128 have different row counts");
+    }
+    {
+        // Chunk 1024 gives both prompts 512 rows. The 512-token prompt is a whole forward. The 4096-token prompt's
+        // own first forward is 1024. The packed step is 1024 rows, which is not the short prompt's length.
+        std::vector<std::vector<EdpPrefillSlice>> passes;
+        check(edp_prefill_schedule({{0, 0, 512}, {1, 0, 4096}}, 1024, passes, err), "512 beside 4096");
+        const EdpPrefillSlice* d = !passes.empty() ? slice_of(passes[0], 0) : nullptr;
+        const EdpPrefillSlice* a = !passes.empty() ? slice_of(passes[0], 1) : nullptr;
+        check(d && a && d->n == 512 && a->n == 512 && d->want == 1 && a->want == 0, "512 beside 4096 shares an equal row count");
+        check(edp_prefill_solo_plan(0, 512, 1024) == 512 && edp_prefill_solo_plan(0, 4096, 1024) == 1024, "those equal rows have different solo plans");
     }
     // Two 4096-token prompts still share the chunk. Neither can finish by taking the other's rows.
     {

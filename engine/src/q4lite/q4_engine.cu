@@ -1059,9 +1059,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     }
     // Requests of different lengths share this forward. The flat row stays packed for attention, GDN, KV, PLE
     // and the indexer, which already take one segment at a time. The dense projections pick their kernel from
-    // the scheduled row count (the N>=512 FP8 plan, the K split, the cuBLAS plan) when those counts differ.
-    // The grouped expert tile follows each prompt's solo chunk length (plan_n), not the packed sum: a 512-token
-    // prompt is a 32-wide tile, and the sum of the step is a 64-wide tile.
+    // each request's scheduled row count (the N>=512 FP8 plan, the K split, the cuBLAS plan). That includes a
+    // 512-token prompt given the same number of rows as the first slice of a longer prompt: the packed count is
+    // not the 512-token plan. The grouped expert tile follows each prompt's solo chunk length (plan_n).
     std::vector<gpu::SegSpan> seg_spans;
     struct SegSpanGuard {
         bool on = false;
@@ -1328,8 +1328,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 bw::device_profile(opt.device).has_tc_sm80 &&
                 c.hc == 4 && D == 2048 && c.hc_rank == 256 &&
                 has_data(hw.down) && hw.down.code == 8 && has_data(hw.up) && hw.up.code == 8 && (!has_data(hw.inject) || hw.inject.code == 8)) {
-                // The cuBLAS plan is keyed by the row count. A short request inside a long packed step would
-                // take the long plan. Each request uses the plan of its own scheduled length (the same gate, N >= 64).
+                // The cuBLAS plan is keyed by the row count. A 512-token prompt given the same number of rows as a
+                // longer prompt would otherwise take the packed plan. Each request uses its own scheduled length
+                // (the same gate, N >= 64).
                 auto fast_hc_rows = [&](int row0, int n) -> bool {
                     if (n < 64) return false;
                     const size_t r = static_cast<size_t>(row0);

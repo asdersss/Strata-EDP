@@ -1924,8 +1924,8 @@ __global__ void k_sum_z(const float* __restrict__ part, int nz, size_t zstride, 
 
 bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
     bool ran = false;
-    // A packed step whose requests have different lengths must not pick the tile, the K split or the N>=512 FP8
-    // plan from the sum. Each request's rows use the plan a forward of that many tokens would use.
+    // A packed step must not pick the tile, the K split or the N>=512 FP8 plan from the sum. Each request's rows
+    // use the plan a forward of that many tokens would use, even when two requests were given the same row count.
     const bool split_ok = seg_span_run_mixed(N, [&](int row0, int n) {
         return dense_gemm(W, code, rows, K, qp, ep, x + static_cast<size_t>(row0) * K, n,
                           out + static_cast<size_t>(row0) * out_stride, out_stride, s);
@@ -2429,12 +2429,6 @@ void seg_span_pause(bool on) {
 }
 const SegSpan* seg_span_ptr() { return g_seg_spans; }
 int seg_span_count() { return g_seg_nspan; }
-bool seg_span_mixed_lengths() {
-    if (g_seg_pause != 0 || g_seg_spans == nullptr || g_seg_nspan < 2) return false;
-    const int n0 = g_seg_spans[0].n;
-    for (int i = 1; i < g_seg_nspan; ++i) if (g_seg_spans[i].n != n0) return true;
-    return false;
-}
 
 bool dense_gemm_gdn_in_fused(const uint8_t* w_qkv, int code_qkv, int rows_qkv,
                              const uint8_t* w_z,   int code_z,   int rows_z,

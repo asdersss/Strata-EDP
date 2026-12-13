@@ -16,6 +16,7 @@
 #include "q4_kv_elastic.hpp"
 #include "q4_verify_bw.hpp"
 #include "strata/q4lite/q4_edp_format.hpp"
+#include "strata/q4lite/q4_edp_prefill_batch.hpp"
 
 #include "ling32_kernels.hpp"
 
@@ -613,13 +614,41 @@ public:
         if (N < 1 || N > maxn_) { err = "gdn_seg: N out of range"; return false; }
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
-        gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
         const bool reuse_s = use_halo_ && N >= 16 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
-        if (!(reuse_s && gpu::dense_gemm_reuse(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, xr, N, pj_z_, c.val_dim(), s)))
-            gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
-        if (W.a_bf16 && W.b_bf16) gpu::gemv_bf16_pair(W.a_bf16, W.b_bf16, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
-        else if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
-        else { L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s); }
+        // Different scheduled lengths: project each request the way gdn() projects a forward of that many tokens
+        // (the fused input GEMM when it applies). One packed GEMM would pick its tile from the sum of the lengths.
+        // gdn_run below groups tokens from the first row of this call (T64 = N/64*64). A long prompt's slice has
+        // to start on a multiple of 64, or this call groups different tokens than a solo chunk.
+        auto project_gdn = [&](const float* xp, const float* xrp, int n, float* qkv, float* z, float* a, float* b) {
+            const bool reuse_n = use_halo_ && n >= 16 && gpu::g_dense_tc_min_n > 0 && n >= gpu::g_dense_tc_min_n;
+            bool fused = false;
+            if (!verify_mode_ && n >= 32 && arch::gdn_fuse_in_on(device_)) {
+                fused = gpu::dense_gemm_gdn_in_fused(
+                    W.qkv.p, W.qkv.code, W.qkv.rows, W.z.p, W.z.code, W.z.rows,
+                    W.a, W.b, gs_.hv, D_, xrp, xp, n, qkv, z, a, b,
+                    arch::gdn_fuse_in_exact(), s);
+            }
+            if (fused) return;
+            gemv_dense(W.qkv, xrp, n, qkv, c.conv_dim(), s);
+            if (!(reuse_n && gpu::dense_gemm_reuse(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, xrp, n, z, c.val_dim(), s)))
+                gemv_dense(W.z, xrp, n, z, c.val_dim(), s);
+            if (W.a_bf16 && W.b_bf16) gpu::gemv_bf16_pair(W.a_bf16, W.b_bf16, gs_.hv, D_, xp, n, a, b, s);
+            else if (n <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, xp, n, a, b, s);
+            else { L::gemv_f32(W.a, gs_.hv, D_, xp, n, a, s); L::gemv_f32(W.b, gs_.hv, D_, xp, n, b, s); }
+        };
+        if (gpu::seg_span_active(N)) {
+            for (int j = 0; j < nseg; ++j) {
+                const size_t r = static_cast<size_t>(row0[j]);
+                project_gdn(x + r * D_, xr + r * D_, nn[j], pj_qkv_ + r * c.conv_dim(), pj_z_ + r * c.val_dim(), pj_a_ + r * gs_.hv, pj_b_ + r * gs_.hv);
+            }
+        } else {
+            gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
+            if (!(reuse_s && gpu::dense_gemm_reuse(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, xr, N, pj_z_, c.val_dim(), s)))
+                gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
+            if (W.a_bf16 && W.b_bf16) gpu::gemv_bf16_pair(W.a_bf16, W.b_bf16, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
+            else if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
+            else { L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s); }
+        }
         for (int j = 0; j < nseg; ++j) {
             const int sl = il + slots_of[j] * nl_ * T_;
             G& g = gdn_[sl];
@@ -1081,12 +1110,15 @@ public:
     // Device spans for an EDP hand-off of the current slot. Order is the blob order: every layer, GDN state then history,
     // or attention KV pools (attn_kv_pool_specs order), the SealKV aux when --kv is seal4 or seal2, then the indexer
     // tail, dead key, pooled prefix and block position, then the Strix Halo fast-indexer cache when those pointers exist.
-    // BF16 GDN state is the Strix Halo fast form with two or more slots, which the slot check below refuses. Paged KV
-    // (a non-identity page table) is refused: a dense prefix of the pools would not be the resident cache.
+    // BF16 GDN state is the Strix Halo fast form with two or more slots. That form is not in the blob, so a batched
+    // prefill on that path is refused. Paged KV (a non-identity page table) is refused: a dense prefix of the pools
+    // would not be the resident cache. With several slots the bytes are the current slot's (edp_mixer_index), one
+    // sequence, the same section order as a worker that has only slot 0.
     bool edp_spans(int pos, std::vector<EdpSpan>& out, uint32_t& gdn_s, uint32_t& gdn_hist, std::string& err) override {
         out.clear();
         if (!m_) { err = "edp: mixers are not initialised"; return false; }
-        if (T_ != 1 || S_ != 1) { err = "edp: Loop and parallel slots are not part of this hand-off"; return false; }
+        if (T_ != 1) { err = "edp: the Loop is not part of this hand-off"; return false; }
+        if (use_gdn_bf16_) { err = "edp: the Strix Halo bf16 GDN state is not part of this hand-off"; return false; }
         if (use_radix_) { err = "edp: paged KV is not part of this hand-off"; return false; }
         if (pos < 0 || pos > max_ctx_) { err = "edp: position " + std::to_string(pos) + " is outside 0.." + std::to_string(max_ctx_); return false; }
         const bool gdn_bf16 = use_gdn_bf16_;
@@ -1103,15 +1135,16 @@ public:
         const size_t seal_aux = seal ? sealkv_aux_bytes(as_.nkv, as_.hd) : 0;
         for (int il = 0; il < nl_; ++il) {
             if (il < layer_lo_ || il >= layer_hi_) continue;
+            const int sl = edp_mixer_index(slot_, il, nl_);
             if (!c.is_full[static_cast<size_t>(il)]) {
-                G& g = gdn_[static_cast<size_t>(il)];
+                G& g = gdn_[static_cast<size_t>(sl)];
                 void* s_ptr = gdn_bf16 ? static_cast<void*>(g.st.S_bf16) : static_cast<void*>(g.st.S);
                 if (!s_ptr || !g.st.hist) { err = "edp: GDN state is missing at layer " + std::to_string(il); return false; }
                 out.push_back(EdpSpan{kEdpGdnS, static_cast<int16_t>(il), 0, s_ptr, s_bytes});
                 out.push_back(EdpSpan{kEdpGdnHist, static_cast<int16_t>(il), 0, g.st.hist, h_bytes});
                 continue;
             }
-            A& a = attn_[static_cast<size_t>(il)];
+            A& a = attn_[static_cast<size_t>(sl)];
             if (a.st.paged) { err = "edp: paged KV is not part of this hand-off"; return false; }
             if (!attn_state_present(a.st)) { err = "edp: attention state is missing at layer " + std::to_string(il); return false; }
             void* pools[4] = {};

@@ -1,7 +1,8 @@
 """A GPU-free stand-in for `strata-q4-lite --serve --edp-role`.
 
 Tests spawn one process per worker. It speaks the same lines and the same localhost
-hand-off as the engine. It does not load a model.
+hand-off as the engine. It does not load a model. A prefill stand-in also accepts
+`EBATCH n` followed by n GEN lines, and pushes one snapshot per prompt.
 
   python serve/edp_fake_worker.py prefill LOG [SENTINEL]
   python serve/edp_fake_worker.py decode LOG
@@ -25,6 +26,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from serve import edp_format as fmt
 from serve import edp_wire as wire
+
+
+def _ids_of(line: str) -> list[int]:
+    return [int(x) for x in line.split()[-1].split(",")]
+
+
+def _emit_prefill(line: str, framed: bool, slot: int) -> None:
+    parts = line.split()
+    ids = _ids_of(line)
+    push = next(p.split("=", 1)[1] for p in parts if p.startswith("edp_push="))
+    host, port_s = push.rsplit(":", 1)
+    token = 1000 + (sum(ids) % 50)
+    blob = _blob(ids, token)
+    wire.push_blob(host, int(port_s), blob, 5)
+    if framed:
+        sys.stdout.write(f"EITEM {slot}\n")
+    sys.stdout.write(f"T {token}\n")
+    sys.stdout.write(f"EDP_KV {len(blob)} {len(ids)} {token}\n")
+    sys.stdout.write(f"DONE 1 {len(ids)} 1.0 0.0 length 0 0 0 0 0\n")
+    sys.stdout.flush()
 
 
 def _blob(ids: list[int], token: int) -> bytes:
@@ -61,21 +82,26 @@ def main() -> int:
             return 0
         if not line:
             continue
-        if role == "prefill" and line.startswith("GEN "):
+        if role == "prefill" and line.startswith("EBATCH "):
+            n = int(line.split()[1])
+            gens = []
+            for _ in range(n):
+                nxt = sys.stdin.readline()
+                if not nxt:
+                    return 0
+                gens.append(nxt.rstrip("\r\n"))
             if sentinel and os.path.exists(sentinel):
                 os.remove(sentinel)
                 return 3
-            parts = line.split()
-            ids = [int(x) for x in parts[-1].split(",")]
-            push = next(p.split("=", 1)[1] for p in parts if p.startswith("edp_push="))
-            host, port_s = push.rsplit(":", 1)
-            token = 1000 + (sum(ids) % 50)
-            blob = _blob(ids, token)
-            wire.push_blob(host, int(port_s), blob, 5)
-            sys.stdout.write(f"T {token}\n")
-            sys.stdout.write(f"EDP_KV {len(blob)} {len(ids)} {token}\n")
-            sys.stdout.write(f"DONE 1 {len(ids)} 1.0 0.0 length 0 0 0 0 0\n")
+            for index, gen in enumerate(gens):
+                _emit_prefill(gen, n > 1, index)
+            sys.stdout.write(f"EBATCH_DONE {n}\n")
             sys.stdout.flush()
+        elif role == "prefill" and line.startswith("GEN "):
+            if sentinel and os.path.exists(sentinel):
+                os.remove(sentinel)
+                return 3
+            _emit_prefill(line, False, 0)
         elif role == "decode" and line.startswith("EDP_PULL "):
             _verb, host, port_s = line.split()
             blob = wire.pull_blob(host, int(port_s), 5)

@@ -20,6 +20,8 @@
 #include "q4_bw.hpp"
 #include "q4_dflash2_bw.hpp"
 #include "q4_serve.hpp"
+#include "q4_serve_edp_batch.hpp"
+#include "q4_gdn.hpp"
 #include "q4_tier.hpp"
 #include "q4_mtp.hpp"
 #include "q4_vision.hpp"
@@ -100,6 +102,7 @@ struct Opts {
     // --serve (q4_serve.hpp) and the flags of features that are not built yet (accepted, ignored, noted on stderr)
     bool serve = false;
     int edp_role = 0;            // --edp-role off|prefill|decode (0 / 1 / 2). Off leaves the single-engine path unchanged.
+    int edp_prefill_batch = 1;   // --edp-prefill-batch N: one prefill worker reads up to N prompts together. 1 (the default) is one prompt at a time.
     std::string eos_csv, bench_win;
     int reps = 20;
     std::vector<std::string> ignored;   // "--flag [value]" words that were accepted and ignored
@@ -178,6 +181,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
             else if (v == "decode") o.edp_role = 2;
             else { std::fprintf(stderr, "--edp-role must be off, prefill or decode\n"); return false; }
         }
+        else if (a == "--edp-prefill-batch") o.edp_prefill_batch = std::atoi(next());   // prompts one prefill worker reads together. 1 = today's one prompt.
         else if (a == "--chunk") { o.max_tokens = std::atoi(next()); o.chunk_set = true; }
         else if (a == "--max-context") o.max_ctx = std::atoi(next());
         else if (a == "--gpu") o.device = std::atoi(next());
@@ -333,6 +337,41 @@ int main(int argc, char** argv) {
 #endif
     Opts o;
     if (!parse_args(argc, argv, o)) return 2;
+    if (o.edp_prefill_batch < 1 || o.edp_prefill_batch > 16) {
+        std::fprintf(stderr, "q4-lite: --edp-prefill-batch must be 1 to 16 (1 reads one prompt at a time, which is the default)\n");
+        return 2;
+    }
+    if (o.edp_prefill_batch > 1) {
+        if (!o.serve || o.edp_role != 1) {
+            std::fprintf(stderr, "q4-lite: --edp-prefill-batch belongs on --serve --edp-role prefill\n");
+            return 2;
+        }
+        if (o.parallel > 1) {
+            std::fprintf(stderr, "q4-lite: --edp-prefill-batch is the prefill opt-in. Do not combine it with --parallel\n");
+            return 2;
+        }
+        if (o.split.on) {
+            std::fprintf(stderr, "q4-lite: --edp-prefill-batch does not run with --layer-split (that flag still reads one prompt across two cards)\n");
+            return 2;
+        }
+        if (!o.mtp.empty() || !o.dflash2.empty()) {
+            std::fprintf(stderr, "q4-lite: --edp-prefill-batch does not run with --mtp or --dflash2. The drafter holds one sequence. Leave the drafter off, or leave --edp-prefill-batch off to prefill one prompt at a time with the drafter.\n");
+            return 2;
+        }
+        if (!o.loop_file.empty() || o.loop_passes >= 2) {
+            std::fprintf(stderr, "q4-lite: --edp-prefill-batch does not run with the Loop file\n");
+            return 2;
+        }
+        if (o.edp_prefill_batch > o.max_tokens) {
+            std::fprintf(stderr, "q4-lite: --edp-prefill-batch %d is larger than the prefill chunk %d. Raise --chunk to at least %d. The mixer keeps one slot per prompt only when the chunk is at least that many rows.\n",
+                         o.edp_prefill_batch, o.max_tokens, o.edp_prefill_batch);
+            return 2;
+        }
+        if (gdn_bf16_enabled()) {
+            std::fprintf(stderr, "q4-lite: --edp-prefill-batch does not run with the Strix Halo bf16 GDN state (that form is not in the hand-off)\n");
+            return 2;
+        }
+    }
     if (o.qsa_lsa) strata::kernels::qsa_ward_lsa_set(true);
     if (o.rdna23_selftest || (gpu::rdna23_master_enabled() && std::getenv("STRATA_RDNA23_SELFTEST") && std::getenv("STRATA_RDNA23_SELFTEST")[0] == '1')) {   // the variable only with STRATA_RDNA23=1 (a server with it set must not exit)
         std::string rep;
@@ -673,6 +712,7 @@ int main(int argc, char** argv) {
     else if (!o.jobs.empty() && !o.capture && bw::enabled(o.device)) eo.logits_rows = std::min(o.max_tokens, 256);   // teacher-forced jobs use <= 160 rows; cap logits buffer so 2048/4096 chunks don't waste 2-4 GiB VRAM
     // --parallel N: batch slots (one per concurrent sequence); the Loop runs with one slot.  The logits buffer holds one row per slot for a batched decode step.
     int slots_asked = std::max(1, std::min(o.parallel, o.max_tokens));
+    if (o.edp_prefill_batch > 1) slots_asked = o.edp_prefill_batch;   // one slot per prompt in the joint prefill; --parallel stays 1
     if (!o.loop_file.empty() || o.loop_passes >= 2) { if (slots_asked > 1) std::fprintf(stderr, "q4lite: --parallel %d: the Loop runs with one slot\n", slots_asked); slots_asked = 1; }
     eo.slots = slots_asked;
     if (slots_asked > 1 && eo.logits_rows < slots_asked) eo.logits_rows = std::max(16, slots_asked);
@@ -1062,7 +1102,16 @@ int main(int argc, char** argv) {
         if (o.edp_role != 0) {
             int nfull = 0;
             for (uint8_t bit : model.cfg.is_full) nfull += bit ? 1 : 0;
-            if (sc.slots > 1) { std::fprintf(stderr, "q4-lite: EDP does not run with --parallel (one sequence per worker in this version)\n"); return 1; }
+            if (o.edp_prefill_batch > 1) {
+                if (o.edp_role != 1 || sc.slots < o.edp_prefill_batch) {
+                    std::fprintf(stderr, "q4-lite: --edp-prefill-batch %d needs %d prefill slots (the engine has %d)\n", o.edp_prefill_batch, o.edp_prefill_batch, sc.slots);
+                    return 1;
+                }
+                sc.edp_prefill_batch = o.edp_prefill_batch;
+            } else if (sc.slots > 1) {
+                std::fprintf(stderr, "q4-lite: EDP does not run with --parallel (one sequence per worker; --edp-prefill-batch N reads several prompts on one prefill worker)\n");
+                return 1;
+            }
             if (eo.loop_passes >= 2) { std::fprintf(stderr, "q4-lite: EDP does not run with the Loop file\n"); return 1; }
             if (model.cfg.n_layers != 40 || nfull != 10 || model.cfg.n_kv != 2 || model.cfg.head_dim != 256) {
                 std::fprintf(stderr, "q4-lite: EDP in this version is Qwen4-35B-A3B only (40 layers, 10 full-attention, 2 KV heads, head dim 256)\n");
@@ -1071,12 +1120,15 @@ int main(int argc, char** argv) {
             sc.edp_role = o.edp_role;
             sc.extra_info += o.edp_role == 1 ? " edp=prefill" : " edp=decode";
             std::fprintf(stderr, "q4-lite: EDP %s worker for Qwen4-35B-A3B (localhost TCP hand-off; omit --edp-role for the normal single engine)\n", o.edp_role == 1 ? "prefill" : "decode");
+            if (o.edp_prefill_batch > 1)
+                std::fprintf(stderr, "q4-lite: EDP prefill batch %d (up to %d prompts in one forward; each prompt still gets its own snapshot; one prompt uses the same forward as before)\n", o.edp_prefill_batch, o.edp_prefill_batch);
             if (use_df2) std::fprintf(stderr, "q4-lite: EDP also carries DFlash2 (both workers need the same pack; if --mtp is set as well, DFlash2 is the drafter that runs)\n");
             else if (use_mtp) std::fprintf(stderr, "q4-lite: EDP also carries MTP (both workers need the same MTP file, --kv and --spec)\n");
         }
         // After an "ERR ..." line the serve loop returns 1, but the reader thread of LineInput is still blocked in getline(std::cin) on the Control's open pipe and holds the stdin lock; the libc exit() that
         // follows a return from main takes that lock and never returns (glibc: the process sits in futex_wait for ever, GPU idle, no exit code).  Leave at once instead; the OS frees the card.
-        const int serve_rc = sc.slots > 1 ? q4_serve_batch(eng, sc) : q4_serve(eng, sc);   // --parallel N: continuous batching (q4_serve_batch.hpp)
+        const int serve_rc = o.edp_prefill_batch > 1 ? q4_serve_edp_batch(eng, sc)
+                             : sc.slots > 1 ? q4_serve_batch(eng, sc) : q4_serve(eng, sc);   // --parallel N: continuous batching; --edp-prefill-batch N: joint EDP prefill only
         if (serve_rc != 0) {
             std::fflush(stdout);
             std::fflush(stderr);

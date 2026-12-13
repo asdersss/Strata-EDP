@@ -6,7 +6,8 @@ and returns the answer ids.
 
 Repeat `--prefill-cmd` and `--decode-cmd` for a pool (five prefill commands and three decode
 commands is 5P3D). One of each is the original pair. A prefill worker is free again once it has
-pushed, so the next prompt can be read while another answer is still being written.
+pushed. The snapshot stays with the request, which checks it and then waits for a decode worker,
+so the next prompt can be read during that check and while another answer is still being written.
 
 The workers are `strata-q4-lite --serve --edp-role prefill|decode`. This process does not load
 the model. Each worker is one sequence unless the prefill command sets `--edp-prefill-batch N`
@@ -49,7 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from strata_control.childenv import quiet_crash_env
 
-from serve.edp_format import KV_ID, EdpError, unpack
+from serve.edp_format import KV_ID, EdpError, snapshot_info
 from serve.edp_wire import accept_blob, listen_localhost, send_blob
 
 
@@ -221,11 +222,12 @@ def _emit_token(line: str, on_token) -> None:
     on_token(_numbers(line, 1)[0])
 
 
-def prefill_phase(prefill: LineEngine, token_ids: list[int], max_new: int, sampling: dict, eos: set[int],
-                  timeout: float, kv_format: int | None = None, on_token=None) -> dict:
-    """Read one prompt on this prefill worker. The blob stays with the caller, not with the worker.
+def _receive_prefill(prefill: LineEngine, token_ids: list[int], max_new: int, sampling: dict,
+                     timeout: float, on_token=None) -> dict:
+    """Read one prompt and keep its snapshot. Does not check the CRC.
 
-    `on_token` is called when the worker prints `T`, which is before the snapshot push on the single-prompt path.
+    The pool checks the snapshot after this worker is free, so the next prompt can start while the
+    bytes are checked. `on_token` runs when the worker prints `T`, before the push on this path.
     """
     if max_new < 1:
         raise RouterError("max_new must be at least 1")
@@ -257,7 +259,17 @@ def prefill_phase(prefill: LineEngine, token_ids: list[int], max_new: int, sampl
         raise RouterError("the hand-off did not arrive")
     if caught:
         raise RouterError(str(caught[0]))
-    return _finish_prefill(plines, box.get("blob"), token_ids, max_new, eos, kv_format)
+    return {"plines": plines, "blob": box.get("blob")}
+
+
+def prefill_phase(prefill: LineEngine, token_ids: list[int], max_new: int, sampling: dict, eos: set[int],
+                  timeout: float, kv_format: int | None = None, on_token=None) -> dict:
+    """Read one prompt on this prefill worker. The blob stays with the caller, not with the worker.
+
+    `on_token` is called when the worker prints `T`, which is before the snapshot push on the single-prompt path.
+    """
+    raw = _receive_prefill(prefill, token_ids, max_new, sampling, timeout, on_token)
+    return _finish_prefill(raw["plines"], raw["blob"], token_ids, max_new, eos, kv_format)
 
 
 def _finish_prefill(plines: list[str], blob, token_ids: list[int], max_new: int, eos: set[int],
@@ -266,7 +278,7 @@ def _finish_prefill(plines: list[str], blob, token_ids: list[int], max_new: int,
     if blob is None:
         raise RouterError("the prefill worker finished without a hand-off")
     try:
-        info, _sections = unpack(blob)
+        info = snapshot_info(blob)
     except EdpError as exc:
         raise RouterError(str(exc)) from exc
     made = _tokens_of(plines)
@@ -318,8 +330,12 @@ def _batch_item_lines(lines: list[str]) -> tuple[list[list[str]], int | None]:
 
 
 def prefill_batch_phase(prefill: LineEngine, requests: list[tuple[list[int], int, dict]], eos: set[int],
-                        timeout: float, kv_format: int | None = None, on_tokens=None) -> list:
-    """Read several prompts on one prefill worker. One snapshot per prompt. A bad item does not drop the others once the batch has finished."""
+                        timeout: float, kv_format: int | None = None, on_tokens=None, check: bool = True) -> list:
+    """Read several prompts on one prefill worker. One snapshot per prompt. A bad item does not drop the others once the batch has finished.
+
+    `check` false returns `(lines, blob)` or `RouterError` for each prompt, without reading the CRC.
+    The pool checks after the worker is free.
+    """
     n = len(requests)
     if n < 2:
         raise RouterError("an EDP prefill batch needs at least two prompts")
@@ -392,7 +408,11 @@ def prefill_batch_phase(prefill: LineEngine, requests: list[tuple[list[int], int
             if eitem is None or _numbers(eitem, 1)[0] != index:
                 raise RouterError("the prefill worker did not mark this prompt")
             body = [line for line in group if not line.startswith("EITEM ")]
-            out.append(_finish_prefill(body, box.get("blob"), token_ids, max_new, eos, kv_format))
+            blob = box.get("blob")
+            if check:
+                out.append(_finish_prefill(body, blob, token_ids, max_new, eos, kv_format))
+            else:
+                out.append((body, blob))
         except RouterError as exc:
             out.append(exc)
     return out
@@ -1023,6 +1043,8 @@ class _PrefillJob:
         self.claimed = False
         self.pre = None
         self.error = None
+        self.raw = None
+        self.worker_index = None
 
 
 class Router:
@@ -1138,11 +1160,14 @@ class Router:
         # A shared card (release) and a worker that did not opt in stay one prompt, one forward.
         if self.release or self.prefill_pool.max_prefill_batch() <= 1:
             def run(worker: Worker) -> dict:
-                pre = prefill_phase(
-                    worker.engine, ids, max_new, sampling, self.eos, self.timeout, self.kv_format, on_token)
-                pre["prefill_worker"] = worker.index
-                return pre
-            return self._on(self.prefill_pool, run)
+                raw = _receive_prefill(worker.engine, ids, max_new, sampling, self.timeout, on_token)
+                raw["prefill_worker"] = worker.index
+                return raw
+            # Back in the pool before the CRC, so the next prompt can start while this snapshot is checked.
+            raw = self._on(self.prefill_pool, run)
+            pre = _finish_prefill(raw["plines"], raw["blob"], ids, max_new, self.eos, self.kv_format)
+            pre["prefill_worker"] = raw["prefill_worker"]
+            return pre
         return self._prefill_coalesced(ids, max_new, sampling, on_token)
 
     def _clear_batch_sealer(self, token: int) -> None:
@@ -1212,42 +1237,56 @@ class Router:
         except Exception as exc:
             err = exc if isinstance(exc, RouterError) else RouterError(str(exc))
             for item in group:
-                if item.pre is None and item.error is None:
+                if item.pre is None and item.error is None and item.raw is None:
                     item.error = err
             if worker is not None and (_is_down(exc) or _engine_dead(worker.engine)):
                 self._down(self.prefill_pool, worker)
         finally:
             if worker is not None and not worker.retired:
                 self.prefill_pool.release(worker)
+            self._finish_prefill_jobs(group)
             with self._batch_lock:
                 for item in group:
                     if item.pre is None and item.error is None:
                         item.error = RouterError("the prefill batch did not finish")
                 self._batch_cv.notify_all()
 
+    def _finish_prefill_jobs(self, group: list) -> None:
+        """Check snapshots after the prefill worker is back in the pool."""
+        for job in group:
+            if job.raw is None or job.pre is not None or job.error is not None:
+                continue
+            plines, blob = job.raw
+            try:
+                pre = _finish_prefill(plines, blob, job.ids, job.max_new, self.eos, self.kv_format)
+                pre["prefill_worker"] = job.worker_index
+                job.pre = pre
+            except RouterError as exc:
+                job.error = exc
+
     def _run_prefill_group(self, worker: Worker, group: list) -> None:
         try:
             if len(group) == 1:
-                pre = prefill_phase(
+                raw = _receive_prefill(
                     worker.engine, group[0].ids, group[0].max_new, group[0].sampling,
-                    self.eos, self.timeout, self.kv_format, group[0].on_token)
-                pre["prefill_worker"] = worker.index
-                group[0].pre = pre
+                    self.timeout, group[0].on_token)
+                group[0].raw = (raw["plines"], raw["blob"])
+                group[0].worker_index = worker.index
                 return
             results = prefill_batch_phase(
                 worker.engine,
                 [(job.ids, job.max_new, job.sampling) for job in group],
-                self.eos, self.timeout, self.kv_format, [job.on_token for job in group])
+                self.eos, self.timeout, self.kv_format, [job.on_token for job in group], check=False)
             for job, pre in zip(group, results):
                 if isinstance(pre, RouterError):
                     job.error = pre
                 else:
-                    pre["prefill_worker"] = worker.index
-                    job.pre = pre
+                    job.raw = pre
+                    job.worker_index = worker.index
         except Exception as exc:
             err = exc if isinstance(exc, RouterError) else RouterError(str(exc))
             for job in group:
-                if job.pre is None and job.error is None:
+                if job.pre is None and job.error is None and job.raw is None:
                     job.error = err
             if _is_down(exc) or _engine_dead(worker.engine):
                 self._down(self.prefill_pool, worker)
@@ -1318,7 +1357,7 @@ class Router:
         if max_new < 1:
             raise RouterError("max_new must be at least 1")
         sampling = _sampling(body)
-        # The prefill worker is back in the pool before decode starts, so another request can be read.
+        # The prefill worker is back in the pool before the snapshot check and before decode starts.
         pre = self._prefill(ids, max_new, sampling, on_token)
         if pre["early"] is not None:
             result = pre["early"]

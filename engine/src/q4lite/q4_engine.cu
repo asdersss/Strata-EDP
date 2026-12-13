@@ -128,6 +128,55 @@ bool tc_codes_ok(const GpuModel& m, MoeScratch& ms) {
 }
 // Token count whose expert tile this slice uses. A packed step sets it to the solo chunk length of that prompt.
 thread_local int g_moe_plan_tokens = 0;
+
+// Workspace for one request's fast hyper-connection when that request's slice is shorter than its solo chunk.
+// The cuBLAS plan is keyed by the row count, so the chain runs at the solo length and the extra rows are dropped.
+struct FastHcWs {
+    float* h = nullptr;
+    __half* rot = nullptr;
+    float* rstd = nullptr;
+    float* raw = nullptr;
+    float* t = nullptr;
+    __half* trot = nullptr;
+    float* x = nullptr;
+    int cap = 0;
+};
+thread_local FastHcWs g_fast_hc_ws;
+
+bool fast_hc_ensure(int kn, int HD, int D, int hc, int rank) {
+    if (kn < 1 || HD < 1 || D < 1 || hc < 1 || rank < 1) return false;
+    if (g_fast_hc_ws.cap >= kn && g_fast_hc_ws.h != nullptr) return true;
+    auto fre = [](void* p) { if (p) cudaFree(p); };
+    fre(g_fast_hc_ws.h);
+    fre(g_fast_hc_ws.rot);
+    fre(g_fast_hc_ws.rstd);
+    fre(g_fast_hc_ws.raw);
+    fre(g_fast_hc_ws.t);
+    fre(g_fast_hc_ws.trot);
+    fre(g_fast_hc_ws.x);
+    g_fast_hc_ws = {};
+    auto mal = [](void** p, size_t bytes) { return cudaMalloc(p, bytes) == cudaSuccess; };
+    const bool ok = mal(reinterpret_cast<void**>(&g_fast_hc_ws.h), static_cast<size_t>(kn) * HD * sizeof(float)) &&
+                    mal(reinterpret_cast<void**>(&g_fast_hc_ws.rot), static_cast<size_t>(kn) * HD * sizeof(__half)) &&
+                    mal(reinterpret_cast<void**>(&g_fast_hc_ws.rstd), static_cast<size_t>(kn) * hc * sizeof(float)) &&
+                    mal(reinterpret_cast<void**>(&g_fast_hc_ws.raw), static_cast<size_t>(kn) * hc * sizeof(float)) &&
+                    mal(reinterpret_cast<void**>(&g_fast_hc_ws.t), static_cast<size_t>(kn) * rank * sizeof(float)) &&
+                    mal(reinterpret_cast<void**>(&g_fast_hc_ws.trot), static_cast<size_t>(kn) * rank * sizeof(__half)) &&
+                    mal(reinterpret_cast<void**>(&g_fast_hc_ws.x), static_cast<size_t>(kn) * D * sizeof(float));
+    if (!ok) {
+        fre(g_fast_hc_ws.h);
+        fre(g_fast_hc_ws.rot);
+        fre(g_fast_hc_ws.rstd);
+        fre(g_fast_hc_ws.raw);
+        fre(g_fast_hc_ws.t);
+        fre(g_fast_hc_ws.trot);
+        fre(g_fast_hc_ws.x);
+        g_fast_hc_ws = {};
+        return false;
+    }
+    g_fast_hc_ws.cap = kn;
+    return true;
+}
 int moe_slice_plan(int row0, int n) {
     const gpu::SegSpan* sp = gpu::seg_span_ptr();
     const int ns = gpu::seg_span_count();
@@ -1058,10 +1107,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         return false;
     }
     // Requests of different lengths share this forward. The flat row stays packed for attention, GDN, KV, PLE
-    // and the indexer, which already take one segment at a time. The dense projections pick their kernel from
-    // each request's scheduled row count (the N>=512 FP8 plan, the K split, the cuBLAS plan). That includes a
-    // 512-token prompt given the same number of rows as the first slice of a longer prompt: the packed count is
-    // not the 512-token plan. The grouped expert tile follows each prompt's solo chunk length (plan_n).
+    // and the indexer, which already take one segment at a time. Dense and hyper-connection kernels use the
+    // solo chunk length of each prompt at that position. A shorter slice is padded up to that length. A
+    // 512-token prompt given the same number of rows as a slice of a longer prompt keeps the 512-token plan.
+    // The grouped expert tile follows the same solo length (plan_n).
     std::vector<gpu::SegSpan> seg_spans;
     struct SegSpanGuard {
         bool on = false;
@@ -1083,6 +1132,21 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             gpu::seg_span_set(seg_spans.data(), static_cast<int>(seg_spans.size()), N);
             seg_guard.on = true;
         }
+    }
+    // One segment left after the other prompt finished. Spans are not set. The dense and hyper-connection
+    // kernels, and the expert tile, still use the solo chunk that contains this tail.
+    struct SoloPlanGuard {
+        bool on = false;
+        ~SoloPlanGuard() {
+            if (!on) return;
+            g_moe_plan_tokens = 0;
+            gpu::edp_forward_plan_set(0);
+        }
+    } solo_guard;
+    if (I.seg && I.sg_n.size() == 1 && !I.sg_plan.empty() && I.sg_plan[0] > N) {
+        g_moe_plan_tokens = I.sg_plan[0];
+        gpu::edp_forward_plan_set(I.sg_plan[0]);
+        solo_guard.on = true;
     }
     if (I.prev) {
         // A previous call already ran this chunk on the first card while this card ran the chunk before it.
@@ -1328,37 +1392,41 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 bw::device_profile(opt.device).has_tc_sm80 &&
                 c.hc == 4 && D == 2048 && c.hc_rank == 256 &&
                 has_data(hw.down) && hw.down.code == 8 && has_data(hw.up) && hw.up.code == 8 && (!has_data(hw.inject) || hw.inject.code == 8)) {
-                // The cuBLAS plan is keyed by the row count. A 512-token prompt given the same number of rows as a
-                // longer prompt would otherwise take the packed plan. Each request uses its own scheduled length
-                // (the same gate, N >= 64).
-                auto fast_hc_rows = [&](int row0, int n) -> bool {
-                    if (n < 64) return false;
-                    const size_t r = static_cast<size_t>(row0);
-                    float* h = I.h + r * HD;
-                    float* rstd = I.hn + r * c.hc;
-                    __half* rot = reinterpret_cast<__half*>(I.rot) + r * HD;
-                    float* raw = I.raw + r * c.hc;
-                    float* t = I.t + r * c.hc_rank;
-                    __half* trot = reinterpret_cast<__half*>(I.trot) + r * c.hc_rank;
-                    float* x = I.x + r * D;
+                // The cuBLAS plan is keyed by the row count. A slice shorter than the solo chunk runs at that
+                // solo length (zeros in the extra rows, dropped afterwards). The gate stays kn >= 64.
+                auto run_fast_hc = [&](float* h, __half* rot, float* rstd, float* raw, float* t, __half* trot, float* x, int n) -> bool {
                     gpu::hc_prefill_norm_rot_inj_f16(h, hw.norm, hw.inject.qp, hw.inject.ep, hw.inject.p, c.hc, D, c.eps, n, rstd, rot, raw, st);
-                    if (!gpu::bw_dense_gemm_cublaslt_x16(hw.down.p, hw.down.code, hw.down.qp, hw.down.ep, c.hc_rank, HD, rot, n, t, c.hc_rank, opt.device, st))
+                    if (!gpu::bw_dense_gemm_cublaslt_x16(hw.down.p, hw.down.code, hw.down.qp, hw.down.ep, c.hc_rank, static_cast<int>(HD), rot, n, t, c.hc_rank, opt.device, st))
                         return false;
                     gpu::hc_down_act_rot_prefill(t, n, c.hc_rank, c.hc, nullptr, trot, st);
                     gpu::hc_prefill_up_mix_tc_f16(trot, hw.up.qp, hw.up.ep, hw.up.p, h, hw.norm, rstd, c.hc, D, n, x, st);
                     return true;
                 };
+                auto fast_hc_rows = [&](int row0, int n) -> bool {
+                    const int plan = std::max(gpu::seg_span_plan_rows(row0, n), gpu::edp_forward_plan_get());
+                    const int kn = edp_prefill_kernel_rows(n, plan);
+                    if (kn < 64) return false;
+                    const size_t r = static_cast<size_t>(row0);
+                    float* h = I.h + r * HD;
+                    float* raw = I.raw + r * c.hc;
+                    float* x = I.x + r * D;
+                    if (kn == n) {
+                        return run_fast_hc(h, reinterpret_cast<__half*>(I.rot) + r * HD, I.hn + r * c.hc, raw,
+                                           I.t + r * c.hc_rank, reinterpret_cast<__half*>(I.trot) + r * c.hc_rank, x, n);
+                    }
+                    if (!fast_hc_ensure(kn, static_cast<int>(HD), D, c.hc, c.hc_rank)) return false;
+                    if (cudaMemcpyAsync(g_fast_hc_ws.h, h, static_cast<size_t>(n) * HD * sizeof(float), cudaMemcpyDeviceToDevice, st) != cudaSuccess) return false;
+                    if (cudaMemsetAsync(g_fast_hc_ws.h + static_cast<size_t>(n) * HD, 0, static_cast<size_t>(kn - n) * HD * sizeof(float), st) != cudaSuccess) return false;
+                    if (!run_fast_hc(g_fast_hc_ws.h, g_fast_hc_ws.rot, g_fast_hc_ws.rstd, g_fast_hc_ws.raw, g_fast_hc_ws.t, g_fast_hc_ws.trot, g_fast_hc_ws.x, kn)) return false;
+                    if (cudaMemcpyAsync(x, g_fast_hc_ws.x, static_cast<size_t>(n) * static_cast<size_t>(D) * sizeof(float), cudaMemcpyDeviceToDevice, st) != cudaSuccess) return false;
+                    return cudaMemcpyAsync(raw, g_fast_hc_ws.raw, static_cast<size_t>(n) * c.hc * sizeof(float), cudaMemcpyDeviceToDevice, st) == cudaSuccess;
+                };
                 bool ran = false;
                 const bool split_ok = gpu::seg_span_run_mixed(N, fast_hc_rows, ran);
                 if (ran) {
                     if (split_ok) fast_hc_done = true;
-                } else if (N >= 64) {
-                    gpu::hc_prefill_norm_rot_inj_f16(I.h, hw.norm, hw.inject.qp, hw.inject.ep, hw.inject.p, c.hc, D, c.eps, N, I.hn, I.rot, I.raw, st);
-                    if (gpu::bw_dense_gemm_cublaslt_x16(hw.down.p, hw.down.code, hw.down.qp, hw.down.ep, c.hc_rank, HD, I.rot, N, I.t, c.hc_rank, opt.device, st)) {
-                        gpu::hc_down_act_rot_prefill(I.t, N, c.hc_rank, c.hc, nullptr, I.trot, st);
-                        gpu::hc_prefill_up_mix_tc_f16(I.trot, hw.up.qp, hw.up.ep, hw.up.p, I.h, hw.norm, I.hn, c.hc, D, N, I.x, st);
-                        fast_hc_done = true;
-                    }
+                } else if (fast_hc_rows(0, N)) {
+                    fast_hc_done = true;
                 }
             }
 #endif

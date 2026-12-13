@@ -1710,6 +1710,117 @@ __global__ void __launch_bounds__(128) k_s8_rows_tok(const int8_t* __restrict__ 
 }
 }  // namespace
 
+// A slice shorter than the solo chunk is run at that solo length. The extra rows are zeros. Their outputs are
+// dropped. The kernel (the N>=512 plan, the tile, the cuBLAS shape) then matches a forward of that prompt alone
+// at the same position, whichever way the chunk was cut. The inner launch sees tl_pad_depth > 0 and does not pad again.
+namespace {
+struct ByteBuf {
+    void* p = nullptr;
+    size_t cap = 0;
+};
+thread_local int tl_forward_plan = 0;
+thread_local int tl_pad_depth = 0;
+thread_local ByteBuf tl_pad_x;
+thread_local ByteBuf tl_pad_y;
+
+bool pad_grow(ByteBuf& b, size_t nbytes) {
+    if (b.cap >= nbytes) return true;
+    if (b.p) cudaFree(b.p);
+    b.p = nullptr;
+    b.cap = 0;
+    if (nbytes == 0) return true;
+    if (cudaMalloc(&b.p, nbytes) != cudaSuccess) {
+        b.p = nullptr;
+        return false;
+    }
+    b.cap = nbytes;
+    return true;
+}
+
+int slice_kernel_rows(int row0, int n) {
+    int solo = seg_span_plan_rows(row0, n);
+    if (tl_forward_plan > solo) solo = tl_forward_plan;
+    return strata::q4lite::edp_prefill_kernel_rows(n, solo);
+}
+
+template <class T, class F>
+bool solo_pad_launch(const T* x, int n, int k_stride, int kn, float* out, int out_stride, int rows, cudaStream_t s, F&& launch) {
+    auto guarded = [&](const T* xp, int n2, float* yp, int ys) {
+        const int saved = tl_forward_plan;
+        tl_forward_plan = 0;
+        ++tl_pad_depth;
+        const bool ok = launch(xp, n2, yp, ys);
+        --tl_pad_depth;
+        tl_forward_plan = saved;
+        return ok;
+    };
+    if (kn <= n) return guarded(x, n, out, out_stride);
+    if (n < 1 || kn < n || k_stride < 1 || out_stride < 1 || rows < 1 || x == nullptr || out == nullptr) return false;
+    const size_t xbytes = static_cast<size_t>(kn) * static_cast<size_t>(k_stride) * sizeof(T);
+    const size_t ybytes = static_cast<size_t>(kn) * static_cast<size_t>(out_stride) * sizeof(float);
+    if (!pad_grow(tl_pad_x, xbytes) || !pad_grow(tl_pad_y, ybytes)) return false;
+    T* xp = static_cast<T*>(tl_pad_x.p);
+    float* yp = static_cast<float*>(tl_pad_y.p);
+    const size_t row_bytes = static_cast<size_t>(k_stride) * sizeof(T);
+    if (cudaMemcpyAsync(xp, x, static_cast<size_t>(n) * row_bytes, cudaMemcpyDeviceToDevice, s) != cudaSuccess) return false;
+    if (cudaMemsetAsync(xp + n * k_stride, 0, static_cast<size_t>(kn - n) * row_bytes, s) != cudaSuccess) return false;
+    if (!guarded(xp, kn, yp, out_stride)) return false;
+    const int cols = out_stride >= rows ? rows : out_stride;
+    if (out_stride == cols) {
+        return cudaMemcpyAsync(out, yp, static_cast<size_t>(n) * static_cast<size_t>(out_stride) * sizeof(float), cudaMemcpyDeviceToDevice, s) == cudaSuccess;
+    }
+    for (int t = 0; t < n; ++t) {
+        if (cudaMemcpyAsync(out + static_cast<size_t>(t) * out_stride, yp + static_cast<size_t>(t) * out_stride,
+                            static_cast<size_t>(cols) * sizeof(float), cudaMemcpyDeviceToDevice, s) != cudaSuccess)
+            return false;
+    }
+    return true;
+}
+
+struct GdnPad {
+    float* xr = nullptr;
+    float* xf = nullptr;
+    float* q = nullptr;
+    float* z = nullptr;
+    float* a = nullptr;
+    float* b = nullptr;
+    size_t xr_cap = 0, xf_cap = 0, q_cap = 0, z_cap = 0, a_cap = 0, b_cap = 0;
+};
+thread_local GdnPad tl_gdn;
+
+bool gdn_grow(float*& p, size_t& cap, size_t nfloat) {
+    if (cap >= nfloat) return true;
+    if (p) cudaFree(p);
+    p = nullptr;
+    cap = 0;
+    if (nfloat == 0) return true;
+    if (cudaMalloc(reinterpret_cast<void**>(&p), nfloat * sizeof(float)) != cudaSuccess) {
+        p = nullptr;
+        return false;
+    }
+    cap = nfloat;
+    return true;
+}
+}  // namespace
+
+void edp_forward_plan_set(int solo_rows) { tl_forward_plan = solo_rows > 0 ? solo_rows : 0; }
+int edp_forward_plan_get() { return tl_forward_plan; }
+
+void edp_solo_pad_release() {
+    auto fre = [](void* p) { if (p) cudaFree(p); };
+    fre(tl_pad_x.p);
+    fre(tl_pad_y.p);
+    tl_pad_x = {};
+    tl_pad_y = {};
+    fre(tl_gdn.xr);
+    fre(tl_gdn.xf);
+    fre(tl_gdn.q);
+    fre(tl_gdn.z);
+    fre(tl_gdn.a);
+    fre(tl_gdn.b);
+    tl_gdn = {};
+}
+
 #if !defined(STRATA_USE_HIP)
 namespace {
 
@@ -1923,14 +2034,27 @@ __global__ void k_sum_z(const float* __restrict__ part, int nz, size_t zstride, 
 }  // namespace
 
 bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
-    bool ran = false;
-    // A packed step must not pick the tile, the K split or the N>=512 FP8 plan from the sum. Each request's rows
-    // use the plan a forward of that many tokens would use, even when two requests were given the same row count.
-    const bool split_ok = seg_span_run_mixed(N, [&](int row0, int n) {
-        return dense_gemm(W, code, rows, K, qp, ep, x + static_cast<size_t>(row0) * K, n,
-                          out + static_cast<size_t>(row0) * out_stride, out_stride, s);
-    }, ran);
-    if (ran) return split_ok;
+    // A packed step must not pick the tile, the K split or the N>=512 plan from the sum. A slice shorter than
+    // the solo chunk is padded up to that length, so a 171-row or 448-row tail of a 4096-token prompt uses the
+    // same kernel as the 1024-row chunk it sits in. tl_pad_depth skips this on the padded launch.
+    if (tl_pad_depth == 0) {
+        bool ran = false;
+        const bool split_ok = seg_span_run_mixed(N, [&](int row0, int n) {
+            const int kn = slice_kernel_rows(row0, n);
+            return solo_pad_launch<float>(x + static_cast<size_t>(row0) * K, n, K, kn,
+                                          out + static_cast<size_t>(row0) * out_stride, out_stride, rows, s,
+                                          [&](const float* xp, int n2, float* yp, int ys) {
+                                              return dense_gemm(W, code, rows, K, qp, ep, xp, n2, yp, ys, s);
+                                          });
+        }, ran);
+        if (ran) return split_ok;
+        if (tl_forward_plan > N) {
+            const int kn = strata::q4lite::edp_prefill_kernel_rows(N, tl_forward_plan);
+            return solo_pad_launch<float>(x, N, K, kn, out, out_stride, rows, s, [&](const float* xp, int n2, float* yp, int ys) {
+                return dense_gemm(W, code, rows, K, qp, ep, xp, n2, yp, ys, s);
+            });
+        }
+    }
     if ((!W && !(code == 8 && qp && ep)) || (K & 255) || N < 1 || rows < 1) return false;
     {
         int dv = 0;
@@ -2065,6 +2189,7 @@ void dense_release() {
     }
     dense_map().clear();
     bw_prefill_release();
+    edp_solo_pad_release();
 }
 #else
 // HIP (gfx11 / gfx12): the dense projections stay on Ling's WMMA GEMM (gemv_sk) unless STRATA_Q4_PF_I8 is on; then they run on the int8 WMMA tile (q4_moe_i8_dev.inc), the same split-K logic as the CUDA path.
@@ -2297,41 +2422,90 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
     return true;
 }
 bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
-    bool ran = false;
-    const bool split_ok = seg_span_run_mixed(N, [&](int row0, int n) {
-        return dense_gemm(W, code, rows, K, qp, ep, x + static_cast<size_t>(row0) * K, n,
-                          out + static_cast<size_t>(row0) * out_stride, out_stride, s);
-    }, ran);
-    if (ran) return split_ok;
+    if (tl_pad_depth == 0) {
+        bool ran = false;
+        const bool split_ok = seg_span_run_mixed(N, [&](int row0, int n) {
+            const int kn = slice_kernel_rows(row0, n);
+            return solo_pad_launch<float>(x + static_cast<size_t>(row0) * K, n, K, kn,
+                                          out + static_cast<size_t>(row0) * out_stride, out_stride, rows, s,
+                                          [&](const float* xp, int n2, float* yp, int ys) {
+                                              return dense_gemm_hip_impl(W, code, rows, K, qp, ep, xp, n2, yp, ys, s, 0);
+                                          });
+        }, ran);
+        if (ran) return split_ok;
+        if (tl_forward_plan > N) {
+            const int kn = strata::q4lite::edp_prefill_kernel_rows(N, tl_forward_plan);
+            return solo_pad_launch<float>(x, N, K, kn, out, out_stride, rows, s, [&](const float* xp, int n2, float* yp, int ys) {
+                return dense_gemm_hip_impl(W, code, rows, K, qp, ep, xp, n2, yp, ys, s, 0);
+            });
+        }
+    }
     return dense_gemm_hip_impl(W, code, rows, K, qp, ep, x, N, out, out_stride, s, 0);
 }
 bool dense_gemm_reuse(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
-    bool ran = false;
     // Reuse is the activation split of the call just before this one. A packed step splits into one fresh
     // quantisation per request, so the follow-up projection is a normal GEMM of that request's rows.
-    const bool split_ok = seg_span_run_mixed(N, [&](int row0, int n) {
-        return dense_gemm(W, code, rows, K, qp, ep, x + static_cast<size_t>(row0) * K, n,
-                          out + static_cast<size_t>(row0) * out_stride, out_stride, s);
-    }, ran);
-    if (ran) return split_ok;
+    // A short slice of a long prompt still uses that prompt's solo chunk length.
+    if (tl_pad_depth == 0) {
+        bool ran = false;
+        const bool split_ok = seg_span_run_mixed(N, [&](int row0, int n) {
+            const int kn = slice_kernel_rows(row0, n);
+            return solo_pad_launch<float>(x + static_cast<size_t>(row0) * K, n, K, kn,
+                                          out + static_cast<size_t>(row0) * out_stride, out_stride, rows, s,
+                                          [&](const float* xp, int n2, float* yp, int ys) {
+                                              return dense_gemm_hip_impl(W, code, rows, K, qp, ep, xp, n2, yp, ys, s, 1);
+                                          });
+        }, ran);
+        if (ran) return split_ok;
+        if (tl_forward_plan > N) {
+            const int kn = strata::q4lite::edp_prefill_kernel_rows(N, tl_forward_plan);
+            return solo_pad_launch<float>(x, N, K, kn, out, out_stride, rows, s, [&](const float* xp, int n2, float* yp, int ys) {
+                return dense_gemm_hip_impl(W, code, rows, K, qp, ep, xp, n2, yp, ys, s, 1);
+            });
+        }
+    }
     return dense_gemm_hip_impl(W, code, rows, K, qp, ep, x, N, out, out_stride, s, 1);
 }
 bool dense_gemm_fwht(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
-    bool ran = false;
-    const bool split_ok = seg_span_run_mixed(N, [&](int row0, int n) {
-        return dense_gemm_fwht(W, code, rows, K, qp, ep, x + static_cast<size_t>(row0) * K, n,
-                               out + static_cast<size_t>(row0) * out_stride, out_stride, s);
-    }, ran);
-    if (ran) return split_ok;
+    if (tl_pad_depth == 0) {
+        bool ran = false;
+        const bool split_ok = seg_span_run_mixed(N, [&](int row0, int n) {
+            const int kn = slice_kernel_rows(row0, n);
+            return solo_pad_launch<float>(x + static_cast<size_t>(row0) * K, n, K, kn,
+                                          out + static_cast<size_t>(row0) * out_stride, out_stride, rows, s,
+                                          [&](const float* xp, int n2, float* yp, int ys) {
+                                              return dense_gemm_hip_impl(W, code, rows, K, qp, ep, xp, n2, yp, ys, s, 2);
+                                          });
+        }, ran);
+        if (ran) return split_ok;
+        if (tl_forward_plan > N) {
+            const int kn = strata::q4lite::edp_prefill_kernel_rows(N, tl_forward_plan);
+            return solo_pad_launch<float>(x, N, K, kn, out, out_stride, rows, s, [&](const float* xp, int n2, float* yp, int ys) {
+                return dense_gemm_hip_impl(W, code, rows, K, qp, ep, xp, n2, yp, ys, s, 2);
+            });
+        }
+    }
     return dense_gemm_hip_impl(W, code, rows, K, qp, ep, x, N, out, out_stride, s, 2);
 }
 bool dense_gemm_fwht_h16(const uint8_t* W, int code, int rows, int K, const uint16_t* y16, int N, float* out, int out_stride, cudaStream_t s) {
-    bool ran = false;
-    const bool split_ok = seg_span_run_mixed(N, [&](int row0, int n) {
-        return dense_gemm_fwht_h16(W, code, rows, K, y16 + static_cast<size_t>(row0) * K, n,
-                                   out + static_cast<size_t>(row0) * out_stride, out_stride, s);
-    }, ran);
-    if (ran) return split_ok;
+    if (tl_pad_depth == 0) {
+        bool ran = false;
+        const bool split_ok = seg_span_run_mixed(N, [&](int row0, int n) {
+            const int kn = slice_kernel_rows(row0, n);
+            return solo_pad_launch<uint16_t>(y16 + static_cast<size_t>(row0) * K, n, K, kn,
+                                             out + static_cast<size_t>(row0) * out_stride, out_stride, rows, s,
+                                             [&](const uint16_t* xp, int n2, float* yp, int ys) {
+                                                 return dense_gemm_hip_impl(W, code, rows, K, nullptr, nullptr, xp, n2, yp, ys, s, 3);
+                                             });
+        }, ran);
+        if (ran) return split_ok;
+        if (tl_forward_plan > N) {
+            const int kn = strata::q4lite::edp_prefill_kernel_rows(N, tl_forward_plan);
+            return solo_pad_launch<uint16_t>(y16, N, K, kn, out, out_stride, rows, s, [&](const uint16_t* xp, int n2, float* yp, int ys) {
+                return dense_gemm_hip_impl(W, code, rows, K, nullptr, nullptr, xp, n2, yp, ys, s, 3);
+            });
+        }
+    }
     return dense_gemm_hip_impl(W, code, rows, K, nullptr, nullptr, y16, N, out, out_stride, s, 3);
 }
 void dense_release() {
@@ -2345,6 +2519,7 @@ void dense_release() {
     }
     dense_map().clear();
     bw_prefill_release();
+    edp_solo_pad_release();
 }
 #endif
 
@@ -2430,20 +2605,73 @@ void seg_span_pause(bool on) {
 const SegSpan* seg_span_ptr() { return g_seg_spans; }
 int seg_span_count() { return g_seg_nspan; }
 
+namespace {
+bool gdn_copy_rows(float* dst, const float* src, int n, int stride, cudaStream_t s) {
+    if (n < 1 || stride < 1 || dst == nullptr || src == nullptr) return true;
+    return cudaMemcpyAsync(dst, src, static_cast<size_t>(n) * static_cast<size_t>(stride) * sizeof(float), cudaMemcpyDeviceToDevice, s) == cudaSuccess;
+}
+bool gdn_zero_tail(float* dst, int n, int kn, int stride, cudaStream_t s) {
+    if (kn <= n || stride < 1 || dst == nullptr) return true;
+    return cudaMemsetAsync(dst + static_cast<size_t>(n) * stride, 0, static_cast<size_t>(kn - n) * static_cast<size_t>(stride) * sizeof(float), s) == cudaSuccess;
+}
+}  // namespace
+
+// Run the fused GDN input at `kn` rows. A shorter slice is copied into a zero-padded buffer so the token
+// tile (16 / 32 / 64) is the one that prompt would use alone. Outputs of the padding are dropped.
+static bool gdn_fused_at_solo(const uint8_t* w_qkv, int code_qkv, int rows_qkv, const uint8_t* w_z, int code_z, int rows_z,
+                              const float* w_a, const float* w_b, int hv, int K, const float* xr, const float* x_f32, int n, int kn,
+                              float* out_qkv, float* out_z, float* out_a, float* out_b, bool exact, cudaStream_t s) {
+    auto run = [&](const float* xr2, const float* xf2, int n2, float* q, float* z, float* a, float* b) {
+        const int saved = tl_forward_plan;
+        tl_forward_plan = 0;
+        ++tl_pad_depth;
+        const bool ok = dense_gemm_gdn_in_fused(w_qkv, code_qkv, rows_qkv, w_z, code_z, rows_z, w_a, w_b, hv, K, xr2, xf2, n2, q, z, a, b, exact, s);
+        --tl_pad_depth;
+        tl_forward_plan = saved;
+        return ok;
+    };
+    if (kn <= n) return run(xr, x_f32, n, out_qkv, out_z, out_a, out_b);
+    if (n < 1 || K < 1 || xr == nullptr || x_f32 == nullptr) return false;
+    const size_t xin = static_cast<size_t>(kn) * static_cast<size_t>(K);
+    if (!gdn_grow(tl_gdn.xr, tl_gdn.xr_cap, xin) || !gdn_grow(tl_gdn.xf, tl_gdn.xf_cap, xin)) return false;
+    if (rows_qkv > 0 && !gdn_grow(tl_gdn.q, tl_gdn.q_cap, static_cast<size_t>(kn) * rows_qkv)) return false;
+    if (rows_z > 0 && !gdn_grow(tl_gdn.z, tl_gdn.z_cap, static_cast<size_t>(kn) * rows_z)) return false;
+    if (hv > 0 && (!gdn_grow(tl_gdn.a, tl_gdn.a_cap, static_cast<size_t>(kn) * hv) || !gdn_grow(tl_gdn.b, tl_gdn.b_cap, static_cast<size_t>(kn) * hv))) return false;
+    if (!gdn_copy_rows(tl_gdn.xr, xr, n, K, s) || !gdn_zero_tail(tl_gdn.xr, n, kn, K, s)) return false;
+    if (!gdn_copy_rows(tl_gdn.xf, x_f32, n, K, s) || !gdn_zero_tail(tl_gdn.xf, n, kn, K, s)) return false;
+    float* q = rows_qkv > 0 ? tl_gdn.q : out_qkv;
+    float* z = rows_z > 0 ? tl_gdn.z : out_z;
+    float* a = hv > 0 ? tl_gdn.a : out_a;
+    float* b = hv > 0 ? tl_gdn.b : out_b;
+    if (!run(tl_gdn.xr, tl_gdn.xf, kn, q, z, a, b)) return false;
+    if (rows_qkv > 0 && !gdn_copy_rows(out_qkv, q, n, rows_qkv, s)) return false;
+    if (rows_z > 0 && !gdn_copy_rows(out_z, z, n, rows_z, s)) return false;
+    if (hv > 0 && (!gdn_copy_rows(out_a, a, n, hv, s) || !gdn_copy_rows(out_b, b, n, hv, s))) return false;
+    return true;
+}
+
 bool dense_gemm_gdn_in_fused(const uint8_t* w_qkv, int code_qkv, int rows_qkv,
                              const uint8_t* w_z,   int code_z,   int rows_z,
                              const float*   w_a,   const float* w_b, int hv,
                              int K, const float* xr, const float* x_f32, int N,
                              float* out_qkv, float* out_z, float* out_a, float* out_b,
                              bool exact, cudaStream_t s) {
-    bool ran = false;
-    const bool split_ok = seg_span_run_mixed(N, [&](int row0, int n) {
-        return dense_gemm_gdn_in_fused(w_qkv, code_qkv, rows_qkv, w_z, code_z, rows_z, w_a, w_b, hv, K,
-                                      xr + static_cast<size_t>(row0) * K, x_f32 + static_cast<size_t>(row0) * K, n,
-                                      out_qkv + static_cast<size_t>(row0) * rows_qkv, out_z + static_cast<size_t>(row0) * rows_z,
-                                      out_a + static_cast<size_t>(row0) * hv, out_b + static_cast<size_t>(row0) * hv, exact, s);
-    }, ran);
-    if (ran) return split_ok;
+    if (tl_pad_depth == 0) {
+        bool ran = false;
+        const bool split_ok = seg_span_run_mixed(N, [&](int row0, int n) {
+            const int kn = slice_kernel_rows(row0, n);
+            return gdn_fused_at_solo(w_qkv, code_qkv, rows_qkv, w_z, code_z, rows_z, w_a, w_b, hv, K,
+                                     xr + static_cast<size_t>(row0) * K, x_f32 + static_cast<size_t>(row0) * K, n, kn,
+                                     out_qkv + static_cast<size_t>(row0) * rows_qkv, out_z + static_cast<size_t>(row0) * rows_z,
+                                     out_a + static_cast<size_t>(row0) * hv, out_b + static_cast<size_t>(row0) * hv, exact, s);
+        }, ran);
+        if (ran) return split_ok;
+        if (tl_forward_plan > N) {
+            const int kn = strata::q4lite::edp_prefill_kernel_rows(N, tl_forward_plan);
+            return gdn_fused_at_solo(w_qkv, code_qkv, rows_qkv, w_z, code_z, rows_z, w_a, w_b, hv, K, xr, x_f32, N, kn,
+                                     out_qkv, out_z, out_a, out_b, exact, s);
+        }
+    }
 #if defined(STRATA_USE_HIP)
     (void)w_qkv; (void)code_qkv; (void)rows_qkv; (void)w_z; (void)code_z; (void)rows_z;
     (void)w_a; (void)w_b; (void)hv; (void)K; (void)xr; (void)x_f32; (void)N;

@@ -8,9 +8,9 @@
 //
 // Every pass of two or more prompts, including different lengths, is one forward_segments call. The tokens of
 // the pass are concatenated. Each prompt keeps its own position, and attention, GDN, KV, PLE and the indexer
-// stay on that prompt's slot. Each prompt's dense projections run on that prompt's own rows, including when this
-// step gave two prompts the same number of rows but their own lengths differ. The grouped expert tile uses the
-// length that prompt would be read at alone in this chunk, not the sum of the step. A shorter prompt is kept whole
+// stay on that prompt's slot. Each prompt's dense and hyper-connection kernels use the length that prompt would
+// use alone at that position. A shorter slice is padded up to that length and the extra rows are dropped. A
+// 512-token prompt stays on 512 rows. The grouped expert tile uses that same solo length, not the sum of the step. A shorter prompt is kept whole
 // in the step when a longer prompt can spare the rows and still keep at least one. A prompt of the same length may
 // lend only when it keeps at least 64 rows. A long prompt continues in a later pass from the KV already written.
 // Each prompt lives in its own slot. When its last token has been read,

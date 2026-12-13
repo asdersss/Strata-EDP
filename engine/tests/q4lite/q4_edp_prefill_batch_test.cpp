@@ -257,6 +257,20 @@ int main() {
     check(edp_prefill_solo_plan(448, 512, 1024) == 512, "a cut 512-token prompt still plans as 512");
     check(edp_prefill_solo_plan(2048, 4096, 2048) == 2048, "the second chunk plans as one chunk");
     check(edp_prefill_solo_plan(3968, 4096, 4096) == 4096, "a late token of a 4096 chunk still plans as 4096");
+    // The kernel row count is the solo chunk, not the scheduled slice. This is what the dense and hyper-connection
+    // launches use. 3413, 3520, 3584 and 3968 all sit in the last 1024-token chunk of a 4096-token prompt.
+    check(edp_prefill_solo_plan(3413, 4096, 1024) == 1024, "position 3413 is still the 1024-token chunk");
+    check(edp_prefill_solo_plan(3520, 4096, 1024) == 1024, "position 3520 is still the 1024-token chunk");
+    check(edp_prefill_solo_plan(3584, 4096, 1024) == 1024, "position 3584 is still the 1024-token chunk");
+    check(edp_prefill_solo_plan(3968, 4096, 1024) == 1024, "position 3968 is still the 1024-token chunk");
+    check(edp_prefill_kernel_rows(171, 1024) == 1024, "a 171-row slice uses the solo chunk");
+    check(edp_prefill_kernel_rows(448, 1024) == 1024, "a 448-row slice uses the solo chunk");
+    check(edp_prefill_kernel_rows(128, 1024) == 1024, "a 128-row tail of a long prompt uses the solo chunk");
+    check(edp_prefill_kernel_rows(512, 1024) == 1024, "a 512-row slice of a long prompt uses the solo chunk");
+    check(edp_prefill_kernel_rows(341, 1024) == 1024, "a 341-row slice uses the solo chunk");
+    check(edp_prefill_kernel_rows(512, 512) == 512, "a 512-token prompt keeps its own length");
+    check(edp_prefill_kernel_rows(1024, 1024) == 1024, "a full chunk stays a full chunk");
+    check(edp_prefill_kernel_rows(128, 128) == 128, "a 128-token prompt keeps its own length");
     // Three equal prompts can still take unequal slices of one chunk. That pass is still joint.
     std::vector<std::vector<EdpPrefillSlice>> uneven;
     check(edp_prefill_schedule({{0, 0, 10}, {1, 0, 10}, {2, 0, 10}}, 8, uneven, err), "three equal prompts");

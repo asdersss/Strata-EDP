@@ -18,17 +18,33 @@ namespace strata::q4lite::gpu {
 struct SegSpan { int row0 = 0; int n = 0; int plan_n = 0; };
 
 // Set while one forward holds several requests whose scheduled lengths differ, or whose solo chunk lengths differ.
-// Cleared before the function returns. dense_gemm then launches once per request, so each request's rows pick the
-// tile, the K split and the FP8 cutoff of a forward of that many tokens. A 512-token prompt beside a 4096-token
-// prompt can be given the same number of rows in one chunk; the packed row count is not that prompt's length.
-// The grouped expert launch uses plan_n, so a short prompt is not given the long prompt's tile. Two prompts with
-// the same scheduled length and the same solo plan leave this unset: one packed GEMM already matches that case.
+// Cleared before the function returns. dense_gemm then launches once per request. A slice shorter than the solo
+// chunk that contains it is padded up to that solo length, so the tile, the K split and the N>=512 plan are the
+// ones that prompt would use alone at that position. The extra rows are zeros and their outputs are dropped.
+// A 512-token prompt beside a 4096-token prompt can be given the same number of rows in one chunk. The short
+// prompt stays on its own length. The long prompt stays on its chunk. Two prompts with the same scheduled length
+// and the same solo plan leave this unset: one packed GEMM already matches that case. The grouped expert launch
+// uses plan_n, so a short prompt is not given the long prompt's tile.
 void seg_span_set(const SegSpan* spans, int nspan, int packed_n);
 void seg_span_clear();
 bool seg_span_active(int N);
 void seg_span_pause(bool on);
 const SegSpan* seg_span_ptr();
 int seg_span_count();
+
+// Solo length recorded for the segment that starts at row0, or `n` when this step did not record a longer plan.
+inline int seg_span_plan_rows(int row0, int n) {
+    const SegSpan* sp = seg_span_ptr();
+    const int ns = seg_span_count();
+    for (int i = 0; i < ns && sp; ++i)
+        if (sp[i].row0 == row0 && sp[i].n == n && sp[i].plan_n > n) return sp[i].plan_n;
+    return n;
+}
+
+// Set for a one-segment forward whose solo chunk is longer than the rows it holds (the tail after the other
+// prompt has finished). Cleared when that forward returns. 0 means the launched row count is the kernel row count.
+void edp_forward_plan_set(int solo_rows);
+int edp_forward_plan_get();
 
 // If this N is the packed step, run fn(row0, n) for each request and set ran. Otherwise ran stays false.
 template <class F>

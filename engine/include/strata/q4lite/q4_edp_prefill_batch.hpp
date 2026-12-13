@@ -115,10 +115,10 @@ inline bool plan_edp_prefill_pass(const std::vector<EdpPrefillCursor>& items, in
     return !out.empty();
 }
 
-// Token count a solo prefill would use for the forward that contains position `pos`. The expert tile follows
-// this, not the packed row count and not a slice that the chunk budget shortened. `pos` is the first token of
-// the slice in the prompt. A prompt shorter than the chunk is its own forward. A longer prompt is cut on chunk
-// boundaries the same way one prompt is.
+// Token count a solo prefill would use for the forward that contains position `pos`. The expert tile, and the
+// dense and hyper-connection kernels, follow this when the slice is shorter. `pos` is the first token of the
+// slice in the prompt. A prompt shorter than the chunk is its own forward. A longer prompt is cut on chunk
+// boundaries the same way one prompt is. A slice that starts inside a chunk still uses that whole chunk's length.
 inline int edp_prefill_solo_plan(int pos, int goal, int chunk) {
     if (goal < 1) return 0;
     if (chunk < 1) return goal;
@@ -126,6 +126,15 @@ inline int edp_prefill_solo_plan(int pos, int goal, int chunk) {
     if (pos >= goal) return 0;
     const int base = (pos / chunk) * chunk;
     return std::min(chunk, goal - base);
+}
+
+// Rows the dense and hyper-connection kernels use for one slice. A slice shorter than the solo chunk that
+// contains it uses that solo length (the extra rows are padding and are dropped). A 512-token prompt, and a
+// slice that already fills its chunk, keep the scheduled row count. The CUDA path calls this. The schedule
+// itself does not change.
+inline int edp_prefill_kernel_rows(int scheduled, int solo_plan) {
+    if (solo_plan > scheduled) return solo_plan;
+    return scheduled > 0 ? scheduled : 0;
 }
 
 // Tile width of one grouped expert launch. pairs = tokens * top_k. The average pairs per expert picks 16, 32

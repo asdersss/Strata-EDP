@@ -1922,6 +1922,14 @@ __global__ void k_sum_z(const float* __restrict__ part, int nz, size_t zstride, 
 }  // namespace
 
 bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+    bool ran = false;
+    // A packed step whose requests have different lengths must not pick the tile, the K split or the N>=512 FP8
+    // plan from the sum. Each request's rows use the plan a forward of that many tokens would use.
+    const bool split_ok = seg_span_run(N, [&](int row0, int n) {
+        return dense_gemm(W, code, rows, K, qp, ep, x + static_cast<size_t>(row0) * K, n,
+                          out + static_cast<size_t>(row0) * out_stride, out_stride, s);
+    }, ran);
+    if (ran) return split_ok;
     if ((!W && !(code == 8 && qp && ep)) || (K & 255) || N < 1 || rows < 1) return false;
     {
         int dv = 0;
@@ -2288,15 +2296,41 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
     return true;
 }
 bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+    bool ran = false;
+    const bool split_ok = seg_span_run(N, [&](int row0, int n) {
+        return dense_gemm(W, code, rows, K, qp, ep, x + static_cast<size_t>(row0) * K, n,
+                          out + static_cast<size_t>(row0) * out_stride, out_stride, s);
+    }, ran);
+    if (ran) return split_ok;
     return dense_gemm_hip_impl(W, code, rows, K, qp, ep, x, N, out, out_stride, s, 0);
 }
 bool dense_gemm_reuse(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+    bool ran = false;
+    // Reuse is the activation split of the call just before this one. A packed step splits into one fresh
+    // quantisation per request, so the follow-up projection is a normal GEMM of that request's rows.
+    const bool split_ok = seg_span_run(N, [&](int row0, int n) {
+        return dense_gemm(W, code, rows, K, qp, ep, x + static_cast<size_t>(row0) * K, n,
+                          out + static_cast<size_t>(row0) * out_stride, out_stride, s);
+    }, ran);
+    if (ran) return split_ok;
     return dense_gemm_hip_impl(W, code, rows, K, qp, ep, x, N, out, out_stride, s, 1);
 }
 bool dense_gemm_fwht(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+    bool ran = false;
+    const bool split_ok = seg_span_run(N, [&](int row0, int n) {
+        return dense_gemm_fwht(W, code, rows, K, qp, ep, x + static_cast<size_t>(row0) * K, n,
+                               out + static_cast<size_t>(row0) * out_stride, out_stride, s);
+    }, ran);
+    if (ran) return split_ok;
     return dense_gemm_hip_impl(W, code, rows, K, qp, ep, x, N, out, out_stride, s, 2);
 }
 bool dense_gemm_fwht_h16(const uint8_t* W, int code, int rows, int K, const uint16_t* y16, int N, float* out, int out_stride, cudaStream_t s) {
+    bool ran = false;
+    const bool split_ok = seg_span_run(N, [&](int row0, int n) {
+        return dense_gemm_fwht_h16(W, code, rows, K, y16 + static_cast<size_t>(row0) * K, n,
+                                   out + static_cast<size_t>(row0) * out_stride, out_stride, s);
+    }, ran);
+    if (ran) return split_ok;
     return dense_gemm_hip_impl(W, code, rows, K, nullptr, nullptr, y16, N, out, out_stride, s, 3);
 }
 void dense_release() {
@@ -2365,12 +2399,49 @@ bool grouped_tc_dn(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, in
     return tc_go(true, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, act, ye, mode, code_mask, s);
 }
 
+namespace {
+thread_local const SegSpan* g_seg_spans = nullptr;
+thread_local int g_seg_nspan = 0;
+thread_local int g_seg_packed = 0;
+thread_local int g_seg_pause = 0;
+}
+
+void seg_span_set(const SegSpan* spans, int nspan, int packed_n) {
+    g_seg_spans = spans;
+    g_seg_nspan = nspan;
+    g_seg_packed = packed_n;
+    g_seg_pause = 0;
+}
+void seg_span_clear() {
+    g_seg_spans = nullptr;
+    g_seg_nspan = 0;
+    g_seg_packed = 0;
+    g_seg_pause = 0;
+}
+bool seg_span_active(int N) {
+    return g_seg_pause == 0 && g_seg_spans != nullptr && g_seg_nspan > 1 && N == g_seg_packed;
+}
+void seg_span_pause(bool on) {
+    if (on) ++g_seg_pause;
+    else if (g_seg_pause > 0) --g_seg_pause;
+}
+const SegSpan* seg_span_ptr() { return g_seg_spans; }
+int seg_span_count() { return g_seg_nspan; }
+
 bool dense_gemm_gdn_in_fused(const uint8_t* w_qkv, int code_qkv, int rows_qkv,
                              const uint8_t* w_z,   int code_z,   int rows_z,
                              const float*   w_a,   const float* w_b, int hv,
                              int K, const float* xr, const float* x_f32, int N,
                              float* out_qkv, float* out_z, float* out_a, float* out_b,
                              bool exact, cudaStream_t s) {
+    bool ran = false;
+    const bool split_ok = seg_span_run(N, [&](int row0, int n) {
+        return dense_gemm_gdn_in_fused(w_qkv, code_qkv, rows_qkv, w_z, code_z, rows_z, w_a, w_b, hv, K,
+                                      xr + static_cast<size_t>(row0) * K, x_f32 + static_cast<size_t>(row0) * K, n,
+                                      out_qkv + static_cast<size_t>(row0) * rows_qkv, out_z + static_cast<size_t>(row0) * rows_z,
+                                      out_a + static_cast<size_t>(row0) * hv, out_b + static_cast<size_t>(row0) * hv, exact, s);
+    }, ran);
+    if (ran) return split_ok;
 #if defined(STRATA_USE_HIP)
     (void)w_qkv; (void)code_qkv; (void)rows_qkv; (void)w_z; (void)code_z; (void)rows_z;
     (void)w_a; (void)w_b; (void)hv; (void)K; (void)xr; (void)x_f32; (void)N;

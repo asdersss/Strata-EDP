@@ -6,12 +6,13 @@
 //   EBATCH <n>
 //   GEN <max_new> ... edp_push=127.0.0.1:PORT <ids>     (n of these, each with its own port)
 //
-// Prompts of the same length are read together through forward_segments (the same joint prefill as the
-// single-engine batch slots), and only on a pass whose slices match. Prompts of different lengths are read one
-// after another with forward() on each slot, the same chunks a lone prompt uses. A shared forward of a short
-// prompt and a long one left the short prompt's snapshot disagreeing with reading that prompt alone. Each prompt
-// lives in its own slot. When its last token has been read, that slot is sampled and exported as its own EDP1
-// snapshot, pushed to that GEN's port. Decode is unchanged: one snapshot, one sequence.
+// Every pass of two or more prompts, including different lengths, is one forward_segments call. The tokens of
+// the pass are concatenated. Each prompt keeps its own position, and attention, GDN, KV, PLE and the indexer
+// stay on that prompt's slot. When the scheduled lengths differ, each prompt's dense projections run on that
+// prompt's own rows, so the kernel is the one a forward of that many tokens uses. A long prompt continues in a
+// later pass from the KV already written. Each prompt lives in its own slot. When its last token has been read,
+// that slot is sampled and exported as its own EDP1 snapshot, pushed to that GEN's port. Decode is unchanged:
+// one snapshot, one sequence.
 //
 // A single GEN line, including the only request that arrived, uses forward() on slot 0. That is the same prefill
 // as a worker that was not started with this flag.
@@ -152,29 +153,6 @@ inline int q4_serve_edp_batch(Q4Engine& E, const ServeCfg& cfg) {
         return pushed ? 0 : 2;
     };
 
-    // One prompt on one slot, forward(), the same chunks prefill_one uses. The slot was reset with the batch.
-    // 0: the prompt is read. 1: the forward failed and the process should exit. 2: STOP; the caller fails the batch.
-    auto prefill_slot = [&](Item& item, int slot) -> int {
-        E.select_slot(slot);
-        const GenReq& q = item.q;
-        const int T0 = static_cast<int>(q.ids.size());
-        int done = 0;
-        while (done < T0) {
-            if (in.stop.load()) return 2;
-            const int ntok = std::min(cfg.chunk, T0 - done);
-            const bool last = done + ntok >= T0;
-            if (!last) E.hint_next(q.ids.data() + done + ntok, std::min(cfg.chunk, T0 - done - ntok));
-            item.lg.clear();
-            if (!E.forward(q.ids.data() + done, ntok, last ? 1 : 0, last ? &item.lg : nullptr, err)) {
-                proto("ERR forward: %s", err.c_str());
-                return 1;
-            }
-            done += ntok;
-        }
-        item.have_logits = true;
-        return 0;
-    };
-
     auto prefill_many = [&](std::vector<Item>& items) -> bool {
         const int n = static_cast<int>(items.size());
         reset_slots(n);
@@ -182,15 +160,8 @@ inline int q4_serve_edp_batch(Q4Engine& E, const ServeCfg& cfg) {
         for (int i = 0; i < n; ++i) cursors[static_cast<size_t>(i)] = EdpPrefillCursor{i, 0, static_cast<int>(items[static_cast<size_t>(i)].q.ids.size())};
         const double t0 = now_s();
         bool cancelled = false;
-        // Different lengths never share forward_segments. Each prompt uses the single-prompt chunks.
-        if (!edp_prefill_same_length(cursors)) {
-            for (int i = 0; i < n && !cancelled; ++i) {
-                const int rc = prefill_slot(items[static_cast<size_t>(i)], i);
-                if (rc == 1) { reset_slots(n); return false; }
-                if (rc == 2) cancelled = true;
-            }
-        }
-        while (!cancelled && edp_prefill_same_length(cursors)) {
+        // Different lengths stay in this loop. One forward_segments call reads every slice of the pass.
+        while (!cancelled) {
             bool any = false;
             for (const EdpPrefillCursor& cursor : cursors) any = any || cursor.done < cursor.goal;
             if (!any) break;
@@ -200,25 +171,6 @@ inline int q4_serve_edp_batch(Q4Engine& E, const ServeCfg& cfg) {
                 proto("ERR EDP batch: a prompt made no progress");
                 reset_slots(n);
                 return true;
-            }
-            // A pass that would finish one prompt and not the others, or mix slice lengths, reads each slice
-            // with forward() on that slot. Equal slices that all finish or all continue stay on forward_segments.
-            if (!edp_prefill_joint_pass(pass)) {
-                for (const EdpPrefillSlice& slice : pass) {
-                    if (in.stop.load()) { cancelled = true; break; }
-                    E.select_slot(slice.slot);
-                    Item& item = items[static_cast<size_t>(slice.slot)];
-                    const int* ids = item.q.ids.data() + slice.begin;
-                    if (slice.want) item.lg.clear();
-                    if (!E.forward(ids, slice.n, slice.want ? 1 : 0, slice.want ? &item.lg : nullptr, err)) {
-                        proto("ERR forward: %s", err.c_str());
-                        reset_slots(n);
-                        return false;
-                    }
-                    if (slice.want) item.have_logits = true;
-                }
-                if (!cancelled) edp_prefill_advance(cursors, pass);
-                continue;
             }
             std::vector<int> slots_v, lens, want, flat;
             for (const EdpPrefillSlice& slice : pass) {

@@ -999,6 +999,27 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         err = "layer-split runs one prefill; a verify window or a batch is not split";
         return false;
     }
+    // Requests of different lengths share this forward. The flat row stays packed for attention, GDN, KV, PLE
+    // and the indexer, which already take one segment at a time. The dense projections pick their kernel from
+    // the row count (the N>=512 FP8 plan, the K split, the cuBLAS plan). Running them on the sum put a short
+    // prompt on the long prompt's plan. Each request's rows use the plan of its own scheduled length.
+    std::vector<gpu::SegSpan> seg_spans;
+    struct SegSpanGuard {
+        bool on = false;
+        ~SegSpanGuard() { if (on) gpu::seg_span_clear(); }
+    } seg_guard;
+    if (I.seg && I.sg_n.size() > 1) {
+        bool diff = false;
+        for (size_t j = 1; j < I.sg_n.size(); ++j)
+            if (I.sg_n[j] != I.sg_n[0]) diff = true;
+        if (diff) {
+            seg_spans.resize(I.sg_n.size());
+            for (size_t j = 0; j < I.sg_n.size(); ++j)
+                seg_spans[j] = gpu::SegSpan{I.sg_row0[j], I.sg_n[j]};
+            gpu::seg_span_set(seg_spans.data(), static_cast<int>(seg_spans.size()), N);
+            seg_guard.on = true;
+        }
+    }
     if (I.prev) {
         // A previous call already ran this chunk on the first card while this card ran the chunk before it.
         // Adopt that residual. Otherwise run the first card now (the first chunk of a prompt, or a one-chunk prompt).
@@ -1239,15 +1260,40 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         } else {
             bool fast_hc_done = false;
 #if !defined(STRATA_USE_HIP)
-            if (!no_fuse && N >= 64 && bw::fast_mode(opt.device) && bw::hc_prefill_on(opt.device) &&
+            if (!no_fuse && bw::fast_mode(opt.device) && bw::hc_prefill_on(opt.device) &&
                 bw::device_profile(opt.device).has_tc_sm80 &&
                 c.hc == 4 && D == 2048 && c.hc_rank == 256 &&
                 has_data(hw.down) && hw.down.code == 8 && has_data(hw.up) && hw.up.code == 8 && (!has_data(hw.inject) || hw.inject.code == 8)) {
-                gpu::hc_prefill_norm_rot_inj_f16(I.h, hw.norm, hw.inject.qp, hw.inject.ep, hw.inject.p, c.hc, D, c.eps, N, I.hn, I.rot, I.raw, st);
-                if (gpu::bw_dense_gemm_cublaslt_x16(hw.down.p, hw.down.code, hw.down.qp, hw.down.ep, c.hc_rank, HD, I.rot, N, I.t, c.hc_rank, opt.device, st)) {
-                    gpu::hc_down_act_rot_prefill(I.t, N, c.hc_rank, c.hc, nullptr, I.trot, st);
-                    gpu::hc_prefill_up_mix_tc_f16(I.trot, hw.up.qp, hw.up.ep, hw.up.p, I.h, hw.norm, I.hn, c.hc, D, N, I.x, st);
-                    fast_hc_done = true;
+                // The cuBLAS plan is keyed by the row count. A short request inside a long packed step would
+                // take the long plan. Each request uses the plan of its own scheduled length (the same gate, N >= 64).
+                auto fast_hc_rows = [&](int row0, int n) -> bool {
+                    if (n < 64) return false;
+                    const size_t r = static_cast<size_t>(row0);
+                    float* h = I.h + r * HD;
+                    float* rstd = I.hn + r * c.hc;
+                    __half* rot = reinterpret_cast<__half*>(I.rot) + r * HD;
+                    float* raw = I.raw + r * c.hc;
+                    float* t = I.t + r * c.hc_rank;
+                    __half* trot = reinterpret_cast<__half*>(I.trot) + r * c.hc_rank;
+                    float* x = I.x + r * D;
+                    gpu::hc_prefill_norm_rot_inj_f16(h, hw.norm, hw.inject.qp, hw.inject.ep, hw.inject.p, c.hc, D, c.eps, n, rstd, rot, raw, st);
+                    if (!gpu::bw_dense_gemm_cublaslt_x16(hw.down.p, hw.down.code, hw.down.qp, hw.down.ep, c.hc_rank, HD, rot, n, t, c.hc_rank, opt.device, st))
+                        return false;
+                    gpu::hc_down_act_rot_prefill(t, n, c.hc_rank, c.hc, nullptr, trot, st);
+                    gpu::hc_prefill_up_mix_tc_f16(trot, hw.up.qp, hw.up.ep, hw.up.p, h, hw.norm, rstd, c.hc, D, n, x, st);
+                    return true;
+                };
+                bool ran = false;
+                const bool split_ok = gpu::seg_span_run(N, fast_hc_rows, ran);
+                if (ran) {
+                    if (split_ok) fast_hc_done = true;
+                } else if (N >= 64) {
+                    gpu::hc_prefill_norm_rot_inj_f16(I.h, hw.norm, hw.inject.qp, hw.inject.ep, hw.inject.p, c.hc, D, c.eps, N, I.hn, I.rot, I.raw, st);
+                    if (gpu::bw_dense_gemm_cublaslt_x16(hw.down.p, hw.down.code, hw.down.qp, hw.down.ep, c.hc_rank, HD, I.rot, N, I.t, c.hc_rank, opt.device, st)) {
+                        gpu::hc_down_act_rot_prefill(I.t, N, c.hc_rank, c.hc, nullptr, I.trot, st);
+                        gpu::hc_prefill_up_mix_tc_f16(I.trot, hw.up.qp, hw.up.ep, hw.up.p, I.h, hw.norm, I.hn, c.hc, D, N, I.x, st);
+                        fast_hc_done = true;
+                    }
                 }
             }
 #endif

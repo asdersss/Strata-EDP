@@ -48,6 +48,10 @@ static void expect_cover(const std::vector<EdpPrefillCursor>& items, int chunk, 
             seen.push_back(slice.slot);
         }
         check(rows <= chunk, "pass longer than the chunk");
+        const std::vector<int> loc = edp_prefill_cu_seqlens(pass);
+        check(static_cast<int>(loc.size()) == static_cast<int>(pass.size()) + 1, "boundary length");
+        check(!loc.empty() && loc.front() == 0 && loc.back() == rows, "boundary covers the pass");
+        for (size_t j = 0; j < pass.size(); ++j) check(loc[j + 1] - loc[j] == pass[j].n, "boundary width");
     }
 }
 
@@ -77,30 +81,41 @@ int main() {
     check(edp_prefill_schedule({}, 4, none, err) && none.empty(), "nothing to read");
     check(!edp_prefill_schedule({{0, 0, 4}}, 0, none, err), "chunk 0 is refused");
 
-    // A 128-token prompt beside a 4096-token prompt must not share forward_segments.
-    // Two prompts of equal length, with equal slices that all finish or all continue, still may.
+    // Different lengths stay one joint pass. The serve loop sends every slice of the pass to forward_segments.
+    // This test checks the schedule and the prefix-sum boundaries. It does not run the GPU kernels.
     const std::vector<EdpPrefillCursor> mixed = {{0, 0, 4096}, {1, 0, 128}};
     const std::vector<EdpPrefillCursor> alike = {{0, 0, 4096}, {1, 0, 4096}};
-    check(!edp_prefill_same_length(mixed), "128 and 4096 are not the same length");
-    check(edp_prefill_same_length(alike), "two 4096-token prompts are the same length");
-    check(edp_prefill_same_length({}), "an empty batch has nothing to split");
-    check(!edp_prefill_joint_pass({}), "no slices is not a joint pass");
-    check(!edp_prefill_joint_pass({{0, 0, 128, 1}}), "one slice is the single-prompt forward");
+    const std::vector<EdpPrefillCursor> three = {{0, 0, 64}, {1, 0, 300}, {2, 0, 2000}};
     for (int chunk : {256, 512, 1024, 2048, 4096}) {
         std::vector<std::vector<EdpPrefillSlice>> passes;
         check(edp_prefill_schedule(mixed, chunk, passes, err), "mixed schedule");
-        check(!passes.empty() && !edp_prefill_joint_pass(passes[0]), "the first mixed pass is not joint");
-        bool any_joint = false;
-        for (const auto& pass : passes) any_joint = any_joint || edp_prefill_joint_pass(pass);
-        check(!any_joint, "a mixed-length batch has no joint pass");
+        check(!passes.empty() && passes[0].size() == 2, "128 beside 4096 is one joint pass");
+        if (!passes.empty() && passes[0].size() == 2) {
+            check(passes[0][0].n == 128 && passes[0][0].want == 1, "the short prompt finishes in the first pass");
+            check(passes[0][1].n == std::min(chunk - 128, 4096) && passes[0][1].want == 0, "the long prompt continues");
+            const std::vector<int> loc = edp_prefill_cu_seqlens(passes[0]);
+            check(loc.size() == 3 && loc[0] == 0 && loc[1] == 128 && loc[2] == 128 + passes[0][1].n, "mixed prefix sum");
+        }
         check(edp_prefill_schedule(alike, chunk, passes, err), "equal schedule");
         check(!passes.empty(), "equal prompts produce a pass");
-        for (const auto& pass : passes) check(edp_prefill_joint_pass(pass), "equal lengths stay joint");
+        for (const auto& pass : passes) check(pass.size() == 2, "equal lengths stay in one pass");
     }
-    // Three equal prompts can still split a chunk into different slice lengths. That pass is not joint.
+    expect_cover(mixed, 1024, "128 beside 4096");
+    expect_cover(three, 512, "three different lengths");
+    std::vector<std::vector<EdpPrefillSlice>> tri;
+    check(edp_prefill_schedule(three, 512, tri, err), "three-length schedule");
+    check(!tri.empty() && tri[0].size() == 3, "three different lengths share the first pass");
+    if (!tri.empty() && tri[0].size() == 3) {
+        const std::vector<int> loc = edp_prefill_cu_seqlens(tri[0]);
+        int sum = 0;
+        for (const EdpPrefillSlice& slice : tri[0]) sum += slice.n;
+        check(loc.size() == 4 && loc[0] == 0 && loc[3] == sum, "three-length prefix sum");
+        check(tri[0][0].slot == 0 && tri[0][0].n == 64 && tri[0][0].want == 1, "shortest of three finishes first");
+    }
+    // Three equal prompts can still take unequal slices of one chunk. That pass is still joint.
     std::vector<std::vector<EdpPrefillSlice>> uneven;
     check(edp_prefill_schedule({{0, 0, 10}, {1, 0, 10}, {2, 0, 10}}, 8, uneven, err), "three equal prompts");
-    check(!uneven.empty() && !edp_prefill_joint_pass(uneven[0]), "uneven slices are not joint");
+    check(!uneven.empty() && uneven[0].size() == 3, "uneven slices stay in one pass");
 
     if (g_fail) {
         std::fprintf(stderr, "q4_edp_prefill_batch_test: %d failure(s)\n", g_fail);

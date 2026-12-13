@@ -614,13 +614,39 @@ public:
         if (N < 1 || N > maxn_) { err = "gdn_seg: N out of range"; return false; }
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
-        gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
         const bool reuse_s = use_halo_ && N >= 16 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
-        if (!(reuse_s && gpu::dense_gemm_reuse(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, xr, N, pj_z_, c.val_dim(), s)))
-            gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
-        if (W.a_bf16 && W.b_bf16) gpu::gemv_bf16_pair(W.a_bf16, W.b_bf16, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
-        else if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
-        else { L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s); }
+        // Different scheduled lengths: project each request the way gdn() projects a forward of that many tokens
+        // (the fused input GEMM when it applies). One packed GEMM would pick its tile from the sum of the lengths.
+        auto project_gdn = [&](const float* xp, const float* xrp, int n, float* qkv, float* z, float* a, float* b) {
+            const bool reuse_n = use_halo_ && n >= 16 && gpu::g_dense_tc_min_n > 0 && n >= gpu::g_dense_tc_min_n;
+            bool fused = false;
+            if (!verify_mode_ && n >= 32 && arch::gdn_fuse_in_on(device_)) {
+                fused = gpu::dense_gemm_gdn_in_fused(
+                    W.qkv.p, W.qkv.code, W.qkv.rows, W.z.p, W.z.code, W.z.rows,
+                    W.a, W.b, gs_.hv, D_, xrp, xp, n, qkv, z, a, b,
+                    arch::gdn_fuse_in_exact(), s);
+            }
+            if (fused) return;
+            gemv_dense(W.qkv, xrp, n, qkv, c.conv_dim(), s);
+            if (!(reuse_n && gpu::dense_gemm_reuse(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, xrp, n, z, c.val_dim(), s)))
+                gemv_dense(W.z, xrp, n, z, c.val_dim(), s);
+            if (W.a_bf16 && W.b_bf16) gpu::gemv_bf16_pair(W.a_bf16, W.b_bf16, gs_.hv, D_, xp, n, a, b, s);
+            else if (n <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, xp, n, a, b, s);
+            else { L::gemv_f32(W.a, gs_.hv, D_, xp, n, a, s); L::gemv_f32(W.b, gs_.hv, D_, xp, n, b, s); }
+        };
+        if (gpu::seg_span_active(N)) {
+            for (int j = 0; j < nseg; ++j) {
+                const size_t r = static_cast<size_t>(row0[j]);
+                project_gdn(x + r * D_, xr + r * D_, nn[j], pj_qkv_ + r * c.conv_dim(), pj_z_ + r * c.val_dim(), pj_a_ + r * gs_.hv, pj_b_ + r * gs_.hv);
+            }
+        } else {
+            gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
+            if (!(reuse_s && gpu::dense_gemm_reuse(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, xr, N, pj_z_, c.val_dim(), s)))
+                gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
+            if (W.a_bf16 && W.b_bf16) gpu::gemv_bf16_pair(W.a_bf16, W.b_bf16, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
+            else if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
+            else { L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s); }
+        }
         for (int j = 0; j < nseg; ++j) {
             const int sl = il + slots_of[j] * nl_ * T_;
             G& g = gdn_[sl];

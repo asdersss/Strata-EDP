@@ -1,16 +1,15 @@
 // include/strata/q4lite/q4_edp_prefill_batch.hpp - how one EDP prefill worker reads several prompts in one pass.
 //
-// No GPU. The serve loop (q4_serve_edp_batch.hpp) reads several prompts on one prefill worker. Prompts of the
-// same length, whose slices in a pass are the same length and all finish or all continue, go through
-// Q4Engine::forward_segments (the joint prefill the single-engine batch slots already use). Anything else is
-// read with forward() on that prompt's own slot, the same chunks a lone prompt uses. A GPU check of one
-// 128-token prompt beside one 4096-token prompt showed the shorter prompt's greedy ids diverge after the
-// hand-off when those two lengths share forward_segments. The longer prompt, and two prompts of equal length,
-// stayed exact. Each prompt still keeps its own slot and its own EDP1 / Q4A3 version 1 snapshot.
+// No GPU. The serve loop (q4_serve_edp_batch.hpp) reads several prompts on one prefill worker. Every pass with
+// two or more slices, including prompts of different lengths, goes through Q4Engine::forward_segments. The
+// tokens of the pass are one flat row. edp_prefill_cu_seqlens is the prefix sum of that row (where each prompt
+// starts and ends). Each token keeps its position inside its own prompt. Attention, GDN, KV, PLE and the indexer
+// stay on that prompt's slot. The first-token logits are the last token of a slice that finishes its prompt.
+// A long prompt can take several passes. The next pass continues from the KV already written.
 //
 // A pass holds at most `chunk` rows. The shortest remainder is served first, and the rows are shared the same way
 // as q4_serve_batch.hpp (one chunk of rows for every prompt that is still being read). Tokens of one prompt stay
-// in order and are never read twice.
+// in order and are never read twice. Each prompt still keeps its own slot and its own EDP1 / Q4A3 version 1 snapshot.
 #pragma once
 
 #include <algorithm>
@@ -72,26 +71,12 @@ inline bool plan_edp_prefill_pass(const std::vector<EdpPrefillCursor>& items, in
     return !out.empty();
 }
 
-// True when every prompt has the same length. The serve loop then keeps the joint schedule. Different lengths
-// are each read with the single-prompt forward, so a short prompt is not placed in front of a longer one.
-inline bool edp_prefill_same_length(const std::vector<EdpPrefillCursor>& items) {
-    if (items.empty()) return true;
-    const int goal = items[0].goal;
-    for (const EdpPrefillCursor& item : items)
-        if (item.goal != goal) return false;
-    return true;
-}
-
-// True when this pass may call forward_segments. One slice is the single-prompt forward. Two or more slices
-// may share a forward only when they have the same length and they all finish or all continue. A shorter slice
-// is first in the activation buffer; that is the case that disagreed with reading the short prompt alone.
-inline bool edp_prefill_joint_pass(const std::vector<EdpPrefillSlice>& slices) {
-    if (slices.size() < 2) return false;
-    const int n = slices[0].n;
-    const int want = slices[0].want;
-    for (size_t i = 1; i < slices.size(); ++i)
-        if (slices[i].n != n || slices[i].want != want) return false;
-    return true;
+// Prefix sum of one pass. loc[0] is 0, loc[j] is where slice j starts in the flat row, and loc.back() is the
+// number of tokens. This is the boundary a packed prefill uses (query_start_loc / cu_seqlens).
+inline std::vector<int> edp_prefill_cu_seqlens(const std::vector<EdpPrefillSlice>& slices) {
+    std::vector<int> loc(slices.size() + 1, 0);
+    for (size_t j = 0; j < slices.size(); ++j) loc[j + 1] = loc[j] + slices[j].n;
+    return loc;
 }
 
 inline void edp_prefill_advance(std::vector<EdpPrefillCursor>& items, const std::vector<EdpPrefillSlice>& slices) {

@@ -12,6 +12,37 @@
 
 namespace strata::q4lite::gpu {
 
+// One request's rows in a packed prefill step. row0 is the prefix sum (vLLM query_start_loc, FlashAttention cu_seqlens).
+struct SegSpan { int row0 = 0; int n = 0; };
+
+// Set while one forward holds several requests whose scheduled lengths differ. Cleared before the function returns.
+// dense_gemm then launches once per request, so each request's rows pick the tile, the K split and the FP8 cutoff
+// of a forward of that many tokens. Equal lengths leave this unset: one packed GEMM already matches that case.
+void seg_span_set(const SegSpan* spans, int nspan, int packed_n);
+void seg_span_clear();
+bool seg_span_active(int N);
+void seg_span_pause(bool on);
+const SegSpan* seg_span_ptr();
+int seg_span_count();
+
+// If this N is the packed step, run fn(row0, n) for each request and set ran. Otherwise ran stays false.
+template <class F>
+inline bool seg_span_run(int N, F&& fn, bool& ran) {
+    ran = false;
+    if (!seg_span_active(N)) return true;
+    const SegSpan* sp = seg_span_ptr();
+    const int ns = seg_span_count();
+    if (ns < 2 || ns > 64 || sp == nullptr) return true;
+    SegSpan local[64];
+    for (int i = 0; i < ns; ++i) local[i] = sp[i];
+    seg_span_pause(true);
+    bool ok = true;
+    for (int i = 0; i < ns && ok; ++i) ok = fn(local[i].row0, local[i].n);
+    seg_span_pause(false);
+    ran = true;
+    return ok;
+}
+
 extern int g_dense_tc_min_n;   // 0 = off; batches with at least this many tokens use dense_gemm
 extern int g_dense_tc_mode;    // activation split: 0 / 1 / 4 (see above)
 extern int g_pf_i8_moe;        // STRATA_Q4_PF_I8: routed experts of prefill batches on the int8 tensor cores (CUDA sm_80+): 0 = off (fp16 tensor cores), 1 = one int8 activation slice, 2 = two slices

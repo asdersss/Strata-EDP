@@ -22,7 +22,7 @@ void nvfp4_attention(const float* q, const uint8_t* k_codes, const uint8_t* v_co
                      int cap, int N, int nh, int nkv, int hd, float* scratch, int scratch_queries, float* attn,
                      cudaStream_t stream);
 
-// Prompt attention for N >= 8, head dim 256, 1..16 query heads per KV head, sm_75+. Returns false
+// Prompt attention for N >= 8, head dim 256, 8 query heads per KV head, sm_75+. Returns false
 // when the shape or the device cannot run it, and the caller keeps the split-K kernel. No host sync.
 bool nvfp4_prompt_attention(const float* q, const uint8_t* k_codes, const uint8_t* v_codes, const uint8_t* k_scales,
                             const uint8_t* v_scales, const float* gs, const int32_t* sel, const int32_t* steps, int step_stride,

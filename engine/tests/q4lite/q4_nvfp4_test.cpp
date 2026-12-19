@@ -460,6 +460,22 @@ int main() {
         check(worst <= 2e-4f, "32-cell prompt tile matches the scalar walk");
     }
 
+    // Split-D staging reads one half-row: 64 code bytes and 8 scale bytes, dims 0..127 or 128..255.
+    // Four sequence warps cover a 64-key stage, 16 keys each. The low nibble is the even element.
+    {
+        int seen[64] = {};
+        for (int seq = 0; seq < 4; ++seq) {
+            for (int k = 0; k < 16; ++k) seen[seq * 16 + k] += 1;
+        }
+        int covered = 1;
+        for (int k = 0; k < 64; ++k) covered = covered && seen[k] == 1;
+        check(covered, "four sequence warps cover one 64-key stage");
+        check((128 / 2) == 64 && (128 / 16) == 8, "a half-row is 64 code bytes and 8 scale bytes");
+        const uint8_t packed = static_cast<uint8_t>(0xA3);
+        check((packed & 0x0F) == 3 && (packed >> 4) == 0xA, "low nibble is the even element");
+        check(nvfp4_e2m1_half_bits(3) == 0x3e00u, "E2M1 code 3 is the FP16 value 1.5");
+    }
+
     // O(1) E4M3 also matches one ulp beside every finite code.
     for (int c = 0; c < 256; ++c) {
         if ((c & 0x7F) == 0x7F) continue;

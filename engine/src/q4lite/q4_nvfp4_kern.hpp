@@ -12,8 +12,11 @@ void nvfp4_append(uint8_t* k_codes, uint8_t* v_codes, uint8_t* k_scales, uint8_t
                   const float* k, const float* v, const int32_t* steps, int step_stride, int N, int nkv, int hd,
                   cudaStream_t stream);
 
-// Selected-token attention. Dequantizes E2M1 on the fly (portable; not the Blackwell FP4 MMA).
+// Selected-token attention. Split-K over chunks of 64 cells, same scratch layout as the int8
+// decode kernel: per query, chunks * nh * (256 + 2) + 64 floats. `scratch_queries` is how many
+// queries that scratch holds. A null scratch, or a head dim other than 256, uses the one-warp path.
 // q and attn are [N, nh, hd]. sel is [N, cap]. steps[t * step_stride + 3] is the selection width.
 void nvfp4_attention(const float* q, const uint8_t* k_codes, const uint8_t* v_codes, const uint8_t* k_scales,
                      const uint8_t* v_scales, const float* gs, const int32_t* sel, const int32_t* steps, int step_stride,
-                     int cap, int N, int nh, int nkv, int hd, float* attn, cudaStream_t stream);
+                     int cap, int N, int nh, int nkv, int hd, float* scratch, int scratch_queries, float* attn,
+                     cudaStream_t stream);

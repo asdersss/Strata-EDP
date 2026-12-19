@@ -78,6 +78,56 @@ int main() {
         check(std::fabs(out[static_cast<size_t>(i)] - vec[static_cast<size_t>(i)]) <= 0.5f * amax + 1e-4f, "block error stays inside half the fp4 range");
     check(vs[0] != vs[3] || vc[0] != vc[24], "two blocks are stored apart");
 
+    // Fast E4M3 encode must match the 256-code reference, including ties.
+    for (int c = 0; c < 256; ++c) {
+        if ((c & 0x7F) == 0x7F) continue;
+        const float v = nvfp4_e4m3_to_f32(static_cast<uint8_t>(c));
+        check(nvfp4_f32_to_e4m3(v) == nvfp4_f32_to_e4m3_ref(v), "fast E4M3 matches the reference on a code");
+        check(nvfp4_f32_to_e4m3(v) == static_cast<uint8_t>(c) || nvfp4_e4m3_to_f32(nvfp4_f32_to_e4m3(v)) == v,
+              "a stored E4M3 value encodes back to itself or to the same float");
+    }
+    for (int c = 0; c < 0x7E; ++c) {
+        const float a = nvfp4_e4m3_to_f32(static_cast<uint8_t>(c));
+        const float b = nvfp4_e4m3_to_f32(static_cast<uint8_t>(c + 1));
+        const float mid = 0.5f * (a + b);
+        check(nvfp4_f32_to_e4m3(mid) == nvfp4_f32_to_e4m3_ref(mid), "fast E4M3 matches the reference on a midpoint");
+        check(nvfp4_f32_to_e4m3(-mid) == nvfp4_f32_to_e4m3_ref(-mid), "fast E4M3 matches the reference on a negative midpoint");
+        const float below = mid - (mid - a) * 0.25f;
+        const float above = mid + (b - mid) * 0.25f;
+        check(nvfp4_f32_to_e4m3(below) == nvfp4_f32_to_e4m3_ref(below), "fast E4M3 matches below a midpoint");
+        check(nvfp4_f32_to_e4m3(above) == nvfp4_f32_to_e4m3_ref(above), "fast E4M3 matches above a midpoint");
+    }
+    uint32_t rng = 1;
+    for (int i = 0; i < 20000; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        const float x = (static_cast<int>(rng >> 8) % 20001 - 10000) * 0.05f;
+        check(nvfp4_f32_to_e4m3(x) == nvfp4_f32_to_e4m3_ref(x), "fast E4M3 matches the reference on a sample");
+    }
+
+    // 16-lane quant: the same amax reduction and pair packing the CUDA half-warp uses.
+    float lane_x[16];
+    for (int i = 0; i < 16; ++i) lane_x[i] = ((i * 13) % 17) * 0.37f - 2.4f;
+    float lane_amax = 0.f;
+    for (int step = 0; step < 16; ++step) {
+        const float a = lane_x[step] < 0.f ? -lane_x[step] : lane_x[step];
+        if (a > lane_amax) lane_amax = a;
+    }
+    uint8_t ref_codes[8], ref_scale = 0;
+    nvfp4_quant_block(lane_x, ref_codes, &ref_scale, 1.f);
+    check(nvfp4_scale_from_amax(lane_amax, 1.f) == ref_scale, "half-warp amax gives the block scale");
+    const float dec = nvfp4_e4m3_to_f32(ref_scale);
+    for (int j = 0; j < 8; ++j)
+        check(nvfp4_pack_pair(lane_x[2 * j], lane_x[2 * j + 1], dec) == ref_codes[j], "pair pack matches the block quant");
+
+    uint8_t packed_codes[8];
+    nvfp4_quant_block(lane_x, packed_codes, &ref_scale, 1.f);
+    uint32_t word = 0;
+    for (int j = 0; j < 4; ++j) word |= static_cast<uint32_t>(packed_codes[j]) << (8 * j);
+    float wide[8], narrow[16];
+    nvfp4_dequant_u32(word, ref_scale, 1.f, wide);
+    nvfp4_dequant_block(packed_codes, ref_scale, 1.f, narrow);
+    for (int i = 0; i < 8; ++i) check(wide[i] == narrow[i], "uint32 dequant matches the byte dequant");
+
     check(nvfp4_attention_kv_bytes_per_token() == 5760, "attention KV is 5760 bytes per token");
     check(nvfp4_indexer_pooled_bytes_per_token() == 1280, "indexer pooled keys stay 1280 bytes per token");
     check(nvfp4_attention_kv_bytes_per_token() + nvfp4_indexer_pooled_bytes_per_token() == 7040, "variable snapshot is 7040 bytes per token");

@@ -23,13 +23,15 @@ The pools are token-major, so the first `per_cell * pos` bytes are exactly token
 
 That is 576 bytes per token per attention layer, and **5,760 bytes per token** across the 10 layers. q4_0 is also 5,760 bytes per token. It is a different layout (rotated `block_q4_0`, 18 bytes per 32 values) and a different format id (4, not 7).
 
-Quantize happens when a token is written, in prefill chunks and in decode. Attention dequantizes those nibbles while it scores the selected tokens. The selection is a sparse list, so this path does not use the Blackwell `mma.sync` E2M1 instruction. The dequant is the same E2M1 / E4M3 math on every selected cell, then an fp32 dot and softmax with scale `1/sqrt(256)`.
+Quantize happens when a token is written, in prefill chunks and in decode. Sixteen lanes take one 16-value block. The block maximum is four `__shfl_xor_sync` steps. The scale and the packed bytes are the same bytes the scalar quantizer writes. Attention dequantizes those nibbles while it scores the selected tokens. The selection is a sparse list, so this path does not use the Blackwell `mma.sync` E2M1 instruction. Hardware `cvt` rounding is not the tie rule of this cache, so the kernel uses a register table for E2M1 and a binary search for E4M3. The search matches the 256-code reference, including ties.
+
+Attention is split-K, the same shape as the int8 decode kernel. One block takes 64 selected cells, one KV head and one query. The grid is `(ceil(cap / 64), kv heads, queries)`, 256 threads. A second kernel merges the chunks with the usual log-sum-exp rescale. The partials sit in the attention scratch the int8 path already allocates: per query, `chunks * heads * (256 + 2) + 64` floats. There is no host sync inside the launch, so a decode graph can capture it. A head dim other than 256, or a call with no scratch, uses a one-warp fallback.
 
 `--kv nvfp4` does not run on the paged KV arena. That start fails with `--kv nvfp4 does not run on the paged KV arena`. The Blackwell single-stream batch graph stays on fp16, int8 and fp8. A parallel nvfp4 decode uses the per-slot path.
 
 ## What else is in the snapshot
 
-The QSA indexer pooled keys stay fp32. They are one 128-wide vector per 4 tokens per attention layer: **1,280 bytes per token**. Quantizing them would change which tokens attention reads. The indexer tail, dead key and block position are unchanged.
+The QSA indexer pooled keys stay fp32. They are one 128-wide vector per 4 tokens per attention layer: **1,280 bytes per token**. The score kernels, the tensor-core scorer, the two-pass scorer, the tree window and the snapshot all read `float`. An fp16 or bf16 pool would be 640 bytes per token and would save 80 MiB at 128k and 640 MiB at 1M, and it would change the dots that pick the top-k. No fp16 pooled path exists today. This change leaves the keys in fp32. The indexer tail, dead key and block position are unchanged.
 
 Variable bytes per token (attention K/V plus indexer pooled keys):
 
@@ -44,13 +46,31 @@ MTP, when both workers were started with it, stores the same four pools and then
 
 ## Memory
 
-GiB below is 2^30 bytes. 1M is 1,048,576 tokens. These are buffer sizes, not a speed.
+GiB below is 2^30 bytes. MiB is 2^20 bytes. 1M is 1,048,576 tokens. These are buffer sizes, not a speed.
 
-| Context | nvfp4 attention K/V | int8 attention K/V | Indexer pooled (both) |
+`--kv nvfp4` allocates only the NVFP4 code and scale pools. It does not also allocate the fp16 or int8 K/V pools. On a card whose driver can map virtual memory, the default is elastic KV: 8,192 cells are mapped at start (`--kv-init-cells`), and the pools grow with the context. That is why a load reading can look almost the same for int8 and nvfp4, and why the peak grows while the prompt is read.
+
+Per attention layer the live pools are:
+
+| Buffer | Formula |
+| --- | --- |
+| K codes, V codes | `max_ctx * 2 * 128` bytes each |
+| K scales, V scales | `max_ctx * 2 * 16` bytes each |
+| Indexer pooled keys | `(max_ctx / 4 + 1) * 128 * 4` bytes |
+| Page table | `(max_ctx / 4) * 4` bytes |
+
+Ten layers, at the context lengths below. Elastic mapping rounds each pool up to the driver granule, usually 2 MiB, so the mapped size is a little larger than the formula.
+
+| Context | nvfp4 K/V, 10 layers | int8 K/V, 10 layers | Indexer pooled, 10 layers |
 | --- | --- | --- | --- |
-| 32,768 | 180 MiB | 330 MiB | 40 MiB |
-| 131,072 | 720 MiB | 1,320 MiB | 160 MiB |
-| 1,048,576 | 5.625 GiB | 10.3125 GiB | 1.25 GiB |
+| 131,204 | 721 MiB | 1,321 MiB | 160 MiB |
+| 1,048,576 | 5,760 MiB | 10,560 MiB | 1,280 MiB |
+
+The attention scratch is the same for both formats. `sel_scores` is `256 * (max_ctx/4 + 2)` floats: 32 MiB at 131,204 and 256 MiB at 1,048,576. The split-K partials are `attn_batch` copies of `chunks * 16 * 258 + 64` floats, with `cap` 2,051 and `attn_batch` 32, about 17 MiB. Neither buffer is a full-context fp32 copy of K or V.
+
+The fixed device state does not follow the prompt: 30 GDN recurrent states 62,914,560 bytes, 30 GDN conv histories 2,949,120 bytes, PLE conv history 294,912 bytes. Model weights sit on top of that and are the same for int8 and nvfp4.
+
+A GPU run of the previous commit measured, at max context 131,204: int8 load 25,835 MiB and peak 27,235 MiB; nvfp4 load 25,795 MiB and peak 26,635 MiB. The 840 MiB nvfp4 rise from load to peak matches elastic growth from 8,192 cells (about 676 MiB of K/V and 150 MiB of indexer). The 600 MiB peak gap against int8 is the K/V size difference. At `--max-context 1048576` the same run measured nvfp4 load 27,377 MiB and peak 31,087 MiB. The formula for a full 1,048,544-token fill is about 5,760 MiB of K/V plus 1,280 MiB of indexer above a small elastic start. The measured rise was 3,710 MiB, so that peak needs a remeasure that also records the elastic mapped bytes. This page does not treat 3,710 MiB as a second copy of the cache: the code has no full-length dequant buffer.
 
 At 1M tokens the attention pools alone are 4.6875 GiB smaller with nvfp4 (4,800 bytes per token). The variable total, attention plus indexer, is 6.875 GiB for nvfp4 and 11.5625 GiB for int8. The GDN state, the PLE history and the 80 scale bytes sit on top of that and do not grow with the prompt.
 
@@ -62,9 +82,11 @@ Qwen4-35B-A3B's own context is 1,048,576 tokens. The model card and the Hugging 
 
 The setup launcher is a separate clamp. For a `.strata` build it passes at most 524288 unless the installed engine reports the `context_1m` feature (engine 0.1.75 and newer in `qwen4_family.py`). The binary itself does not apply that clamp. A GGUF launch path already forwards `--max-context 1048576`.
 
-## What was not run on a GPU
+## What the GPU still has to remeasure
 
-This change was built and checked on a machine with no CUDA device. The quant math, the snapshot bytes and the router tests ran. The CUDA kernels, token agreement, speed and peak memory did not.
+A later commit replaced the one-warp attention kernel. That first kernel walked every selected cell in one warp per query head, reduced the score in one lane, and loaded codes one byte at a time. Prefill used the same kernel and did not enter the int8 tensor-core prompt path. On one RTX 5090 that measured decode 21.5 tok/s against int8 191–197 tok/s, and 128k prefill 4,146 tok/s against int8 9,965 tok/s. Those numbers are the old kernel. The split-K kernel has not been run on a GPU in this change.
+
+The targets for the remeasure are decode at least 180 tok/s and 128k prefill at least 9,000 tok/s, temperature 0, chunk 1024, no MTP. Prefill still does not use the Blackwell tensor-core prompt kernel, so the prefill number may land short of int8 even after the split-K change. Record token agreement as well as speed and peak memory.
 
 On a machine with an RTX 5090 (sm_120):
 

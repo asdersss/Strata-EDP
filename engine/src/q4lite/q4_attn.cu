@@ -240,8 +240,10 @@ bool carve_nv_gs(uint8_t*& p, AttnState& o) {
     return cudaMemcpy(o.nv_gs, ones, sizeof ones, cudaMemcpyHostToDevice) == cudaSuccess;
 }
 
-void nvfp4_attend(const AttnShape& s, const AttnState& st, const float* q, const int32_t* sel, const int32_t* steps, int cap, int N, float* attn, cudaStream_t stream) {
-    nvfp4_attention(q, st.k_nv, st.v_nv, st.k_nv_sc, st.v_nv_sc, st.nv_gs, sel, steps, K::kStepCount, cap, N, s.nh, s.nkv, s.hd, attn, stream);
+void nvfp4_attend(const AttnShape& s, const AttnState& st, const float* q, const int32_t* sel, const int32_t* steps, int cap, int N, float* scratch,
+                  int scratch_queries, float* attn, cudaStream_t stream) {
+    nvfp4_attention(q, st.k_nv, st.v_nv, st.k_nv_sc, st.v_nv_sc, st.nv_gs, sel, steps, K::kStepCount, cap, N, s.nh, s.nkv, s.hd, scratch, scratch_queries,
+                    attn, stream);
 }
 
 // KV append of N tokens whose step records (kStepCount ints each, position in kStepPos, on the device) are `steps`: N == 1 is the decode token (the *_step kernels), N > 1 a
@@ -887,7 +889,7 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
         if (kv_is_seal(st.kv_fmt)) {
             sealkv_attention(st.seal, sc.q, sc.sel_ids, sc.steps, K::kStepCount, sc.cap, N, s.nh, s.nkv, s.hd, sc.attn_scratch, sc.attn, stream);
         } else if (st.kv_fmt == kKvNvfp4) {
-            nvfp4_attend(s, st, sc.q, sc.sel_ids, sc.steps, sc.cap, N, sc.attn, stream);
+            nvfp4_attend(s, st, sc.q, sc.sel_ids, sc.steps, sc.cap, N, sc.attn_scratch, sc.attn_batch, sc.attn, stream);
         } else {
             if (st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.q, (int64_t) N * s.nh, stream);   // <Hq, Hk> = <q, k>
             const K::QsaAttnPools pools = pools_of(st);
@@ -981,7 +983,7 @@ bool attn_decode_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
         if (kv_is_seal(st.kv_fmt)) {
             sealkv_attention(st.seal, sc.q, sc.sel_ids, d.steps, K::kStepCount, sc.cap, 1, s.nh, s.nkv, s.hd, sc.attn_scratch, sc.attn, stream);
         } else if (st.kv_fmt == kKvNvfp4) {
-            nvfp4_attend(s, st, sc.q, sc.sel_ids, d.steps, sc.cap, 1, sc.attn, stream);
+            nvfp4_attend(s, st, sc.q, sc.sel_ids, d.steps, sc.cap, 1, sc.attn_scratch, sc.attn_batch, sc.attn, stream);
         } else {
             if (st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.q, (int64_t) s.nh, stream);
             K::qsa_decode_attn_batch(sc.q, pools_of(st), sc.sel_ids, d.steps, sc.cap, q, sc.attn_scratch, sc.attn, 1, stream);
@@ -1146,7 +1148,7 @@ bool attn_window_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
                                  sc.attn_scratch, sc.attn + (size_t) t0 * s.q_width(), stream);
             }
         } else if (st.kv_fmt == kKvNvfp4) {
-            nvfp4_attend(s, st, sc.q, sc.sel_ids, d.steps, sc.cap, n, sc.attn, stream);
+            nvfp4_attend(s, st, sc.q, sc.sel_ids, d.steps, sc.cap, n, sc.attn_scratch, sc.attn_batch, sc.attn, stream);
         } else {
             const K::QsaAttnPools pools = pools_of(st);
             for (int t0 = 0; t0 < n; t0 += sc.attn_batch) {
@@ -1459,7 +1461,7 @@ bool attn_window_tree_dev(const AttnShape& s, const AttnWeights& w, const AttnSt
         if (kv_is_seal(st.kv_fmt)) {
             sealkv_attention(st.seal, sc.q, sc.sel_ids, d.steps, K::kStepCount, sc.cap, n, s.nh, s.nkv, s.hd, sc.attn_scratch, sc.attn, stream);
         } else if (st.kv_fmt == kKvNvfp4) {
-            nvfp4_attend(s, st, sc.q, sc.sel_ids, d.steps, sc.cap, n, sc.attn, stream);
+            nvfp4_attend(s, st, sc.q, sc.sel_ids, d.steps, sc.cap, n, sc.attn_scratch, sc.attn_batch, sc.attn, stream);
         } else {
             K::qsa_decode_attn_batch(sc.q, pools_of(st), sc.sel_ids, d.steps, sc.cap, q, sc.attn_scratch, sc.attn, n, stream);
             if (st.kv_fmt == kKvK8V4 || st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.attn, (int64_t) n * s.nh, stream);
@@ -1844,7 +1846,8 @@ bool attn_decode_batch_slots(const AttnShape& s, const AttnWeights& w, const Att
         if (kv_fmt == kKvNvfp4) {
             for (int r = 0; r < B; ++r)
                 nvfp4_attend(s, *sts[r], sc.q + (size_t) r * s.q_width(), sc.sel_ids + (size_t) r * sc.cap,
-                             sc.steps + (size_t) r * K::kStepCount, sc.cap, 1, sc.attn + (size_t) r * s.q_width(), stream);
+                             sc.steps + (size_t) r * K::kStepCount, sc.cap, 1, sc.attn_scratch, sc.attn_batch,
+                             sc.attn + (size_t) r * s.q_width(), stream);
         } else {
             if (kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.q, (int64_t) B * s.nh, stream);
             for (int r0 = 0; r0 < B; r0 += K::kAttnRowsMax) {

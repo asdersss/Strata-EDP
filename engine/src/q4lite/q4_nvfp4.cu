@@ -2,10 +2,9 @@
 //
 // On an sm_120 card the int8 decode kernel is the Daily kernel: two selected cells scored
 // together, one shuffle tree for the query heads, cell-major probabilities, four value
-// loads in flight. Prefill of this model uses that same kernel, because the 24-head
-// prompt kernel refuses 16 query heads and the Blackwell GQA-16 prompt kernel is opt-in.
-// This kernel follows that structure. Codes are read as aligned uint32 words (eight
-// E2M1 values). int8 and fp16 kernels are not entered.
+// loads in flight. Decode (N = 1) follows that structure. A prefill of 8 or more queries
+// uses the prompt kernel in q4_nvfp4_prompt.cu. Codes are read as aligned uint32 words
+// (eight E2M1 values). int8 and fp16 kernels are not entered.
 #include "q4_nvfp4_kern.hpp"
 
 #include "strata/q4lite/q4_nvfp4.hpp"
@@ -110,10 +109,19 @@ __global__ void nvfp4_append_kernel(uint8_t* k_codes, uint8_t* v_codes, uint8_t*
     if (!(global > 0.f)) global = 1.f;
 
     float x = 0.f;
-    if (live) {
+    // One float4 per four lanes. The block is 16 floats, so the row offset blk * 16 is aligned.
+    float4 pack = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (live && (lane & 3) == 0) {
         const float* src = (is_v ? v : k) + (static_cast<size_t>(t) * nkv + kvh) * hd + blk * 16;
-        x = src[lane];
+        pack = *reinterpret_cast<const float4*>(src + lane);
     }
+    const unsigned load_mask = (threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu;
+    const int src_lane = static_cast<int>(threadIdx.x) & ~3;
+    const float p0 = __shfl_sync(load_mask, pack.x, src_lane);
+    const float p1 = __shfl_sync(load_mask, pack.y, src_lane);
+    const float p2 = __shfl_sync(load_mask, pack.z, src_lane);
+    const float p3 = __shfl_sync(load_mask, pack.w, src_lane);
+    if (live) x = (lane & 3) == 0 ? p0 : (lane & 3) == 1 ? p1 : (lane & 3) == 2 ? p2 : p3;
     const float amax = halfwarp_max(x < 0.f ? -x : x);
     const uint8_t sc = strata::q4lite::nvfp4_scale_from_amax(amax, global);
     const float dec = strata::q4lite::nvfp4_e4m3_to_f32(sc) * global;
@@ -421,6 +429,9 @@ void nvfp4_attention(const float* q, const uint8_t* k_codes, const uint8_t* v_co
                      float* scratch, int scratch_queries, float* attn, cudaStream_t stream) {
     if (!q || !k_codes || !v_codes || !k_scales || !v_scales || !sel || !steps || !attn) return;
     if (N < 1 || nh < 1 || nkv < 1 || hd < 16 || hd > 256 || (hd % 16) != 0 || (nh % nkv) != 0 || cap < 1) return;
+    if (N >= 8 && nvfp4_prompt_attention(q, k_codes, v_codes, k_scales, v_scales, gs, sel, steps, step_stride, cap, N, nh, nkv, hd, attn,
+                                         stream))
+        return;
     const int G = nh / nkv;
     const bool split = scratch && scratch_queries > 0 && hd == HD && G >= 1 && G <= GMAX;
     if (!split) {

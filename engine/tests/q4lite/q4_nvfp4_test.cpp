@@ -378,6 +378,99 @@ int main() {
         check(worst <= 2e-4f, "2-cell cell-major attention matches the scalar walk");
     }
 
+    // E2M1 codebook bits are the exact FP16 values the prompt kernel stores.
+    auto half_bits_to_f32 = [](uint16_t h) {
+        const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+        const int exp = (h >> 10) & 0x1F;
+        const int man = h & 0x3FF;
+        if (exp == 0 && man == 0) return nvfp4_bits_to_f32(sign);
+        // The codebook values are all normal FP16 numbers, or zero.
+        const uint32_t bits = sign | (static_cast<uint32_t>(exp - 15 + 127) << 23) | (static_cast<uint32_t>(man) << 13);
+        return nvfp4_bits_to_f32(bits);
+    };
+    for (int nib = 0; nib < 16; ++nib) {
+        const float got = half_bits_to_f32(nvfp4_e2m1_half_bits(nib));
+        check(got == nvfp4_e2m1_to_f32(nib), "E2M1 half bits match the FP32 codebook");
+        check(nvfp4_e2m1_to_f32(nib) * 448.f <= 65504.f && nvfp4_e2m1_to_f32(nib) * 448.f >= -65504.f,
+              "E2M1 times the largest E4M3 scale fits in FP16");
+    }
+
+    // Prompt-tile math: dequant each selected cell once to exact E2M1, apply the E4M3 scale per 16 dims,
+    // and match the scalar FP32 walk. Chunks of 32 match the prompt kernel.
+    auto attend_tile = [&](const float* qv, const uint8_t* kc, const uint8_t* vc, const uint8_t* ks, const uint8_t* vs,
+                          const int* sel, int n, float* out) {
+        const int hd = 256, chunk = 32;
+        const float scale = 1.f / std::sqrt(static_cast<float>(hd));
+        float m = -1.0e30f, lse = 0.f;
+        std::vector<float> acc(static_cast<size_t>(hd), 0.f);
+        for (int c0 = 0; c0 < n; c0 += chunk) {
+            const int nh = std::min(chunk, n - c0);
+            float k_tile[32][256], v_tile[32][256], ks_tile[32][16], vs_tile[32][16];
+            for (int c = 0; c < nh; ++c) {
+                const int cell = sel[c0 + c];
+                for (int g = 0; g < 16; ++g) {
+                    ks_tile[c][g] = nvfp4_e4m3_to_f32(ks[cell * 16 + g]);
+                    vs_tile[c][g] = nvfp4_e4m3_to_f32(vs[cell * 16 + g]);
+                    for (int j = 0; j < 16; ++j) {
+                        const int d = g * 16 + j;
+                        const uint8_t kb = kc[cell * 128 + (d >> 1)];
+                        const uint8_t vb = vc[cell * 128 + (d >> 1)];
+                        const int kn = (d & 1) ? (kb >> 4) : (kb & 0x0F);
+                        const int vn = (d & 1) ? (vb >> 4) : (vb & 0x0F);
+                        k_tile[c][d] = half_bits_to_f32(nvfp4_e2m1_half_bits(kn));
+                        v_tile[c][d] = half_bits_to_f32(nvfp4_e2m1_half_bits(vn));
+                    }
+                }
+            }
+            float scores[32];
+            float m2 = m;
+            for (int c = 0; c < nh; ++c) {
+                float dot = 0.f;
+                for (int g = 0; g < 16; ++g) {
+                    float part = 0.f;
+                    for (int j = 0; j < 16; ++j) part += qv[g * 16 + j] * k_tile[c][g * 16 + j];
+                    dot += part * ks_tile[c][g];
+                }
+                scores[c] = dot * scale;
+                m2 = std::max(m2, scores[c]);
+            }
+            const float alpha = std::exp(m - m2);
+            lse *= alpha;
+            for (int d = 0; d < hd; ++d) acc[static_cast<size_t>(d)] *= alpha;
+            for (int c = 0; c < nh; ++c) {
+                const float e = std::exp(scores[c] - m2);
+                lse += e;
+                for (int d = 0; d < hd; ++d)
+                    acc[static_cast<size_t>(d)] += e * v_tile[c][d] * vs_tile[c][d >> 4];
+            }
+            m = m2;
+        }
+        const float inv = lse > 0.f ? 1.f / lse : 0.f;
+        for (int d = 0; d < hd; ++d) out[d] = acc[static_cast<size_t>(d)] * inv;
+    };
+    for (int n : counts) {
+        std::vector<int> sel(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) sel[static_cast<size_t>(i)] = (i * 7) % cells;
+        float ref[256], got[256];
+        attend_ref(q.data(), kcodes.data(), vcodes.data(), kscales.data(), vscales.data(), sel.data(), n, ref);
+        attend_tile(q.data(), kcodes.data(), vcodes.data(), kscales.data(), vscales.data(), sel.data(), n, got);
+        float worst = 0.f;
+        for (int d = 0; d < 256; ++d) worst = std::max(worst, std::fabs(ref[d] - got[d]));
+        if (worst > 2e-4f) std::fprintf(stderr, "tile attention cells %d worst diff %g\n", n, worst);
+        check(worst <= 2e-4f, "32-cell prompt tile matches the scalar walk");
+    }
+
+    // O(1) E4M3 also matches one ulp beside every finite code.
+    for (int c = 0; c < 256; ++c) {
+        if ((c & 0x7F) == 0x7F) continue;
+        const float v = nvfp4_e4m3_to_f32(static_cast<uint8_t>(c));
+        const uint32_t bits = nvfp4_float_bits(v);
+        const float up = nvfp4_bits_to_f32(bits + 1u);
+        const float dn = bits > 0 ? nvfp4_bits_to_f32(bits - 1u) : v;
+        check(nvfp4_f32_to_e4m3(up) == nvfp4_f32_to_e4m3_ref(up), "fast E4M3 matches one ulp above a code");
+        check(nvfp4_f32_to_e4m3(dn) == nvfp4_f32_to_e4m3_ref(dn), "fast E4M3 matches one ulp below a code");
+    }
+
     check(nvfp4_attention_kv_bytes_per_token() == 5760, "attention KV is 5760 bytes per token");
     check(nvfp4_indexer_pooled_bytes_per_token() == 1280, "indexer pooled keys stay 1280 bytes per token");
     check(nvfp4_attention_kv_bytes_per_token() + nvfp4_indexer_pooled_bytes_per_token() == 7040, "variable snapshot is 7040 bytes per token");

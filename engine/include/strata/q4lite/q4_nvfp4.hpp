@@ -44,6 +44,14 @@ Q4_NVFP4_HD inline float nvfp4_e2m1_to_f32(int nibble) {
     return (nibble & 8) ? -m : m;
 }
 
+// E2M1 is exact in FP16. The prompt kernel stores these bits and scales in FP32.
+Q4_NVFP4_HD inline uint16_t nvfp4_e2m1_half_bits(int nibble) {
+    const uint16_t mag[8] = {0x0000u, 0x3800u, 0x3c00u, 0x3e00u, 0x4000u, 0x4200u, 0x4400u, 0x4600u};
+    uint16_t h = mag[nibble & 7];
+    if (nibble & 8) h = static_cast<uint16_t>(h | 0x8000u);
+    return h;
+}
+
 Q4_NVFP4_HD inline int nvfp4_e2m1_nearest(float x) {
     const float ax = x < 0.f ? -x : x;
     int mag = 7;
@@ -64,6 +72,15 @@ Q4_NVFP4_HD inline float nvfp4_bits_to_f32(uint32_t u) {
     } x;
     x.u = u;
     return x.f;
+}
+
+Q4_NVFP4_HD inline uint32_t nvfp4_float_bits(float x) {
+    union {
+        float f;
+        uint32_t u;
+    } v;
+    v.f = x;
+    return v.u;
 }
 
 // E4M3 (fn): bias 7, 3 mantissa bits, no infinity. 0x7F is NaN and decodes as 0.
@@ -108,34 +125,41 @@ Q4_NVFP4_HD inline uint8_t nvfp4_f32_to_e4m3_ref(float x) {
     return best;
 }
 
-// Same rounding as nvfp4_f32_to_e4m3_ref. Positive E4M3 codes 0x00..0x7E increase with the code, so a
-// binary search finds the nearest magnitude in a few steps instead of 256 decodes. Hardware
-// cvt.rn.satfinite.e2m1 / E4M3 does not use this tie rule, so the cache does not call it.
+// Same rounding as nvfp4_f32_to_e4m3_ref: nearest finite code, ties to the smaller magnitude.
+// The binary32 fields give the code in one step. Hardware cvt.rn.satfinite E4M3 rounds a tie
+// to even, which is not this rule, so the cache does not call it. +0 and -0 both become +0.
 Q4_NVFP4_HD inline uint8_t nvfp4_f32_to_e4m3(float x) {
     if (!(x == x)) return 0;
     const uint8_t sign = (x < 0.f) ? 0x80 : 0;
-    float ax = x < 0.f ? -x : x;
+    const float ax = x < 0.f ? -x : x;
     if (ax >= 448.f) return static_cast<uint8_t>(sign | 0x7E);
-    int lo = 0, hi = 0x7E;
-    while (lo < hi) {
-        const int mid = (lo + hi + 1) >> 1;
-        if (nvfp4_e4m3_to_f32(static_cast<uint8_t>(mid)) <= ax) lo = mid;
-        else hi = mid - 1;
+    if (!(ax > 0.f)) return 0;
+    const uint32_t bits = nvfp4_float_bits(ax);
+    const int exp = static_cast<int>((bits >> 23) & 0xFFu);
+    const uint32_t man = bits & 0x7FFFFFu;
+    if (exp == 0) return 0;   // a binary32 subnormal is far below half of the smallest E4M3 step
+    const int e = exp - 127;
+    if (e < -6) {
+        // Subnormal E4M3: multiples of 2^-9. An exact half stays on the smaller code.
+        const float scaled = ax * 512.f;
+        int n = static_cast<int>(scaled);
+        const float frac = scaled - static_cast<float>(n);
+        if (frac > 0.5f) ++n;
+        if (n <= 0) return 0;
+        if (n >= 8) return static_cast<uint8_t>(sign | 0x08);
+        return static_cast<uint8_t>(sign | n);
     }
-    const uint8_t c0 = static_cast<uint8_t>(lo);
-    if (lo >= 0x7E) return static_cast<uint8_t>(sign | c0);
-    const uint8_t c1 = static_cast<uint8_t>(lo + 1);
-    const float v0 = nvfp4_e4m3_to_f32(c0);
-    const float v1 = nvfp4_e4m3_to_f32(c1);
-    const float d0 = ax - v0;
-    const float d1 = v1 - ax;
-    uint8_t pick = c0;
-    if (d1 < d0) pick = c1;
-    else if (d1 == d0) pick = (v1 < v0) ? c1 : c0;   // tie: smaller magnitude, then the smaller code (c0)
-    const uint8_t out = static_cast<uint8_t>(sign | pick);
-    // +0 and -0 have the same magnitude. The reference keeps the smaller code, which is +0.
-    if ((out & 0x7F) == 0) return 0;
-    return out;
+    int mant3 = static_cast<int>(man >> 20);
+    const uint32_t rest = man & 0xFFFFFu;
+    if (rest > (1u << 19)) ++mant3;   // tie (rest == 1<<19) keeps the smaller magnitude
+    int e4 = e + 7;
+    if (mant3 == 8) {
+        mant3 = 0;
+        ++e4;
+    }
+    // 0x7F is NaN. The largest finite code is 0x7E (448).
+    if (e4 >= 16 || (e4 == 15 && mant3 > 6)) return static_cast<uint8_t>(sign | 0x7E);
+    return static_cast<uint8_t>(sign | (e4 << 3) | mant3);
 }
 
 // 16 floats -> 8 code bytes + 1 scale byte. `global` is the per-tensor decode multiplier (1 for KV).
@@ -180,15 +204,6 @@ Q4_NVFP4_HD inline void nvfp4_pack_words(const uint8_t* codes8, uint32_t* words)
                (static_cast<uint32_t>(codes8[2]) << 16) | (static_cast<uint32_t>(codes8[3]) << 24);
     words[1] = static_cast<uint32_t>(codes8[4]) | (static_cast<uint32_t>(codes8[5]) << 8) |
                (static_cast<uint32_t>(codes8[6]) << 16) | (static_cast<uint32_t>(codes8[7]) << 24);
-}
-
-Q4_NVFP4_HD inline uint32_t nvfp4_float_bits(float x) {
-    union {
-        float f;
-        uint32_t u;
-    } v;
-    v.f = x;
-    return v.u;
 }
 
 // Eight E2M1 values from one aligned uint32 (four packed bytes) and one E4M3 scale.

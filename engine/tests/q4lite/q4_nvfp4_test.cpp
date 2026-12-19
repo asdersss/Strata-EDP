@@ -25,6 +25,24 @@ int main() {
     check(nvfp4_e4m3_to_f32(0x01) == 1.f / 512.f, "E4M3 subnormal");
     check(nvfp4_e4m3_to_f32(0x7E) == 448.f, "E4M3 max finite is 448");
     check(nvfp4_e4m3_to_f32(0x7F) == 0.f, "E4M3 NaN decodes as 0");
+    // Bit decode must match the arithmetic decode on every code, including the sign of a zero scale.
+    for (int c = 0; c < 256; ++c) {
+        const uint8_t code = static_cast<uint8_t>(c);
+        const int mag = code & 0x7F;
+        const int exp = mag >> 3;
+        const int man = mag & 7;
+        float ref = 0.f;
+        if (mag != 0x7F) {
+            if (exp == 0) ref = static_cast<float>(man) * (1.f / 512.f);
+            else {
+                ref = 1.f + static_cast<float>(man) * 0.125f;
+                for (int e = exp - 7; e > 0; --e) ref *= 2.f;
+                for (int e = exp - 7; e < 0; ++e) ref *= 0.5f;
+            }
+            if (code & 0x80) ref = -ref;
+        }
+        check(nvfp4_e4m3_to_f32(code) == ref, "bit E4M3 decode matches the arithmetic decode");
+    }
     check(nvfp4_f32_to_e4m3(1.f) == 0x38, "1 encodes as 0x38");
     check(nvfp4_f32_to_e4m3(-1.f) == 0xB8, "-1 encodes as 0xB8");
     check(nvfp4_f32_to_e4m3(1.f / 6.f) == 0x23, "1/6 encodes as 0x23");
@@ -127,6 +145,12 @@ int main() {
     nvfp4_dequant_u32(word, ref_scale, 1.f, wide);
     nvfp4_dequant_block(packed_codes, ref_scale, 1.f, narrow);
     for (int i = 0; i < 8; ++i) check(wide[i] == narrow[i], "uint32 dequant matches the byte dequant");
+    for (int d = 0; d < 16; ++d) {
+        uint32_t word_d = 0;
+        const int base = (d & ~7);
+        for (int j = 0; j < 4; ++j) word_d |= static_cast<uint32_t>(packed_codes[(base >> 1) + j]) << (8 * j);
+        check(nvfp4_dequant_nibble(word_d, d, ref_scale, 1.f) == narrow[d], "one-nibble dequant matches the block dequant");
+    }
 
     check(nvfp4_attention_kv_bytes_per_token() == 5760, "attention KV is 5760 bytes per token");
     check(nvfp4_indexer_pooled_bytes_per_token() == 1280, "indexer pooled keys stay 1280 bytes per token");

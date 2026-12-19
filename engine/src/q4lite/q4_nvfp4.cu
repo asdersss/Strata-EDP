@@ -1,8 +1,11 @@
 // src/q4lite/q4_nvfp4.cu - quantize K/V on write, dequantize inside split-K attention.
 //
-// Decode and prefill use the same parallelism as the int8 QSA path: chunks of 64 selected
-// cells, one block per (chunk, kv head, query), 256 threads, then a log-sum-exp merge.
-// The stored bytes stay the scalar E2M1 / E4M3 layout. int8 and fp16 kernels are not entered.
+// On an sm_120 card the int8 decode kernel is the Daily kernel: two selected cells scored
+// together, one shuffle tree for the query heads, cell-major probabilities, four value
+// loads in flight. Prefill of this model uses that same kernel, because the 24-head
+// prompt kernel refuses 16 query heads and the Blackwell GQA-16 prompt kernel is opt-in.
+// This kernel follows that structure. Codes are read as aligned uint32 words (eight
+// E2M1 values). int8 and fp16 kernels are not entered.
 #include "q4_nvfp4_kern.hpp"
 
 #include "strata/q4lite/q4_nvfp4.hpp"
@@ -17,6 +20,7 @@ constexpr int CHUNK = 64;
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 constexpr int GMAX = 16;
+constexpr int NC = 2;
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -30,40 +34,67 @@ __device__ __forceinline__ float warp_max(float v) {
 }
 
 __device__ __forceinline__ float halfwarp_max(float v) {
-    // 16 lanes, one NVFP4 block. Offsets 8, 4, 2, 1. The other half-warp is a separate block.
     const unsigned mask = (threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu;
 #pragma unroll
     for (int o = 8; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(mask, v, o));
     return v;
 }
 
+// Same pairing as the int8 Daily reduce: 16 shuffles place head h on the even lane that writes it.
+__device__ __forceinline__ float reduce16(const float (&part)[16], int lane) {
+    float r8[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const bool hi = (lane & 16) != 0;
+        r8[i] = (hi ? part[i + 8] : part[i]) + __shfl_xor_sync(0xffffffffu, hi ? part[i] : part[i + 8], 16);
+    }
+    float r4[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const bool hi = (lane & 8) != 0;
+        r4[i] = (hi ? r8[i + 4] : r8[i]) + __shfl_xor_sync(0xffffffffu, hi ? r8[i] : r8[i + 4], 8);
+    }
+    float r2[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const bool hi = (lane & 4) != 0;
+        r2[i] = (hi ? r4[i + 2] : r4[i]) + __shfl_xor_sync(0xffffffffu, hi ? r4[i] : r4[i + 2], 4);
+    }
+    const bool hi2 = (lane & 2) != 0;
+    const float r1 = (hi2 ? r2[1] : r2[0]) + __shfl_xor_sync(0xffffffffu, hi2 ? r2[0] : r2[1], 2);
+    return r1 + __shfl_xor_sync(0xffffffffu, r1, 1);
+}
+__device__ __forceinline__ int head_of_lane(int lane) {
+    return ((lane >> 4) & 1) * 8 + ((lane >> 3) & 1) * 4 + ((lane >> 2) & 1) * 2 + ((lane >> 1) & 1);
+}
+
+__device__ __forceinline__ const uint8_t* nv_row(const uint8_t* base, int cell, int kvh, int nkv, int bytes) {
+    return base + (static_cast<size_t>(cell) * nkv + kvh) * bytes;
+}
+
 __device__ __forceinline__ void load8_nv(const uint8_t* codes, const uint8_t* scales, float global, int cell, int kvh, int nkv,
                                          int hd, int d0, float* out) {
-    const size_t row = static_cast<size_t>(cell) * nkv + kvh;
-    const uint8_t* p = codes + row * (hd / 2) + (d0 >> 1);
-    const uint32_t packed = *reinterpret_cast<const uint32_t*>(p);   // d0 is a multiple of 8, so the address is 4-byte aligned
-    const uint8_t sc = scales[row * (hd / 16) + (d0 >> 4)];
+    const uint8_t* p = nv_row(codes, cell, kvh, nkv, hd / 2) + (d0 >> 1);
+    const uint32_t packed = __ldg(reinterpret_cast<const uint32_t*>(p));
+    const uint8_t sc = __ldg(nv_row(scales, cell, kvh, nkv, hd / 16) + (d0 >> 4));
     strata::q4lite::nvfp4_dequant_u32(packed, sc, global, out);
 }
 
 __device__ __forceinline__ float load1_nv(const uint8_t* codes, const uint8_t* scales, float global, int cell, int kvh, int nkv,
                                           int hd, int d) {
-    const size_t row = static_cast<size_t>(cell) * nkv + kvh;
-    const uint8_t b = codes[row * (hd / 2) + (d >> 1)];
-    const int nib = (d & 1) ? (b >> 4) : (b & 0x0F);
-    const uint8_t sc = scales[row * (hd / 16) + (d >> 4)];
-    if (!(global > 0.f)) global = 1.f;
-    return strata::q4lite::nvfp4_e2m1_to_f32(nib) * strata::q4lite::nvfp4_e4m3_to_f32(sc) * global;
+    const uint8_t* p = nv_row(codes, cell, kvh, nkv, hd / 2) + ((d & ~7) >> 1);
+    const uint32_t packed = __ldg(reinterpret_cast<const uint32_t*>(p));
+    const uint8_t sc = __ldg(nv_row(scales, cell, kvh, nkv, hd / 16) + (d >> 4));
+    return strata::q4lite::nvfp4_dequant_nibble(packed, d, sc, global);
 }
 
 // 128 threads = 8 half-warps. Each half-warp owns one 16-value block of K or of V.
 __global__ void nvfp4_append_kernel(uint8_t* k_codes, uint8_t* v_codes, uint8_t* k_scales, uint8_t* v_scales, const float* gs,
                                     const float* k, const float* v, const int32_t* steps, int step_stride, int n_groups, int nkv,
                                     int hd) {
-    const int groups_per_tok = nkv * (hd / 16);          // blocks of one tensor
+    const int groups_per_tok = nkv * (hd / 16);
     const int lane = threadIdx.x & 15;
     const int grp = (blockIdx.x * blockDim.x + threadIdx.x) >> 4;
-    // A tail half-warp can be partly past n_groups. Every lane still joins the shuffles.
     const bool in = grp < n_groups;
     const int is_v = in && grp >= (n_groups / 2);
     const int g = !in ? 0 : (is_v ? grp - (n_groups / 2) : grp);
@@ -87,18 +118,90 @@ __global__ void nvfp4_append_kernel(uint8_t* k_codes, uint8_t* v_codes, uint8_t*
     const uint8_t sc = strata::q4lite::nvfp4_scale_from_amax(amax, global);
     const float dec = strata::q4lite::nvfp4_e4m3_to_f32(sc) * global;
 
-    // Every lane joins the shuffle. The even lane packs its value with the odd lane's.
     const unsigned hmask = (threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu;
     const float pair = __shfl_xor_sync(hmask, x, 1);
     if (!live) return;
     uint8_t* codes = (is_v ? v_codes : k_codes) + (static_cast<size_t>(pos) * nkv + kvh) * (hd / 2) + blk * 8;
     uint8_t* scales = (is_v ? v_scales : k_scales) + (static_cast<size_t>(pos) * nkv + kvh) * (hd / 16) + blk;
     if (lane == 0) scales[0] = sc;
-    if ((lane & 1) == 0) codes[lane >> 1] = strata::q4lite::nvfp4_pack_pair(x, pair, dec);
+    // Four even lanes hold the eight packed bytes of the block. Lane 0 stores them as two uint32 words.
+    const uint32_t packed = ((lane & 1) == 0) ? strata::q4lite::nvfp4_pack_pair(x, pair, dec) : 0u;
+    uint32_t word0 = 0, word1 = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        word0 |= __shfl_sync(hmask, packed, 2 * j) << (8 * j);
+        word1 |= __shfl_sync(hmask, packed, 8 + 2 * j) << (8 * j);
+    }
+    if (lane == 0) {
+        reinterpret_cast<uint32_t*>(codes)[0] = word0;
+        reinterpret_cast<uint32_t*>(codes)[1] = word1;
+    }
+}
+
+__device__ __forceinline__ void score_cells(const uint8_t* k_codes, const uint8_t* k_scales, float global_k, const int* scell,
+                                            const float (*sq)[HD], float (*sp)[CHUNK], int n_here, int kvh, int nkv, int hd,
+                                            int G, int lane, int warp, float scale) {
+    const int hd_lane = head_of_lane(lane);
+    for (int i = 0; i < CHUNK / WARPS; i += NC) {
+        int cc[NC];
+        bool all_ok = true;
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            cc[j] = warp + WARPS * (i + j);
+            all_ok = all_ok && cc[j] < n_here && scell[cc[j]] >= 0;
+        }
+        if (all_ok) {
+            float kk[NC][8];
+#pragma unroll
+            for (int j = 0; j < NC; ++j) load8_nv(k_codes, k_scales, global_k, scell[cc[j]], kvh, nkv, hd, lane * 8, kk[j]);
+            float pp[NC][16];
+#pragma unroll
+            for (int h = 0; h < GMAX; ++h) {
+                if (h >= G) break;
+                const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
+                const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + 4]);
+#pragma unroll
+                for (int j = 0; j < NC; ++j)
+                    pp[j][h] = kk[j][0] * qa.x + kk[j][1] * qa.y + kk[j][2] * qa.z + kk[j][3] * qa.w + kk[j][4] * qb.x +
+                               kk[j][5] * qb.y + kk[j][6] * qb.z + kk[j][7] * qb.w;
+            }
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+#pragma unroll
+                for (int h = 0; h < 16; ++h)
+                    if (h >= G) pp[j][h] = 0.f;
+                const float sj = reduce16(pp[j], lane);
+                if ((lane & 1) == 0 && hd_lane < G) sp[hd_lane][cc[j]] = sj * scale;
+            }
+        } else {
+            for (int k = 0; k < NC; ++k) {
+                const int c = cc[k];
+                if (c >= n_here || scell[c] < 0) {
+                    if (lane < G) sp[lane][c] = -FLT_MAX;
+                    continue;
+                }
+                float k8[8];
+                load8_nv(k_codes, k_scales, global_k, scell[c], kvh, nkv, hd, lane * 8, k8);
+                float part[16];
+#pragma unroll
+                for (int h = 0; h < GMAX; ++h) {
+                    if (h >= G) break;
+                    const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
+                    const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + 4]);
+                    part[h] = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w + k8[4] * qb.x + k8[5] * qb.y +
+                              k8[6] * qb.z + k8[7] * qb.w;
+                }
+#pragma unroll
+                for (int h = 0; h < 16; ++h)
+                    if (h >= G) part[h] = 0.f;
+                const float s = reduce16(part, lane);
+                if ((lane & 1) == 0 && hd_lane < G) sp[hd_lane][c] = s * scale;
+            }
+        }
+    }
 }
 
 // One block: chunk blockIdx.x, kv head blockIdx.y, query blockIdx.z.
-// Partials use the int8 scratch layout: acc [chunk, head, 256], then m and l [chunk, head].
 __global__ void __launch_bounds__(THREADS) nvfp4_chunk_kernel(const float* __restrict__ q, const uint8_t* __restrict__ k_codes,
                                                               const uint8_t* __restrict__ v_codes, const uint8_t* __restrict__ k_scales,
                                                               const uint8_t* __restrict__ v_scales, const float* gs,
@@ -114,14 +217,15 @@ __global__ void __launch_bounds__(THREADS) nvfp4_chunk_kernel(const float* __res
     part_m += static_cast<size_t>(blockIdx.z) * scratch_stride;
     part_l += static_cast<size_t>(blockIdx.z) * scratch_stride;
 
-    __shared__ float sq[GMAX][HD];
+    __shared__ __align__(16) float sq[GMAX][HD];
     __shared__ float sp[GMAX][CHUNK];
     __shared__ int scell[CHUNK];
+    float (*const spt)[GMAX] = reinterpret_cast<float (*)[GMAX]>(&sq[0][0]);
 
     const int t = threadIdx.x;
     const int lane = t & 31;
     const int warp = t >> 5;
-    int width = steps[3];
+    int width = __ldg(steps + 3);
     if (width < 0) width = 0;
     if (width > cap) width = cap;
     const int chunk = blockIdx.x;
@@ -138,7 +242,7 @@ __global__ void __launch_bounds__(THREADS) nvfp4_chunk_kernel(const float* __res
         return;
     }
 
-    for (int i = t; i < G * hd; i += THREADS) sq[i / hd][i % hd] = q[static_cast<size_t>(kvh * G) * hd + i];
+    for (int i = t; i < G * hd; i += THREADS) sq[i / hd][i % hd] = __ldg(q + static_cast<size_t>(kvh * G) * hd + i);
     if (t < CHUNK) {
         int cell = -1;
         if (t < n_here) cell = sel[c0 + t];
@@ -155,26 +259,7 @@ __global__ void __launch_bounds__(THREADS) nvfp4_chunk_kernel(const float* __res
     if (!(global_v > 0.f)) global_v = 1.f;
     const float scale = 1.0f / sqrtf(static_cast<float>(hd));
 
-    // Each warp scores cells warp, warp+8, ... . Each lane holds 8 of the 256 dimensions.
-    for (int c = warp; c < CHUNK; c += WARPS) {
-        const int cell = scell[c];
-        if (c >= n_here || cell < 0) {
-            if (lane < G) sp[lane][c] = -FLT_MAX;
-            continue;
-        }
-        float k8[8];
-        load8_nv(k_codes, k_scales, global_k, cell, kvh, nkv, hd, lane * 8, k8);
-#pragma unroll
-        for (int h = 0; h < GMAX; ++h) {
-            if (h >= G) break;
-            const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
-            const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + 4]);
-            float s = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w + k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z +
-                      k8[7] * qb.w;
-            s = warp_sum(s);
-            if (lane == 0) sp[h][c] = s * scale;
-        }
-    }
+    score_cells(k_codes, k_scales, global_k, scell, sq, sp, n_here, kvh, nkv, hd, G, lane, warp, scale);
     __syncthreads();
 
     for (int h = warp; h < G; h += WARPS) {
@@ -183,8 +268,8 @@ __global__ void __launch_bounds__(THREADS) nvfp4_chunk_kernel(const float* __res
         const float m = warp_max(fmaxf(a, b));
         const float ea = (lane < n_here && scell[lane] >= 0) ? __expf(a - m) : 0.f;
         const float eb = (lane + 32 < n_here && scell[lane + 32] >= 0) ? __expf(b - m) : 0.f;
-        sp[h][lane] = ea;
-        sp[h][lane + 32] = eb;
+        spt[lane][h] = ea;
+        spt[lane + 32][h] = eb;
         const float l = warp_sum(ea + eb);
         if (lane == 0) {
             part_m[slot * G + h] = m;
@@ -196,13 +281,30 @@ __global__ void __launch_bounds__(THREADS) nvfp4_chunk_kernel(const float* __res
     float acc[GMAX];
 #pragma unroll
     for (int h = 0; h < GMAX; ++h) acc[h] = 0.f;
-    for (int c = 0; c < n_here; ++c) {
+    int c = 0;
+    for (; c + 4 <= n_here; c += 4) {
+        const int c0i = scell[c], c1 = scell[c + 1], c2 = scell[c + 2], c3 = scell[c + 3];
+        if (c0i < 0 || c1 < 0 || c2 < 0 || c3 < 0) break;
+        const float v0 = load1_nv(v_codes, v_scales, global_v, c0i, kvh, nkv, hd, t);
+        const float v1 = load1_nv(v_codes, v_scales, global_v, c1, kvh, nkv, hd, t);
+        const float v2 = load1_nv(v_codes, v_scales, global_v, c2, kvh, nkv, hd, t);
+        const float v3 = load1_nv(v_codes, v_scales, global_v, c3, kvh, nkv, hd, t);
+        const float vv[4] = {v0, v1, v2, v3};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+#pragma unroll
+            for (int h = 0; h < GMAX; ++h) {
+                if (h < G) acc[h] = fmaf(spt[c + j][h], vv[j], acc[h]);
+            }
+        }
+    }
+    for (; c < n_here; ++c) {
         const int cell = scell[c];
         if (cell < 0) continue;
         const float v = load1_nv(v_codes, v_scales, global_v, cell, kvh, nkv, hd, t);
 #pragma unroll
         for (int h = 0; h < GMAX; ++h) {
-            if (h < G) acc[h] = fmaf(sp[h][c], v, acc[h]);
+            if (h < G) acc[h] = fmaf(spt[c][h], v, acc[h]);
         }
     }
 #pragma unroll
@@ -237,7 +339,6 @@ __global__ void __launch_bounds__(HD) nvfp4_merge_kernel(const float* __restrict
     attn[static_cast<size_t>(h) * hd + d] = L > 0.f ? acc / L : 0.f;
 }
 
-// Fallback for a shape the split-K kernel does not cover, or a call with no scratch.
 __global__ void nvfp4_attn_serial_kernel(const float* __restrict__ q, const uint8_t* __restrict__ k_codes, const uint8_t* __restrict__ v_codes,
                                          const uint8_t* __restrict__ k_scales, const uint8_t* __restrict__ v_scales, const float* gs,
                                          const int32_t* __restrict__ sel, const int32_t* __restrict__ steps, int step_stride, int cap,
@@ -305,7 +406,7 @@ long long scratch_stride_of(int cap, int nh) {
 void nvfp4_append(uint8_t* k_codes, uint8_t* v_codes, uint8_t* k_scales, uint8_t* v_scales, const float* gs, const float* k, const float* v,
                   const int32_t* steps, int step_stride, int N, int nkv, int hd, cudaStream_t stream) {
     if (!k_codes || !v_codes || !k_scales || !v_scales || !k || !v || !steps || N < 1 || nkv < 1 || hd < 16 || (hd % 16) != 0) return;
-    const int groups = N * nkv * (hd / 16) * 2;   // K and V
+    const int groups = N * nkv * (hd / 16) * 2;
     const int threads = groups * 16;
     nvfp4_append_kernel<<<(threads + 127) / 128, 128, 0, stream>>>(k_codes, v_codes, k_scales, v_scales, gs, k, v, steps, step_stride, groups,
                                                                   nkv, hd);

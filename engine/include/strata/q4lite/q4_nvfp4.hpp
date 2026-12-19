@@ -57,20 +57,29 @@ Q4_NVFP4_HD inline int nvfp4_e2m1_nearest(float x) {
     return (x < 0.f ? 8 : 0) | mag;
 }
 
+Q4_NVFP4_HD inline float nvfp4_bits_to_f32(uint32_t u) {
+    union {
+        uint32_t u;
+        float f;
+    } x;
+    x.u = u;
+    return x.f;
+}
+
 // E4M3 (fn): bias 7, 3 mantissa bits, no infinity. 0x7F is NaN and decodes as 0.
+// The finite codes are exact binary32 values, so the bit form matches the arithmetic form.
 Q4_NVFP4_HD inline float nvfp4_e4m3_to_f32(uint8_t c) {
-    const int exp = (c & 0x7F) >> 3;
-    const int man = c & 0x07;
-    float val = 0.f;
-    if ((c & 0x7F) == 0x7F) {
-        val = 0.f;
-    } else if (exp == 0) {
-        val = static_cast<float>(man) * (1.f / 512.f);
-    } else {
-        const float base = 1.f + static_cast<float>(man) * 0.125f;
-        val = base * nvfp4_pow2i(exp - 7);
+    const uint32_t sign = static_cast<uint32_t>(c & 0x80) << 24;
+    const int mag = c & 0x7F;
+    if (mag == 0x7F) return 0.f;
+    const int exp = mag >> 3;
+    const int man = mag & 0x07;
+    if (exp == 0) {
+        const float val = static_cast<float>(man) * (1.f / 512.f);
+        return (c & 0x80) ? -val : val;
     }
-    return (c & 0x80) ? -val : val;
+    // Normal: binary32 exponent is (exp - 7) + 127 = exp + 120, mantissa bits are the 3 E4M3 bits.
+    return nvfp4_bits_to_f32(sign | (static_cast<uint32_t>(exp + 120) << 23) | (static_cast<uint32_t>(man) << 20));
 }
 
 // Nearest E4M3 by scanning every finite code. Ties pick the smaller magnitude, then the smaller code.
@@ -174,6 +183,16 @@ Q4_NVFP4_HD inline void nvfp4_dequant_u32(uint32_t packed, uint8_t scale, float 
         out8[2 * j] = nvfp4_e2m1_to_f32(b & 0x0F) * dec;
         out8[2 * j + 1] = nvfp4_e2m1_to_f32(b >> 4) * dec;
     }
+}
+
+// One dimension of a packed head. `d` selects the nibble inside the aligned uint32 that holds
+// dimensions [d & ~7, d & ~7 + 8). The caller loads that word once; this only picks the nibble.
+Q4_NVFP4_HD inline float nvfp4_dequant_nibble(uint32_t packed, int d, uint8_t scale, float global) {
+    if (!(global > 0.f)) global = 1.f;
+    const int nib_i = d & 7;
+    const uint8_t b = static_cast<uint8_t>(packed >> (8 * (nib_i >> 1)));
+    const int nib = (nib_i & 1) ? (b >> 4) : (b & 0x0F);
+    return nvfp4_e2m1_to_f32(nib) * nvfp4_e4m3_to_f32(scale) * global;
 }
 
 Q4_NVFP4_HD inline void nvfp4_dequant_block(const uint8_t* codes8, uint8_t scale, float global, float* out) {

@@ -25,7 +25,9 @@ That is 576 bytes per token per attention layer, and **5,760 bytes per token** a
 
 Quantize happens when a token is written, in prefill chunks and in decode. Sixteen lanes take one 16-value block. The block maximum is four `__shfl_xor_sync` steps. The scale and the packed bytes are the same bytes the scalar quantizer writes. Attention dequantizes those nibbles while it scores the selected tokens. The selection is a sparse list, so this path does not use the Blackwell `mma.sync` E2M1 instruction. Hardware `cvt` rounding is not the tie rule of this cache, so the kernel uses a register table for E2M1 and a binary search for E4M3. The search matches the 256-code reference, including ties.
 
-Attention is split-K, the same shape as the int8 decode kernel. One block takes 64 selected cells, one KV head and one query. The grid is `(ceil(cap / 64), kv heads, queries)`, 256 threads. A second kernel merges the chunks with the usual log-sum-exp rescale. The partials sit in the attention scratch the int8 path already allocates: per query, `chunks * heads * (256 + 2) + 64` floats. There is no host sync inside the launch, so a decode graph can capture it. A head dim other than 256, or a call with no scratch, uses a one-warp fallback.
+Attention is split-K, the same shape as the int8 decode kernel. One block takes 64 selected cells, one KV head and one query. The grid is `(ceil(cap / 64), kv heads, queries)`, 256 threads. On an sm_120 card the int8 path runs the Daily kernel: two cells scored together, one shuffle tree for the query heads, probabilities stored cell-major, and four value loads in flight. The nvfp4 kernel follows that structure. Each lane reads eight E2M1 values as one aligned `uint32`. A value load reads the same word and picks its nibble. E4M3 decode is the exact binary32 bit pattern of the code. A second kernel merges the chunks with the usual log-sum-exp rescale. The partials sit in the attention scratch the int8 path already allocates: per query, `chunks * heads * (256 + 2) + 64` floats. There is no host sync inside the launch, so a decode graph can capture it. A head dim other than 256, or a call with no scratch, uses a one-warp fallback.
+
+This model's prefill uses that decode kernel. The 24-head tensor-core prompt kernel refuses 16 query heads, and the Blackwell GQA-16 prompt kernel stays opt-in (`STRATA_BW_Q4_QSA_TC`). The single-stream batch graph stays on fp16, int8 and fp8.
 
 `--kv nvfp4` does not run on the paged KV arena. That start fails with `--kv nvfp4 does not run on the paged KV arena`. The Blackwell single-stream batch graph stays on fp16, int8 and fp8. A parallel nvfp4 decode uses the per-slot path.
 
@@ -84,9 +86,9 @@ The setup launcher is a separate clamp. For a `.strata` build it passes at most 
 
 ## What the GPU still has to remeasure
 
-A later commit replaced the one-warp attention kernel. That first kernel walked every selected cell in one warp per query head, reduced the score in one lane, and loaded codes one byte at a time. Prefill used the same kernel and did not enter the int8 tensor-core prompt path. On one RTX 5090 that measured decode 21.5 tok/s against int8 191–197 tok/s, and 128k prefill 4,146 tok/s against int8 9,965 tok/s. Those numbers are the old kernel. The split-K kernel has not been run on a GPU in this change.
+The first GPU run used a one-warp kernel: one warp per query head, every selected cell in order, the score reduced in one lane, codes loaded one byte at a time. On one RTX 5090 that measured decode 21.5 tok/s against int8 191–197 tok/s, and 128k prefill 4,146 tok/s against int8 9,965 tok/s. Those numbers are that kernel. A later split-K kernel, and the Daily-shaped kernel after it, have not been run on a GPU in this change.
 
-The targets for the remeasure are decode at least 180 tok/s and 128k prefill at least 9,000 tok/s, temperature 0, chunk 1024, no MTP. Prefill still does not use the Blackwell tensor-core prompt kernel, so the prefill number may land short of int8 even after the split-K change. Record token agreement as well as speed and peak memory.
+The targets for the remeasure are decode at least 180 tok/s and 128k prefill at least 9,000 tok/s, temperature 0, chunk 1024, no MTP. Record token agreement as well as speed and peak memory. The 128k peak gap against int8 is the K/V size: about 600 MiB. The indexer stays fp32, so that gap does not grow by storing the pooled keys narrower.
 
 On a machine with an RTX 5090 (sm_120):
 

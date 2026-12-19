@@ -125,12 +125,16 @@ __global__ void nvfp4_append_kernel(uint8_t* k_codes, uint8_t* v_codes, uint8_t*
     uint8_t* scales = (is_v ? v_scales : k_scales) + (static_cast<size_t>(pos) * nkv + kvh) * (hd / 16) + blk;
     if (lane == 0) scales[0] = sc;
     // Four even lanes hold the eight packed bytes of the block. Lane 0 stores them as two uint32 words.
+    // __shfl_sync takes a warp lane, 0..31. The upper half-warp's lanes are 16..31, so the source
+    // lane is the half-warp base plus the even lane inside that half. Lanes 0..14 are outside the
+    // upper mask, and a source lane outside the mask leaves the gathered byte undefined.
     const uint32_t packed = ((lane & 1) == 0) ? strata::q4lite::nvfp4_pack_pair(x, pair, dec) : 0u;
+    const int half = threadIdx.x & 16;
     uint32_t word0 = 0, word1 = 0;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        word0 |= __shfl_sync(hmask, packed, 2 * j) << (8 * j);
-        word1 |= __shfl_sync(hmask, packed, 8 + 2 * j) << (8 * j);
+        word0 |= __shfl_sync(hmask, packed, half + 2 * j) << (8 * j);
+        word1 |= __shfl_sync(hmask, packed, half + 8 + 2 * j) << (8 * j);
     }
     if (lane == 0) {
         reinterpret_cast<uint32_t*>(codes)[0] = word0;

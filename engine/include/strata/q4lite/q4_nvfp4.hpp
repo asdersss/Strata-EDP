@@ -174,6 +174,23 @@ Q4_NVFP4_HD inline uint8_t nvfp4_pack_pair(float even, float odd, float dec) {
     return static_cast<uint8_t>(n0 | (n1 << 4));
 }
 
+// Eight packed bytes, low byte first, as the two little-endian words the CUDA writer stores.
+Q4_NVFP4_HD inline void nvfp4_pack_words(const uint8_t* codes8, uint32_t* words) {
+    words[0] = static_cast<uint32_t>(codes8[0]) | (static_cast<uint32_t>(codes8[1]) << 8) |
+               (static_cast<uint32_t>(codes8[2]) << 16) | (static_cast<uint32_t>(codes8[3]) << 24);
+    words[1] = static_cast<uint32_t>(codes8[4]) | (static_cast<uint32_t>(codes8[5]) << 8) |
+               (static_cast<uint32_t>(codes8[6]) << 16) | (static_cast<uint32_t>(codes8[7]) << 24);
+}
+
+Q4_NVFP4_HD inline uint32_t nvfp4_float_bits(float x) {
+    union {
+        float f;
+        uint32_t u;
+    } v;
+    v.f = x;
+    return v.u;
+}
+
 // Eight E2M1 values from one aligned uint32 (four packed bytes) and one E4M3 scale.
 Q4_NVFP4_HD inline void nvfp4_dequant_u32(uint32_t packed, uint8_t scale, float global, float* out8) {
     if (!(global > 0.f)) global = 1.f;

@@ -86,7 +86,9 @@ The setup launcher is a separate clamp. For a `.strata` build it passes at most 
 
 ## What the GPU still has to remeasure
 
-The first GPU run used a one-warp kernel: one warp per query head, every selected cell in order, the score reduced in one lane, codes loaded one byte at a time. On one RTX 5090 that measured decode 21.5 tok/s against int8 191–197 tok/s, and 128k prefill 4,146 tok/s against int8 9,965 tok/s. Those numbers are that kernel. A later split-K kernel, and the Daily-shaped kernel after it, have not been run on a GPU in this change.
+The first GPU run used a one-warp kernel: one warp per query head, every selected cell in order, the score reduced in one lane, codes loaded one byte at a time. On one RTX 5090 that measured decode 21.5 tok/s against int8 191–197 tok/s, and 128k prefill 4,146 tok/s against int8 9,965 tok/s. Those numbers are that kernel.
+
+A later GPU validation on a 4×RTX 5090 machine measured the Daily-shaped kernel of commit `5037fd537`. Decode was 193.6–200.4 tok/s, 128k prefill was 7,144 tok/s, and 1M prefill was 4,901 tok/s with a peak of 31,087 MiB. Temperature-0 tokens did not match int8: `synth-128000` disagreed on the first token. The append kernel gathered the upper half-warp from lanes 0..14. `__shfl_sync` takes a warp lane, and those lanes sit outside the upper mask, so every odd 16-value block was stored wrong. The gather now uses lanes 16..30. That fix has not been run on a GPU.
 
 The targets for the remeasure are decode at least 180 tok/s and 128k prefill at least 9,000 tok/s, temperature 0, chunk 1024, no MTP. Record token agreement as well as speed and peak memory. The 128k peak gap against int8 is the K/V size: about 600 MiB. The indexer stays fp32, so that gap does not grow by storing the pooled keys narrower.
 

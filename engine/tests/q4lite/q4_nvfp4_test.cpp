@@ -41,7 +41,7 @@ int main() {
             }
             if (code & 0x80) ref = -ref;
         }
-        check(nvfp4_e4m3_to_f32(code) == ref, "bit E4M3 decode matches the arithmetic decode");
+        check(nvfp4_float_bits(nvfp4_e4m3_to_f32(code)) == nvfp4_float_bits(ref), "bit E4M3 decode matches the arithmetic decode");
     }
     check(nvfp4_f32_to_e4m3(1.f) == 0x38, "1 encodes as 0x38");
     check(nvfp4_f32_to_e4m3(-1.f) == 0xB8, "-1 encodes as 0xB8");
@@ -150,6 +150,232 @@ int main() {
         const int base = (d & ~7);
         for (int j = 0; j < 4; ++j) word_d |= static_cast<uint32_t>(packed_codes[(base >> 1) + j]) << (8 * j);
         check(nvfp4_dequant_nibble(word_d, d, ref_scale, 1.f) == narrow[d], "one-nibble dequant matches the block dequant");
+    }
+
+    // Two-uint32 writer: gather even lanes of each half-warp, then store the same bytes the scalar quantizer wrote.
+    auto gather_words = [](const uint8_t* lane_byte, int half, uint32_t* words) {
+        words[0] = words[1] = 0;
+        for (int j = 0; j < 4; ++j) {
+            words[0] |= static_cast<uint32_t>(lane_byte[half + 2 * j]) << (8 * j);
+            words[1] |= static_cast<uint32_t>(lane_byte[half + 8 + 2 * j]) << (8 * j);
+        }
+    };
+    // Positive, negative, zero, and a block whose E4M3 scale is subnormal (amax/6 near 1/512).
+    const float scales_in[4] = {1.f, -2.5f, 0.f, 0.02f};
+    for (int si = 0; si < 4; ++si) {
+        const float seed = scales_in[si];
+        float blocks[2][16];
+        uint8_t ref_codes[2][8], ref_sc[2] = {0, 0};
+        uint8_t lane_byte[32];
+        for (int half_i = 0; half_i < 2; ++half_i) {
+            for (int i = 0; i < 16; ++i) {
+                blocks[half_i][i] = seed == 0.f ? 0.f : seed * (static_cast<float>(((i + 3 * half_i) * 5) % 9) - 4.f) * 0.35f;
+            }
+            nvfp4_quant_block(blocks[half_i], ref_codes[half_i], &ref_sc[half_i], 1.f);
+            if (si == 3) check((ref_sc[half_i] & 0x7F) != 0 && ((ref_sc[half_i] & 0x7F) >> 3) == 0, "the small block scale is a subnormal E4M3 code");
+            const int half = half_i * 16;
+            const float dec = nvfp4_e4m3_to_f32(ref_sc[half_i]);
+            for (int lane = 0; lane < 16; ++lane) {
+                const float x = blocks[half_i][lane];
+                const float pair = blocks[half_i][lane ^ 1];
+                lane_byte[half + lane] = (lane & 1) == 0 ? nvfp4_pack_pair(x, pair, dec) : 0;
+            }
+        }
+        for (int half_i = 0; half_i < 2; ++half_i) {
+            const int half = half_i * 16;
+            uint32_t words[2];
+            gather_words(lane_byte, half, words);
+            uint8_t stored[8];
+            for (int j = 0; j < 4; ++j) {
+                stored[j] = static_cast<uint8_t>(words[0] >> (8 * j));
+                stored[4 + j] = static_cast<uint8_t>(words[1] >> (8 * j));
+            }
+            for (int j = 0; j < 8; ++j) check(stored[j] == ref_codes[half_i][j], "two-uint32 writer matches the scalar block bytes");
+            uint32_t packed_words[2];
+            nvfp4_pack_words(ref_codes[half_i], packed_words);
+            check(packed_words[0] == words[0] && packed_words[1] == words[1], "packed words match the scalar bytes");
+        }
+        // Gathering the upper half from lanes 0..14 reads the lower half, not this block.
+        uint32_t from_lower[2], upper[2];
+        gather_words(lane_byte, 0, from_lower);
+        nvfp4_pack_words(ref_codes[1], upper);
+        if (seed != 0.f) check(upper[0] != from_lower[0] || upper[1] != from_lower[1], "the two half-warps packed different blocks");
+    }
+
+    // reduce16 places head h on the even lane that head_of_lane names. The shuffle operand is
+    // evaluated on the source lane, which is what the CUDA instruction does.
+    {
+        float part[32][16];
+        for (int lane = 0; lane < 32; ++lane)
+            for (int h = 0; h < 16; ++h) part[lane][h] = 1000.f * static_cast<float>(h) + static_cast<float>(lane);
+        auto head_of_lane = [](int lane) {
+            return ((lane >> 4) & 1) * 8 + ((lane >> 3) & 1) * 4 + ((lane >> 2) & 1) * 2 + ((lane >> 1) & 1);
+        };
+        float r8[32][8], r4[32][4], r2[32][2], r1[32], sum[32];
+        for (int lane = 0; lane < 32; ++lane) {
+            for (int i = 0; i < 8; ++i) {
+                const int src = lane ^ 16;
+                const float mine = (lane & 16) ? part[lane][i + 8] : part[lane][i];
+                const float other = (src & 16) ? part[src][i] : part[src][i + 8];
+                r8[lane][i] = mine + other;
+            }
+        }
+        for (int lane = 0; lane < 32; ++lane) {
+            for (int i = 0; i < 4; ++i) {
+                const int src = lane ^ 8;
+                const float mine = (lane & 8) ? r8[lane][i + 4] : r8[lane][i];
+                const float other = (src & 8) ? r8[src][i] : r8[src][i + 4];
+                r4[lane][i] = mine + other;
+            }
+        }
+        for (int lane = 0; lane < 32; ++lane) {
+            for (int i = 0; i < 2; ++i) {
+                const int src = lane ^ 4;
+                const float mine = (lane & 4) ? r4[lane][i + 2] : r4[lane][i];
+                const float other = (src & 4) ? r4[src][i] : r4[src][i + 2];
+                r2[lane][i] = mine + other;
+            }
+        }
+        for (int lane = 0; lane < 32; ++lane) {
+            const int src = lane ^ 2;
+            const float mine = (lane & 2) ? r2[lane][1] : r2[lane][0];
+            const float other = (src & 2) ? r2[src][0] : r2[src][1];
+            r1[lane] = mine + other;
+        }
+        for (int lane = 0; lane < 32; ++lane) sum[lane] = r1[lane] + r1[lane ^ 1];
+        const float lane_sum = 31.f * 32.f / 2.f;
+        for (int lane = 0; lane < 32; lane += 2) {
+            const int h = head_of_lane(lane);
+            check(sum[lane] == 32.f * 1000.f * static_cast<float>(h) + lane_sum, "reduce16 leaves head h on its even lane");
+        }
+    }
+
+    // CPU attention: the 0d0d9f92 walk, and the 2-cell / cell-major / 4-way value walk, on odd and even selections.
+    auto attend_ref = [](const float* q, const uint8_t* kc, const uint8_t* vc, const uint8_t* ks, const uint8_t* vs,
+                         const int* sel, int n, float* out) {
+        const int hd = 256;
+        const float scale = 1.f / std::sqrt(static_cast<float>(hd));
+        float m = -1.0e30f, lse = 0.f;
+        std::vector<float> acc(static_cast<size_t>(hd), 0.f);
+        std::vector<float> k(static_cast<size_t>(hd)), v(static_cast<size_t>(hd));
+        for (int s = 0; s < n; ++s) {
+            const int cell = sel[s];
+            nvfp4_dequant_vec(kc + cell * (hd / 2), ks + cell * (hd / 16), hd, 1.f, k.data());
+            nvfp4_dequant_vec(vc + cell * (hd / 2), vs + cell * (hd / 16), hd, 1.f, v.data());
+            float dot = 0.f;
+            for (int d = 0; d < hd; ++d) dot += q[d] * k[static_cast<size_t>(d)];
+            const float score = dot * scale;
+            const float m2 = std::max(m, score);
+            const float e = std::exp(score - m2);
+            const float alpha = std::exp(m - m2);
+            lse = lse * alpha + e;
+            for (int d = 0; d < hd; ++d) acc[static_cast<size_t>(d)] = acc[static_cast<size_t>(d)] * alpha + e * v[static_cast<size_t>(d)];
+            m = m2;
+        }
+        const float inv = lse > 0.f ? 1.f / lse : 0.f;
+        for (int d = 0; d < hd; ++d) out[d] = acc[static_cast<size_t>(d)] * inv;
+    };
+    auto attend_new = [](const float* q, const uint8_t* kc, const uint8_t* vc, const uint8_t* ks, const uint8_t* vs,
+                         const int* sel, int n, float* out) {
+        const int hd = 256, chunk = 64;
+        const float scale = 1.f / std::sqrt(static_cast<float>(hd));
+        const int n_chunks = (n + chunk - 1) / chunk;
+        std::vector<float> part(static_cast<size_t>(n_chunks) * hd, 0.f);
+        std::vector<float> part_m(static_cast<size_t>(n_chunks), -1.0e30f), part_l(static_cast<size_t>(n_chunks), 0.f);
+        for (int ch = 0; ch < n_chunks; ++ch) {
+            const int c0 = ch * chunk;
+            const int n_here = std::min(chunk, n - c0);
+            float scores[64];
+            float spt[64];
+            // Two cells at a time, each lane holding 8 dimensions, then one sum. Same partials as a serial dot.
+            for (int c = 0; c < n_here; c += 2) {
+                for (int j = 0; j < 2; ++j) {
+                    const int cc = c + j;
+                    if (cc >= n_here) break;
+                    const int cell = sel[c0 + cc];
+                    float dot = 0.f;
+                    for (int lane = 0; lane < 32; ++lane) {
+                        float k8[8];
+                        const uint8_t* row = kc + cell * (hd / 2);
+                        uint32_t word = 0;
+                        for (int b = 0; b < 4; ++b) word |= static_cast<uint32_t>(row[lane * 4 + b]) << (8 * b);
+                        nvfp4_dequant_u32(word, ks[cell * (hd / 16) + (lane * 8) / 16], 1.f, k8);
+                        for (int i = 0; i < 8; ++i) dot += q[lane * 8 + i] * k8[i];
+                    }
+                    scores[cc] = dot * scale;
+                }
+            }
+            float m = -1.0e30f;
+            for (int c = 0; c < n_here; ++c) m = std::max(m, scores[c]);
+            float l = 0.f;
+            for (int c = 0; c < n_here; ++c) {
+                spt[c] = std::exp(scores[c] - m);
+                l += spt[c];
+            }
+            part_m[static_cast<size_t>(ch)] = m;
+            part_l[static_cast<size_t>(ch)] = l;
+            for (int d = 0; d < hd; ++d) {
+                float acc = 0.f;
+                int c = 0;
+                for (; c + 4 <= n_here; c += 4) {
+                    float vv[4];
+                    for (int j = 0; j < 4; ++j) {
+                        const int cell = sel[c0 + c + j];
+                        const uint8_t* row = vc + cell * (hd / 2);
+                        const int base = d & ~7;
+                        uint32_t word = 0;
+                        for (int b = 0; b < 4; ++b) word |= static_cast<uint32_t>(row[(base >> 1) + b]) << (8 * b);
+                        vv[j] = nvfp4_dequant_nibble(word, d, vs[cell * (hd / 16) + (d >> 4)], 1.f);
+                    }
+                    for (int j = 0; j < 4; ++j) acc += spt[c + j] * vv[j];
+                }
+                for (; c < n_here; ++c) {
+                    const int cell = sel[c0 + c];
+                    const uint8_t* row = vc + cell * (hd / 2);
+                    const int base = d & ~7;
+                    uint32_t word = 0;
+                    for (int b = 0; b < 4; ++b) word |= static_cast<uint32_t>(row[(base >> 1) + b]) << (8 * b);
+                    acc += spt[c] * nvfp4_dequant_nibble(word, d, vs[cell * (hd / 16) + (d >> 4)], 1.f);
+                }
+                part[static_cast<size_t>(ch) * hd + d] = acc;
+            }
+        }
+        float M = -1.0e30f;
+        for (int ch = 0; ch < n_chunks; ++ch) M = std::max(M, part_m[static_cast<size_t>(ch)]);
+        float L = 0.f;
+        std::vector<float> acc(static_cast<size_t>(hd), 0.f);
+        for (int ch = 0; ch < n_chunks; ++ch) {
+            const float w = std::exp(part_m[static_cast<size_t>(ch)] - M);
+            L += part_l[static_cast<size_t>(ch)] * w;
+            for (int d = 0; d < hd; ++d) acc[static_cast<size_t>(d)] += part[static_cast<size_t>(ch) * hd + d] * w;
+        }
+        const float inv = L > 0.f ? 1.f / L : 0.f;
+        for (int d = 0; d < hd; ++d) out[d] = acc[static_cast<size_t>(d)] * inv;
+    };
+    const int counts[6] = {1, 3, 63, 64, 65, 129};
+    const int cells = 160;
+    std::vector<float> kraw(static_cast<size_t>(cells) * 256), vraw(static_cast<size_t>(cells) * 256), q(256);
+    for (int i = 0; i < cells * 256; ++i) {
+        kraw[static_cast<size_t>(i)] = std::sin(0.017f * static_cast<float>(i)) * 1.7f;
+        vraw[static_cast<size_t>(i)] = std::cos(0.013f * static_cast<float>(i + 3)) * 1.3f;
+    }
+    for (int d = 0; d < 256; ++d) q[static_cast<size_t>(d)] = std::sin(0.11f * static_cast<float>(d));
+    std::vector<uint8_t> kcodes(static_cast<size_t>(cells) * 128), vcodes(static_cast<size_t>(cells) * 128);
+    std::vector<uint8_t> kscales(static_cast<size_t>(cells) * 16), vscales(static_cast<size_t>(cells) * 16);
+    for (int cell = 0; cell < cells; ++cell) {
+        nvfp4_quant_vec(kraw.data() + cell * 256, 256, kcodes.data() + cell * 128, kscales.data() + cell * 16, 1.f);
+        nvfp4_quant_vec(vraw.data() + cell * 256, 256, vcodes.data() + cell * 128, vscales.data() + cell * 16, 1.f);
+    }
+    for (int n : counts) {
+        std::vector<int> sel(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) sel[static_cast<size_t>(i)] = (i * 7) % cells;
+        float ref[256], got[256];
+        attend_ref(q.data(), kcodes.data(), vcodes.data(), kscales.data(), vscales.data(), sel.data(), n, ref);
+        attend_new(q.data(), kcodes.data(), vcodes.data(), kscales.data(), vscales.data(), sel.data(), n, got);
+        float worst = 0.f;
+        for (int d = 0; d < 256; ++d) worst = std::max(worst, std::fabs(ref[d] - got[d]));
+        if (worst > 2e-4f) std::fprintf(stderr, "attention cells %d worst diff %g\n", n, worst);
+        check(worst <= 2e-4f, "2-cell cell-major attention matches the scalar walk");
     }
 
     check(nvfp4_attention_kv_bytes_per_token() == 5760, "attention KV is 5760 bytes per token");

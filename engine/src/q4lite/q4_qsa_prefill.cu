@@ -142,6 +142,7 @@ __device__ void select_topk(uint64_t (&keys)[Items], int count, int K, Storage& 
 #pragma unroll
         for (int j = 0; j < Items; ++j) kept += keys[j] != 0;
         int rank = block_exclusive_sum(kept, s.warp_scan, nullptr);
+        __syncthreads();
 #pragma unroll
         for (int j = 0; j < Items; ++j)
             if (keys[j]) store(rank++, keys[j]);
@@ -206,6 +207,11 @@ __device__ void select_topk(uint64_t (&keys)[Items], int count, int K, Storage& 
         const int below = block_exclusive_sum(histogram, s.warp_scan, &total);
         const int above = total - below - histogram;
         const int remaining = s.remaining;
+        // Every thread must read the old remaining before the cutoff bin writes the new one.
+        // Without this barrier a warp that already chose the bin stores s.remaining while another
+        // warp is still reading it, and the next digit sees a torn count. Merge always takes this
+        // path, which is why text past 16k tokens changed from run to run.
+        __syncthreads();
         if (above < remaining && above + histogram >= remaining) {
             s.prefix |= (uint64_t) tid << shift;
             s.mask |= (uint64_t) (Bins - 1) << shift;
@@ -220,6 +226,7 @@ __device__ void select_topk(uint64_t (&keys)[Items], int count, int K, Storage& 
 #pragma unroll
     for (int j = 0; j < Items; ++j) kept += keys[j] >= threshold && keys[j];
     int rank = block_exclusive_sum(kept, s.warp_scan, nullptr);
+    __syncthreads();
 #pragma unroll
     for (int j = 0; j < Items; ++j)
         if (keys[j] && keys[j] >= threshold) store(rank++, keys[j]);
@@ -282,6 +289,7 @@ __device__ void select_topk_fast(uint64_t (&keys)[Items], int count, int K, Stor
         if (keys[j] && bin == cutoff && keep != boundary) equal |= 1u << j;
     }
     int rank = block_exclusive_sum((__popc(in) << 16) + __popc(equal), s.warp_scan, nullptr);
+    __syncthreads();
     uint64_t* ties = s.temp.ties;
     int i = rank >> 16, t = rank & 65535;
 #pragma unroll
@@ -623,18 +631,19 @@ std::map<int, TopkWs>& topk_ws() {
     return m;
 }
 
+// Grow only.  cudaMalloc and cudaFree wait for the device, so a buffer that already fits is reused
+// and a failed grow leaves the old buffer in place.
 uint64_t* ensure_scratch(int dev, uint64_t need) {
     auto& ws = topk_ws()[dev];
-    if (ws.bytes >= need && ws.cand) return ws.cand;
-    if (ws.cand) cudaFree(ws.cand);
-    ws.cand = nullptr;
-    ws.bytes = 0;
-    if (need == 0) return nullptr;
-    if (cudaMalloc((void**) &ws.cand, need) != cudaSuccess) {
+    if (ws.cand && ws.bytes >= need) return ws.cand;
+    if (need == 0) return ws.cand;
+    uint64_t* fresh = nullptr;
+    if (cudaMalloc((void**) &fresh, need) != cudaSuccess) {
         cudaGetLastError();
-        ws.cand = nullptr;
         return nullptr;
     }
+    if (ws.cand) cudaFree(ws.cand);
+    ws.cand = fresh;
     ws.bytes = need;
     return ws.cand;
 }
@@ -700,22 +709,26 @@ bool q4_qsa_topk_part(const float* scores, const int32_t* steps, int64_t nq, int
         cudaGetLastError();
         return false;
     }
-    const uint64_t cand_per_q = parts > 1 ? (uint64_t) parts * KMAX * sizeof(uint64_t) : 0;
     // reach is the last query's n_bid + 1, so this bitmap covers every complete block the launch can select.
     const int bit_words = parts > 1 ? qsa_topk_bit_words(reach) : 0;
-    const uint64_t bit_per_q = parts > 1 ? ((uint64_t) bit_words * sizeof(unsigned) + 7u) & ~7ull : 0;
-    const uint64_t per_q = cand_per_q + bit_per_q;
     uint64_t* cand = nullptr;
     unsigned* emit_bits = nullptr;
     int64_t sub = nq;
-    if (per_q) {
+    if (parts > 1) {
+        // Hold scratch for the row stride, not the live reach.  The live bitmap grows by a word every
+        // 32 blocks, and resizing it called cudaFree + cudaMalloc on nearly every window.  Those two
+        // calls wait for the device, which spent the kernel win on the host.  `active_blocks` is already
+        // known on the host; this path does not copy steps back.
+        const int64_t hold = max_blocks > reach ? max_blocks : reach;
+        const uint64_t per_q = qsa_topk_hold_bytes(1, hold);
+        if (per_q == 0) return false;
         std::lock_guard<std::mutex> lock(g_mu);
-        const uint64_t want = per_q * (uint64_t) nq;
+        const uint64_t want = qsa_topk_hold_bytes(nq, hold);
         cand = ensure_scratch(dev, want);
         if (!cand) {
             // slice queries to whatever we can allocate, down to one query
             for (int64_t try_n = nq; try_n >= 1; try_n = try_n > 1 ? try_n / 2 : 0) {
-                cand = ensure_scratch(dev, per_q * (uint64_t) try_n);
+                cand = ensure_scratch(dev, qsa_topk_hold_bytes(try_n, hold));
                 if (cand) {
                     sub = try_n;
                     break;

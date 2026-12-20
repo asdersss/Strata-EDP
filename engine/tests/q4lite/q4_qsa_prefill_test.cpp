@@ -335,6 +335,93 @@ static void check_merge_scan_layout() {
     check(stored <= kQsaTopkKMax, "select_topk stores stay inside sel[KMAX]");
 }
 
+static void fill_scores(std::vector<float>& sc, int n_bid, int n_kv, unsigned seed);
+
+// One window can hold queries on both sides of PART.  The short query is emitted by its partition.
+// The long query is emitted by the merge.  The merge must leave the short query's ids alone.
+static void check_mixed_window() {
+    const int n_kvs[] = {16000, 16384, 16385, 16388, 16896, 20000, 32768};
+    const int reach_blocks = 32768 / 4 + 1;
+    check(qsa_topk_part_count(reach_blocks) > 1, "32k window needs more than one partition");
+    bool saw_short = false, saw_long = false;
+    for (int n_kv : n_kvs) {
+        const Query q = query_of(n_kv, 2048, 4);
+        const int writer = qsa_topk_ids_writer(q.n_kv, q.width, q.n_bid);
+        char name[96];
+        if (q.n_kv <= q.width) {
+            std::snprintf(name, sizeof name, "mixed window identity n_kv=%d", n_kv);
+            check(writer == 0, name);
+        } else if (q.n_bid <= kQsaTopkPartBlocks) {
+            saw_short = true;
+            std::snprintf(name, sizeof name, "mixed window partition emit n_kv=%d n_bid=%d", n_kv, q.n_bid);
+            check(writer == 1, name);
+        } else {
+            saw_long = true;
+            std::snprintf(name, sizeof name, "mixed window merge emit n_kv=%d n_bid=%d", n_kv, q.n_bid);
+            check(writer == 2, name);
+        }
+        std::vector<float> sc;
+        fill_scores(sc, q.n_bid, n_kv, (unsigned) n_kv * 9u + 1u);
+        if (q.n_bid > 16) {
+            sc[1] = sc[2] = 0.f;
+            sc[3] = -0.f;
+            sc[8] = sc[9] = 7.5f;
+            sc[q.n_bid - 1] = -3.f;
+        }
+        std::vector<int32_t> ref, part;
+        topk_ref(sc.data(), q, 4, ref);
+        topk_part(sc.data(), q, part);
+        std::snprintf(name, sizeof name, "mixed window ids n_kv=%d", n_kv);
+        check(ids_eq(ref, part), name);
+    }
+    check(saw_short && saw_long, "mixed window contains n_bid on both sides of PART");
+
+    // Live reach grows through the chunk.  Holding the row stride keeps one scratch size.
+    const int64_t stride = 32002;
+    const uint64_t held = qsa_topk_hold_bytes(192, stride);
+    check(held > 0, "128k stride holds merge scratch");
+    check(qsa_topk_hold_bytes(192, stride) == held, "held scratch does not follow the live reach");
+    check(qsa_topk_part_scratch_bytes(192, 4097) < qsa_topk_part_scratch_bytes(192, stride),
+          "live candidate scratch grows with reach");
+    check(qsa_topk_bit_words(4128) != qsa_topk_bit_words(4160), "live emit bitmap grows with reach");
+    check(qsa_topk_emit_bitmap_bytes(192, 4160) < qsa_topk_emit_bitmap_bytes(192, 4192),
+          "aligned emit bitmap grows within the held stride");
+    check(held >= qsa_topk_part_scratch_bytes(192, stride) + qsa_topk_emit_bitmap_bytes(192, stride),
+          "held scratch covers candidates and the emit bitmap");
+}
+
+static void check_score_shapes() {
+    const int n_kvs[] = {16896, 32768};
+    for (int n_kv : n_kvs) {
+        const Query q = query_of(n_kv, 2048, 4);
+        check(q.n_bid > kQsaTopkPartBlocks, "score-shape case is past one partition");
+        struct Shape {
+            const char* tag;
+            int kind;
+        };
+        const Shape shapes[] = {{"ties", 0}, {"zeros", 1}, {"negative", 2}, {"signed-zero", 3}};
+        for (const Shape& sh : shapes) {
+            std::vector<float> sc((size_t) q.n_bid + 1, 0.f);
+            for (int b = 0; b < q.n_bid; ++b) {
+                if (sh.kind == 0) sc[(size_t) b] = (b % 17) == 0 ? 4.f : 1.f;
+                else if (sh.kind == 1) sc[(size_t) b] = 0.f;
+                else if (sh.kind == 2) sc[(size_t) b] = -0.25f * (float) ((b % 9) - 4);
+                else sc[(size_t) b] = (b & 1) ? -0.f : 0.f;
+            }
+            sc[(size_t) q.n_bid] = (n_kv % 4) ? 1e9f : 0.f;
+            std::vector<int32_t> ref, part, again;
+            topk_ref(sc.data(), q, 4, ref);
+            topk_part(sc.data(), q, part);
+            topk_part(sc.data(), q, again);
+            char name[96];
+            std::snprintf(name, sizeof name, "%s ids n_kv=%d", sh.tag, n_kv);
+            check(ids_eq(ref, part), name);
+            std::snprintf(name, sizeof name, "%s ids repeat n_kv=%d", sh.tag, n_kv);
+            check(ids_eq(part, again), name);
+        }
+    }
+}
+
 static void fill_scores(std::vector<float>& sc, int n_bid, int n_kv, unsigned seed) {
     sc.assign((size_t) n_bid + 1, 0.f);
     for (int b = 0; b < n_bid; ++b) {
@@ -407,6 +494,8 @@ int main() {
     check_partition_local(32000, "128k");
     check_partition_local(262144, "1M");
     check_merge_scan_layout();
+    check_mixed_window();
+    check_score_shapes();
 
     // --- partitioned ids match the cell-weighted reference, including ties, tail, identity, 32k-1M depths
     const int cases[][2] = {{16, 100},     {2048, 1},    {2052, 2},    {4096, 3},    {4097, 4},

@@ -30,8 +30,9 @@ bool q4_qsa_scores_bf16(const float* pooled, const float* dead, const float* q_i
                         int64_t active_blocks);
 
 /// Partitioned radix select.  Same selected cells as qsa_block_topk, including tail +1e9 and lowest-index ties.
-/// Scratch holds partition candidates; a smaller scratch slices the query batch.  False: kill switch, geometry, no scratch
-/// when more than one partition is needed.
+/// Scratch holds partition candidates and the merge bitmap.  It is kept for the score-row stride and reused;
+/// a smaller scratch slices the query batch.  False: kill switch, geometry, no scratch when more than one
+/// partition is needed.  The launch does not copy steps back to the host.
 bool q4_qsa_topk_part(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                       const strata::kernels::QsaShapes& s, int32_t* ids, cudaStream_t stream, int64_t active_blocks);
 

@@ -113,4 +113,19 @@ inline uint64_t qsa_topk_emit_bitmap_bytes(int64_t nq, int64_t reach) {
     return (uint64_t) nq * ((bytes + 7u) & ~7ull);
 }
 
+/// Bytes to hold for `nq` queries whose score rows are `max_blocks` wide.  The live reach grows through
+/// the chunk and the emit bitmap grows with it; holding the stride once keeps the allocation still.
+inline uint64_t qsa_topk_hold_bytes(int64_t nq, int64_t max_blocks) {
+    return qsa_topk_part_scratch_bytes(nq, max_blocks) + qsa_topk_emit_bitmap_bytes(nq, max_blocks);
+}
+
+/// Which kernel writes a query's ids when the window needs more than one partition.
+/// 0: identity, written by partition 0.  1: partition 0 selects and emits.  2: the last merge emits.
+/// A query with at most PART blocks stays on 1 even when a later query in the same window needs the merge.
+inline int qsa_topk_ids_writer(int n_kv, int width, int n_bid) {
+    if (n_kv <= width) return 0;
+    if (n_bid <= kQsaTopkPartBlocks) return 1;
+    return 2;
+}
+
 }  // namespace strata::q4lite

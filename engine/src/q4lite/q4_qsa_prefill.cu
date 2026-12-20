@@ -12,6 +12,7 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -83,7 +84,11 @@ __device__ __forceinline__ unsigned warp_max_u32(unsigned v) {
     return v;
 }
 
-// Exclusive sum of `val` across the CTA.  All 256 threads must call it.  `s_warp` holds 33 ints.
+// Exclusive sum of `val` across the CTA.  All 256 threads must call it.  `s_warp` holds 33 ints
+// and is 16-byte aligned.  Lane 31 stores the warp total at index `warp`, byte offset `warp * 4`.
+// The buffer sits outside the histogram union: `differences[tid / 32]` is the same union base, and
+// a compiler that forms that address as `tid >> 3` is only right for lanes below 8.  Reusing that
+// address for the lane-31 store writes `base + warp * 4 + 3`, a misaligned shared store.
 __device__ int block_exclusive_sum(int val, int* s_warp, int* total_out) {
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -118,12 +123,15 @@ struct Storage {
     union {
         int histogram[4][256];
         unsigned differences[16];
-        int warp_scan[33];
         uint64_t ties[512];
     } temp;
     uint64_t prefix, anchor, mask;
     int shift, remaining, selected_count;
+    alignas(16) int warp_scan[33];
 };
+static_assert(alignof(Storage) >= 16, "scan buffer stays 16-byte aligned");
+static_assert(offsetof(Storage, warp_scan) % 16 == 0, "warp_scan starts 16-byte aligned");
+static_assert(sizeof(Storage::warp_scan) == 33 * sizeof(int), "scan holds 8 warp totals and the block total");
 
 template <int Items, class Store>
 __device__ void select_topk(uint64_t (&keys)[Items], int count, int K, Storage& s, Store store) {
@@ -133,7 +141,7 @@ __device__ void select_topk(uint64_t (&keys)[Items], int count, int K, Storage& 
         int kept = 0;
 #pragma unroll
         for (int j = 0; j < Items; ++j) kept += keys[j] != 0;
-        int rank = block_exclusive_sum(kept, s.temp.warp_scan, nullptr);
+        int rank = block_exclusive_sum(kept, s.warp_scan, nullptr);
 #pragma unroll
         for (int j = 0; j < Items; ++j)
             if (keys[j]) store(rank++, keys[j]);
@@ -162,9 +170,10 @@ __device__ void select_topk(uint64_t (&keys)[Items], int count, int K, Storage& 
     const unsigned low = warp_or_u32((unsigned) difference);
     const unsigned high = warp_or_u32((unsigned) (difference >> 32));
     __syncthreads();
-    if (tid % 32 == 0) {
-        s.temp.differences[tid / 32] = low;
-        s.temp.differences[8 + tid / 32] = high;
+    if ((tid & 31) == 0) {
+        const int warp = tid >> 5;
+        s.temp.differences[warp] = low;
+        s.temp.differences[8 + warp] = high;
     }
     __syncthreads();
     if (tid < 32) {
@@ -186,7 +195,7 @@ __device__ void select_topk(uint64_t (&keys)[Items], int count, int K, Storage& 
 #pragma unroll
         for (int j = 0; j < Items; ++j) {
             const uint64_t key = keys[j];
-            if (key && (key & mask) == prefix) atomicAdd(&s.temp.histogram[tid / 32 % Copies][(key >> shift) & (Bins - 1)], 1);
+            if (key && (key & mask) == prefix) atomicAdd(&s.temp.histogram[(tid >> 5) % Copies][(key >> shift) & (Bins - 1)], 1);
         }
         __syncthreads();
         int histogram = 0;
@@ -194,7 +203,7 @@ __device__ void select_topk(uint64_t (&keys)[Items], int count, int K, Storage& 
         for (int c = 0; c < Copies; ++c) histogram += s.temp.histogram[c][tid];
         __syncthreads();
         int total = 0;
-        const int below = block_exclusive_sum(histogram, s.temp.warp_scan, &total);
+        const int below = block_exclusive_sum(histogram, s.warp_scan, &total);
         const int above = total - below - histogram;
         const int remaining = s.remaining;
         if (above < remaining && above + histogram >= remaining) {
@@ -210,7 +219,7 @@ __device__ void select_topk(uint64_t (&keys)[Items], int count, int K, Storage& 
     int kept = 0;
 #pragma unroll
     for (int j = 0; j < Items; ++j) kept += keys[j] >= threshold && keys[j];
-    int rank = block_exclusive_sum(kept, s.temp.warp_scan, nullptr);
+    int rank = block_exclusive_sum(kept, s.warp_scan, nullptr);
 #pragma unroll
     for (int j = 0; j < Items; ++j)
         if (keys[j] && keys[j] >= threshold) store(rank++, keys[j]);
@@ -228,7 +237,7 @@ __device__ void select_topk_fast(uint64_t (&keys)[Items], int count, int K, Stor
 #pragma unroll
     for (int j = 0; j < Items; ++j) highest = max(highest, (unsigned) (keys[j] >> 32));
     highest = warp_max_u32(highest);
-    if (lane == 0) s.temp.differences[tid / 32] = highest;
+    if (lane == 0) s.temp.differences[tid >> 5] = highest;
     __syncthreads();
     if (tid < 32) {
         highest = warp_max_u32(tid < 8 ? s.temp.differences[tid] : 0u);
@@ -244,13 +253,13 @@ __device__ void select_topk_fast(uint64_t (&keys)[Items], int count, int K, Stor
     __syncthreads();
 #pragma unroll
     for (int j = 0; j < Items; ++j)
-        if (keys[j]) atomicAdd(&s.temp.histogram[(tid / 32) % 4][bin_for(keys[j])], 1);
+        if (keys[j]) atomicAdd(&s.temp.histogram[(tid >> 5) % 4][bin_for(keys[j])], 1);
     __syncthreads();
     int n = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) n += s.temp.histogram[i][tid];
     __syncthreads();
-    const int below = block_exclusive_sum(n, s.temp.warp_scan, nullptr);
+    const int below = block_exclusive_sum(n, s.warp_scan, nullptr);
     const int above = count - below - n;
     if (above < K && above + n >= K) {
         s.shift = tid;
@@ -272,7 +281,7 @@ __device__ void select_topk_fast(uint64_t (&keys)[Items], int count, int K, Stor
         if (keys[j] && (bin > cutoff || (keep == boundary && bin == cutoff))) in |= 1u << j;
         if (keys[j] && bin == cutoff && keep != boundary) equal |= 1u << j;
     }
-    int rank = block_exclusive_sum((__popc(in) << 16) + __popc(equal), s.temp.warp_scan, nullptr);
+    int rank = block_exclusive_sum((__popc(in) << 16) + __popc(equal), s.warp_scan, nullptr);
     uint64_t* ties = s.temp.ties;
     int i = rank >> 16, t = rank & 65535;
 #pragma unroll
@@ -333,7 +342,7 @@ __device__ void emit_cells(const uint64_t* sel, const Query& q, unsigned* bits, 
     const int per = (words + PT - 1) / PT, w0 = tid * per, w1 = min(words, w0 + per);
     int c = 0;
     for (int w = w0; w < w1; ++w) c += __popc(bits[w]);
-    const int run0 = block_exclusive_sum(c, s.temp.warp_scan, nullptr);
+    const int run0 = block_exclusive_sum(c, s.warp_scan, nullptr);
     int run = run0;
     for (int w = w0; w < w1; ++w) {
         unsigned m = bits[w];
@@ -447,6 +456,9 @@ __global__ void __launch_bounds__(PT) merge_kernel(const int32_t* __restrict__ s
 }
 constexpr int kItemsFew = (7 * KMAX + PT - 1) / PT;
 constexpr int kItemsFan = (FAN * KMAX + PT - 1) / PT;
+static_assert(kItemsFew == qsa_topk_merge_items(7), "last merge of at most 7 lists");
+static_assert(kItemsFan == qsa_topk_merge_items(FAN), "merge of FAN lists");
+static_assert(kItemsFew * PT >= 7 * KMAX && kItemsFan * PT >= FAN * KMAX, "merge threads cover every candidate key");
 
 // Tail block n_bid: same arithmetic as qsa_block_scores (dead key, +1e9 when the tail has cells).
 __global__ void __launch_bounds__(32) scores_tail_kernel(const float* __restrict__ dead, const float* __restrict__ q_idx,

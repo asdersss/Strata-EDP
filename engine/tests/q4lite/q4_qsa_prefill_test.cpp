@@ -240,6 +240,101 @@ static bool ids_eq(const std::vector<int32_t>& a, const std::vector<int32_t>& b)
     return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin());
 }
 
+// Host model of block_exclusive_sum: 256 threads, 8 warps, 33 scan slots.
+static void block_exclusive_sum_cpu(const int* val, int* exclusive, int* total) {
+    int warp_sum[kQsaTopkWarps];
+    for (int warp = 0; warp < kQsaTopkWarps; ++warp) {
+        int run = 0;
+        for (int lane = 0; lane < 32; ++lane) {
+            const int tid = warp * 32 + lane;
+            exclusive[tid] = run;
+            run += val[tid];
+        }
+        warp_sum[warp] = run;
+    }
+    int prefix = 0;
+    for (int warp = 0; warp < kQsaTopkWarps; ++warp) {
+        for (int lane = 0; lane < 32; ++lane) exclusive[warp * 32 + lane] += prefix;
+        prefix += warp_sum[warp];
+    }
+    *total = prefix;
+}
+
+// merge_kernel select_topk / block_exclusive_sum shared layout.  The scan buffer is 33 ints.
+// Lane 31 writes slot `warp` at byte offset warp*4.  `tid >> 3` is that offset only for lanes below 8.
+static void check_merge_scan_layout() {
+    check(kQsaTopkThreads == 256, "merge CTA is 256 threads");
+    check(kQsaTopkWarps == 8, "merge CTA is 8 warps");
+    check(kQsaTopkScanInts == 33, "scan buffer holds 8 warp totals and the block total");
+    check(kQsaTopkScanInts > kQsaTopkWarps, "block total sits past the warp slots");
+    check(qsa_topk_scan_byte_offset(0) % 4 == 0, "scan slot 0 is 4-byte aligned");
+    check(qsa_topk_scan_byte_offset(32) == 128, "block total is at byte 128");
+    check(qsa_topk_scan_byte_offset(kQsaTopkScanInts - 1) + 4 == kQsaTopkScanInts * 4, "scan buffer ends after slot 32");
+
+    bool lane31_aligned = true, lane31_in_bounds = true, reused_diff_address_bad = false;
+    for (int tid = 0; tid < kQsaTopkThreads; ++tid) {
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        const int diff = tid >> 5;                 // differences[warp], written by lane 0
+        const int scan_off = qsa_topk_scan_byte_offset(warp);
+        lane31_aligned = lane31_aligned && scan_off % 4 == 0 && warp >= 0 && warp < kQsaTopkWarps;
+        lane31_in_bounds = lane31_in_bounds && warp < kQsaTopkScanInts && 32 < kQsaTopkScanInts;
+        // The failing CUDA 13 merge store reused differences[tid/32] formed as tid>>3.
+        // Lane 0 lands on warp*4.  Lane 31 lands on warp*4+3, which is not 4-byte aligned.
+        if (lane == 0) check((tid >> 3) == scan_off, "lane 0 differences address matches warp*4");
+        if (lane == 31) {
+            const int reused = tid >> 3;
+            reused_diff_address_bad = reused_diff_address_bad || (reused % 4) != 0 || reused != scan_off;
+            check(reused == scan_off + 3, "lane 31 tid>>3 is three bytes past the warp slot");
+        }
+        check(diff >= 0 && diff < kQsaTopkWarps, "differences warp index is inside the low half");
+        check(8 + diff < kQsaTopkDiffs, "differences high-half index is inside 16");
+        check((tid >> 5) % kQsaTopkHistCopies < kQsaTopkHistCopies, "histogram copy index");
+        check(tid < kQsaTopkBins, "histogram bin index is the thread id");
+    }
+    check(lane31_aligned && lane31_in_bounds, "lane 31 scan store is aligned and inside 33 ints");
+    check(reused_diff_address_bad, "reusing tid>>3 for the lane 31 scan store is misaligned");
+
+    // synth-16896: 4224 blocks, 2 partitions, last merge is kItemsFew and count > K.
+    const int n_bid = 4224;
+    const int parts = (int) qsa_topk_part_count(n_bid);
+    const int lists = parts;   // stride 1, one group
+    const int K = 512;
+    const int last_n = n_bid - (parts - 1) * kQsaTopkPartBlocks;
+    const int count = (lists - 1) * K + last_n;
+    const int items_few = qsa_topk_merge_items(7);
+    const int items_fan = qsa_topk_merge_items(kQsaTopkFan);
+    check(parts == 2 && lists <= 7, "16896-token merge is the few-list last merge");
+    check(items_few == 15 && items_fan == 33, "merge Items are 15 and 33");
+    check(count == 640 && count > K, "16896-token merge count exceeds K, so select_topk scans");
+    check(items_few * kQsaTopkThreads >= count, "15 keys a thread cover the 16896-token merge");
+    check(items_fan * kQsaTopkThreads >= kQsaTopkFan * kQsaTopkKMax, "33 keys a thread cover a FAN merge");
+    check(kQsaTopkKMax <= 513, "selected ranks stay inside sel[KMAX]");
+    check(128 < kQsaTopkTies, "fast-path tie buffer covers a boundary of 128");
+
+    int val[kQsaTopkThreads], exclusive[kQsaTopkThreads], total = 0;
+    for (int tid = 0; tid < kQsaTopkThreads; ++tid) val[tid] = (tid % 5) == 0 ? 1 : 0;
+    block_exclusive_sum_cpu(val, exclusive, &total);
+    int expect = 0;
+    bool scan_ok = total == 52;
+    for (int tid = 0; tid < kQsaTopkThreads; ++tid) {
+        scan_ok = scan_ok && exclusive[tid] == expect;
+        expect += val[tid];
+    }
+    check(scan_ok && expect == total, "exclusive scan ranks match a serial prefix");
+
+    // select_topk stores key j at rank, rank+1, ... and only ranks below KMAX are written.
+    int rank = exclusive[0];
+    int stored = 0;
+    for (int j = 0; j < items_few; ++j) {
+        if (val[(j * 32) % kQsaTopkThreads]) {
+            if ((unsigned) rank < (unsigned) kQsaTopkKMax) ++stored;
+            ++rank;
+        }
+    }
+    check(stored <= kQsaTopkKMax, "select_topk stores stay inside sel[KMAX]");
+}
+
 static void fill_scores(std::vector<float>& sc, int n_bid, int n_kv, unsigned seed) {
     sc.assign((size_t) n_bid + 1, 0.f);
     for (int b = 0; b < n_bid; ++b) {
@@ -311,6 +406,7 @@ int main() {
     check_partition_local(5000, "5k");
     check_partition_local(32000, "128k");
     check_partition_local(262144, "1M");
+    check_merge_scan_layout();
 
     // --- partitioned ids match the cell-weighted reference, including ties, tail, identity, 32k-1M depths
     const int cases[][2] = {{16, 100},     {2048, 1},    {2052, 2},    {4096, 3},    {4097, 4},

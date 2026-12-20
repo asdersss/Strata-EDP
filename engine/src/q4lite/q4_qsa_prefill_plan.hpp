@@ -63,6 +63,23 @@ inline QsaPrefillWindow qsa_prefill_window(int64_t sel_batch, int64_t max_blocks
 inline constexpr int kQsaTopkPartBlocks = 4096;
 inline constexpr int kQsaTopkKMax = 513;
 inline constexpr int kQsaTopkFan = 16;
+inline constexpr int kQsaTopkThreads = 256;
+inline constexpr int kQsaTopkWarps = kQsaTopkThreads / 32;
+inline constexpr int kQsaTopkScanInts = 33;   // warp totals 0..7, plus the block total at 32
+inline constexpr int kQsaTopkDiffs = 16;      // 8 warp OR-reductions, low half then high half
+inline constexpr int kQsaTopkHistCopies = 4;
+inline constexpr int kQsaTopkBins = 256;
+inline constexpr int kQsaTopkTies = 512;
+
+/// Byte offset of scan slot `index` from the scan buffer.  The lane-31 store writes slot `warp`,
+/// so the address is `base + warp * 4`.  `tid >> 3` equals that offset only when the lane is below 8.
+inline int qsa_topk_scan_byte_offset(int index) { return index * (int) sizeof(int); }
+
+/// Keys one merge thread holds for `lists` candidate lists of KMAX keys.
+inline constexpr int qsa_topk_merge_items(int lists) {
+    if (lists < 1) lists = 1;
+    return (lists * kQsaTopkKMax + kQsaTopkThreads - 1) / kQsaTopkThreads;
+}
 
 inline int64_t qsa_topk_part_count(int64_t reach) {
     if (reach < 1) return 1;

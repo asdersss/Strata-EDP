@@ -1,0 +1,6 @@
+The q4-lite QSA prefill score window, BF16 tensor-core block scorer and partitioned
+radix top-k in engine/src/q4lite/q4_qsa_prefill*.{hpp,cu} are adapted from
+jesdga95/basalt (https://github.com/jesdga95/basalt), MIT License,
+Copyright (c) 2026 Jesús Gulfo.
+
+Basalt's own kernels were adapted from NInfer (Apache-2.0).

@@ -146,7 +146,7 @@ add_library(q4lite_gpu STATIC
   ${engine_root}/src/kernels/cuda/dflash2.cu
   # Qwen4
   q4_model.cu q4_glue.cu q4_gemv.cu q4_hc.cu q4_router.cu q4_moe.cu q4_loop.cu q4_engine.cu q4_mtp.cu q4_spec.cu q4_tier.cu q4_rdna23.cu q4_specmoeoff.cu
-  q4_vhead_bw.cu q4_lru_bw.cu q4_prefill_bw.cu q4_qsa_bw.cu q4_qsa_tc_bw.cu q4_sealkv_bw.cu q4_mtp_bw.cu q4_tree_bw.cu q4_batch_bw.cu
+  q4_vhead_bw.cu q4_lru_bw.cu q4_prefill_bw.cu q4_qsa_bw.cu q4_qsa_tc_bw.cu q4_sealkv_bw.cu q4_nvfp4.cu q4_nvfp4_prompt.cu q4_mtp_bw.cu q4_tree_bw.cu q4_batch_bw.cu
   q4_verify_bw.cu q4_dflash2_bw.cu
   # Q4-ELASTIC: the experts and the KV pools in virtual memory (core/vmm.hpp)
   q4_elastic.cu q4_kv_elastic.cu ${engine_root}/src/core/vmm.cpp)
@@ -184,19 +184,21 @@ target_include_directories(q4lite_gpu PUBLIC ${engine_root}/include ${CMAKE_CURR
 target_compile_options(q4lite_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-lineinfo>)
 if(NOT Q4LITE_HIP AND Q4LITE_BW_Q4)
   target_compile_definitions(q4lite_gpu PUBLIC Q4LITE_BW_Q4_ENABLED=1)
-  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
-    set(_q4_has_120 OFF)
-    set(_q4_has_120a OFF)
-    foreach(_a IN LISTS Q4LITE_CUDA_ARCH)
-      if(_a MATCHES "^120a")
-        set(_q4_has_120a ON)
-      elseif(_a MATCHES "^120($|-)")
-        set(_q4_has_120 ON)
-      endif()
-    endforeach()
-    if(_q4_has_120 AND NOT _q4_has_120a)
-      target_compile_options(q4lite_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_120a,code=sm_120a>)
+endif()
+# sm_120a carries cvt.rn.f16x2.e2m1x2. A generic sm_120 image keeps the FP16 table, so a
+# toolkit that cannot emit sm_120a still builds. CUDA 12.8 and later can emit it.
+if(NOT Q4LITE_HIP AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
+  set(_q4_has_120 OFF)
+  set(_q4_has_120a OFF)
+  foreach(_a IN LISTS Q4LITE_CUDA_ARCH)
+    if(_a MATCHES "^120a" OR _a MATCHES "^120f")
+      set(_q4_has_120a ON)
+    elseif(_a MATCHES "^120($|-)")
+      set(_q4_has_120 ON)
     endif()
+  endforeach()
+  if(_q4_has_120 AND NOT _q4_has_120a)
+    target_compile_options(q4lite_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_120a,code=sm_120a>)
   endif()
 endif()
 if(NOT Q4LITE_HIP AND "60" IN_LIST Q4LITE_CUDA_ARCH)
@@ -259,10 +261,20 @@ add_executable(q4_prefix_cache_test ${engine_root}/tests/q4lite/q4_prefix_cache_
 target_include_directories(q4_prefix_cache_test PRIVATE ${engine_root}/include)
 add_test(NAME q4_prefix_cache_test COMMAND q4_prefix_cache_test)
 
+# NVFP4 quant / dequant: header only, no GPU.
+add_executable(q4_nvfp4_test ${engine_root}/tests/q4lite/q4_nvfp4_test.cpp)
+target_include_directories(q4_nvfp4_test PRIVATE ${engine_root}/include)
+add_test(NAME q4_nvfp4_test COMMAND q4_nvfp4_test)
+
 # Joint EDP prefill schedule: header only, no GPU. One prompt's tokens stay in order and apart from the others.
 add_executable(q4_edp_prefill_batch_test ${engine_root}/tests/q4lite/q4_edp_prefill_batch_test.cpp)
 target_include_directories(q4_edp_prefill_batch_test PRIVATE ${engine_root}/include)
 add_test(NAME q4_edp_prefill_batch_test COMMAND q4_edp_prefill_batch_test)
+
+# QSA prefill score-window / stride / partitioned top-k layout. Header only, no GPU.
+add_executable(q4_qsa_prefill_test ${engine_root}/tests/q4lite/q4_qsa_prefill_test.cpp)
+target_include_directories(q4_qsa_prefill_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${engine_root}/include)
+add_test(NAME q4_qsa_prefill_test COMMAND q4_qsa_prefill_test)
 
 # --layer-split parsing and the order of a two-stage EDP gather. Header only, no GPU.
 add_executable(q4_layer_split_test ${engine_root}/tests/q4lite/q4_layer_split_test.cpp)

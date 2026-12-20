@@ -636,7 +636,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (269)
+## Switches that go back to earlier behaviour (272)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -854,6 +854,9 @@ version made it the default.
 | `STRATA_Q4_PF_I8_TRUNK` | number | NVIDIA and AMD | v0.2.28 | - |
 | `STRATA_Q4_PLD` | number | Intel Arc | v0.2.28 | - |
 | `STRATA_Q4_PROMPT_XMX` | on / off | Intel Arc | v0.2.29 | - |
+| `STRATA_Q4_QSA_BF16` | text | NVIDIA and AMD | - | - |
+| `STRATA_Q4_QSA_L2WIN` | text | NVIDIA and AMD | - | - |
+| `STRATA_Q4_QSA_TOPK_PART` | text | NVIDIA and AMD | - | - |
 | `STRATA_Q4_TC_MIN_N` | number | NVIDIA and AMD | v0.2.26 | - |
 | `STRATA_Q4_TRUNK_1PASS` | number | Intel Arc | v0.2.28 | - |
 | `STRATA_QFUSE_HC_LOCAL` | text | NVIDIA and AMD | v0.2.16 | - |

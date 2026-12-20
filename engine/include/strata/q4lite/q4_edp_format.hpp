@@ -10,7 +10,7 @@
 //   [6, 8)   header_bytes u16 = 64
 //   [8, 12)  model "Q4A3" (Qwen4-35B-A3B). Other models are refused.
 //   [12, 16) flags u32 (bit 0: the exporter's KV pools were elastic; the bytes do not depend on it)
-//   [16, 20) kv_format u32 (q4_attn.hpp AttnKvFormat: 0 fp16, 1 int8, 2 fp8, 3 k8v4, 4 q4_0)
+//   [16, 20) kv_format u32 (q4_attn.hpp AttnKvFormat: 0 fp16, 1 int8, 2 fp8, 3 k8v4, 4 q4_0, 5 seal4, 6 seal2, 7 nvfp4)
 //   [20, 24) n_layers u32
 //   [24, 28) pos u32            tokens resident in the caches
 //   [28, 32) max_ctx u32        exporter context cap (the importer may be larger; it must be >= pos)
@@ -28,10 +28,11 @@
 // Kinds: 1 GDN S, 2 GDN conv history, 3 attention KV pool (aux = pool index), 4 indexer tail,
 //        5 indexer dead key, 6 indexer pooled keys (the live prefix), 7 indexer block position, 8 PLE history (layer -1),
 //        9 SealKV aux (sink + ring + sealed_until; one per attention layer, only --kv seal4 or seal2),
-//        10 Strix Halo fast-indexer blocks (live prefix), 11 their super-block envelopes.
+//        10 Strix Halo fast-indexer blocks (live prefix), 11 their super-block envelopes,
+//        17 NVFP4 global scales (8 bytes: two fp32, K then V; one per attention layer, only --kv nvfp4).
 // Optional, and only when that worker was started with the drafter (a blob without them is unchanged):
 //        12 MTP prime record (layer -2; 72 bytes: K, live positions, eight draft ids and confidences),
-//        13 MTP KV pool (layer -2, aux = pool index), 14 MTP indexer or SealKV aux (layer -2, aux 0..6),
+//        13 MTP KV pool (layer -2, aux = pool index), 14 MTP indexer, SealKV aux or NVFP4 scales (layer -2, aux 0..7),
 //        15 DFlash2 context ring (one drafter layer, aux 0 = K and 1 = V),
 //        16 DFlash2 ring meta (layer -1: layer count, heads, ring length, epoch, slot tags).
 // Kinds 12..16 sit after the target cache. Version stays 1. A reader that does not know them rejects the blob;
@@ -76,6 +77,8 @@ inline constexpr uint16_t kEdpMtpKv = 13;
 inline constexpr uint16_t kEdpMtpIx = 14;
 inline constexpr uint16_t kEdpDf2Kv = 15;
 inline constexpr uint16_t kEdpDf2Meta = 16;
+// Optional, one per attention layer, only when kv_format is nvfp4. Version stays 1.
+inline constexpr uint16_t kEdpNvfp4Gs = 17;
 inline constexpr int16_t kEdpMtpLayer = -2;
 
 // kEdpMtpIx aux: which indexer (or SealKV aux) buffer of the one MTP attention layer.
@@ -86,6 +89,7 @@ inline constexpr uint16_t kEdpMtpIxBlock = 3;
 inline constexpr uint16_t kEdpMtpIxSeal = 4;
 inline constexpr uint16_t kEdpMtpIxI8 = 5;
 inline constexpr uint16_t kEdpMtpIxEnv = 6;
+inline constexpr uint16_t kEdpMtpIxNvfp4 = 7;   // two fp32 global scales, K then V
 
 // Host record of the drafts spec_prime produced. 72 bytes, little-endian.
 // The MTP cache itself is the following kEdpMtpKv / kEdpMtpIx sections, covering `live` positions

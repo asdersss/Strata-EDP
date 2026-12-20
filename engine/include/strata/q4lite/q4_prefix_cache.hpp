@@ -47,8 +47,10 @@ inline size_t prefix_ple_hist_bytes() {
     return static_cast<size_t>(kQ4LiteHcD) * (kQ4LitePleConvK - 1) * kQ4LiteNgram * 4;
 }
 
-// One checkpoint of the stock Qwen4-35B-A3B path (fp16 / int8 / fp8 / k8v4 / q4_0): GDN + indexer tail/dead/block + PLE.
-// SealKV aux is extra and only present with --kv seal4 or seal2. Positional KV is not in the checkpoint.
+// One checkpoint of the stock Qwen4-35B-A3B path (fp16 / int8 / fp8 / k8v4 / q4_0 / nvfp4): GDN + indexer tail/dead/block + PLE.
+// SealKV aux is extra and only present with --kv seal4 or seal2. NVFP4 codes, block scales and the constant global scales
+// stay in the positional pools; a checkpoint does not copy them. The fingerprint still records kv_format, so an nvfp4
+// checkpoint does not resume under another --kv.
 inline size_t prefix_running_bytes_q4lite(size_t seal_aux_per_layer = 0) {
     const size_t gdn = static_cast<size_t>(kQ4LiteGdnLayers) * (prefix_gdn_s_bytes() + prefix_gdn_hist_bytes());
     const size_t ix = static_cast<size_t>(kQ4LiteAttnLayers) * (prefix_ix_tail_bytes() + prefix_ix_dead_bytes() + sizeof(int32_t));

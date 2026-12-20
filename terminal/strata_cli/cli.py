@@ -104,7 +104,7 @@ def parser() -> argparse.ArgumentParser:
                               help="seconds to wait for a free worker of the role a request needs (0 fails at once when all are busy)")
         edp_item.add_argument("--prefill-batch-wait", type=float, default=0.02,
                               help="seconds to wait for more prompts before a prefill worker with --edp-prefill-batch starts (0 starts with whatever is already queued)")
-        edp_item.add_argument("--kv", default="", help="optional check: fp16, int8, fp8, k8v4, q4_0, seal4 or seal2, must match the hand-off")
+        edp_item.add_argument("--kv", default="", help="optional check: fp16, int8, fp8, k8v4, q4_0, seal4, seal2 or nvfp4, must match the hand-off")
 
     profile = sp.add_parser("profile", help="edit saved serving overrides outside setup's run config")
     profile_sp = profile.add_subparsers(dest="profile_command", required=True)

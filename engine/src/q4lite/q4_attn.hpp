@@ -52,13 +52,19 @@ struct AttnState {
     int ix_init_pages = 0;             // mapped pages at init when ix_elastic == true
     // --kv int8 | fp8 | k8v4 (lane Q4-KV; the Flash-Next kv_q8 / kv_q4 pools, same layout): k_pool / v_pool are null then.
     //   int8, fp8: k_q, v_q [page][kv_head][4][hd] bytes + k_scale, v_scale [page][kv_head][4][hd/64] fp16;  k8v4: k_q + k_scale (int8 K), v_q4 (rotated q4_0 V)
-    int kv_fmt = 0;                    // kKvFp16 .. kKvK8V4 (attn_kv_format() when the state was carved)
+    int kv_fmt = 0;                    // AttnKvFormat at the time the state was carved
     int8_t* k_q = nullptr;
     int8_t* v_q = nullptr;
     uint16_t* k_scale = nullptr;
     uint16_t* v_scale = nullptr;
     uint8_t* v_q4 = nullptr;
     uint8_t* k_q4 = nullptr;           // q4_0: K and V both rotated q4_0 (k_q4, v_q4), queries rotated, output rotated back
+    // --kv nvfp4: token-major E2M1 codes and E4M3 block scales. One fp32 global scale per tensor (K, V), stored as 1.
+    uint8_t* k_nv = nullptr;           // [token][kv_head][hd/2]
+    uint8_t* v_nv = nullptr;
+    uint8_t* k_nv_sc = nullptr;        // [token][kv_head][hd/16]
+    uint8_t* v_nv_sc = nullptr;
+    float* nv_gs = nullptr;            // device fp32[2], K then V
     SealKvState seal;                  // --kv seal4 | seal2: Blackwell Block-16 FWHT-128 + Lloyd-Max KV cache
     // STRATA_HALO_Q4 (fast form): compact INT8 indexer blocks + 16-block upper-bound envelopes (null when switch off / exact)
     void* ix_i8 = nullptr;
@@ -68,13 +74,13 @@ struct AttnState {
     // PR 3.3 (--qsa-lsa / STRATA_QSA_WARD_LSA): opt-in semantic Ward clustering state (null/0 bytes when off)
     strata::kernels::QsaWardState ward;
 };
-inline bool attn_state_present(const AttnState& s) { return s.k_pool != nullptr || s.k_q != nullptr || s.k_q4 != nullptr || s.seal.k_seal != nullptr; }   // a carved attention layer (any KV format)
-enum AttnKvFormat : int { kKvFp16 = 0, kKvInt8 = 1, kKvFp8 = 2, kKvK8V4 = 3, kKvQ4 = 4, kKvSeal4 = 5, kKvSeal2 = 6 };
+inline bool attn_state_present(const AttnState& s) { return s.k_pool != nullptr || s.k_q != nullptr || s.k_q4 != nullptr || s.k_nv != nullptr || s.seal.k_seal != nullptr; }   // a carved attention layer (any KV format)
+enum AttnKvFormat : int { kKvFp16 = 0, kKvInt8 = 1, kKvFp8 = 2, kKvK8V4 = 3, kKvQ4 = 4, kKvSeal4 = 5, kKvSeal2 = 6, kKvNvfp4 = 7 };
 // the process-wide KV format of every attention layer (set once before attn_state_bytes / attn_state_assign; default fp16 = the code as it was).  fp8 also flips the
 // kernels' E4M3 switch.  Returns false for an unknown value.
 bool attn_set_kv_format(int fmt);
 int attn_kv_format();
-bool attn_parse_kv_format(const char* name, int& fmt);   // fp16 | int8 | fp8 | k8v4 | q4_0
+bool attn_parse_kv_format(const char* name, int& fmt);   // fp16 | int8 | fp8 | k8v4 | q4_0 | seal4 | seal2 | nvfp4
 const char* attn_kv_format_name(int fmt);
 size_t attn_state_bytes(const AttnShape& s, int max_ctx);               // all of the above (16 B aligned parts)
 bool attn_state_assign(const AttnShape& s, int max_ctx, void* base, AttnState& out);   // carve; also fills the page table (needs a stream sync by the caller)
@@ -105,7 +111,7 @@ struct AttnScratch {
     float* raw = nullptr;              // [max_n][ixd]
     int32_t* pos = nullptr;            // [max_n * nh]  rope positions per row
     int32_t* steps = nullptr;          // [max_n][4]
-    float* sel_scores = nullptr;       // [sel_batch][max_blocks]
+    float* sel_scores = nullptr;       // allocated [sel_batch][max_blocks]; prefill may pack a compact row stride
     int32_t* sel_ids = nullptr;        // [max_n][cap]
     float* attn = nullptr;             // [max_n][nh*hd]
     float* attn_scratch = nullptr;     // attn_batch x per-query split-K partials

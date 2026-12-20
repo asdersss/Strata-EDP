@@ -83,6 +83,17 @@ int main() {
     PrefixHit fp = prefix_select(kv, sys.data(), 64, 64, 64, false, true);
     check(fp.kind == PrefixHitKind::Cold, "KV format mismatch falls back to cold");
 
+    // --kv nvfp4 is format 7. A checkpoint saved under that format resumes; a different format does not.
+    PrefixSession nv = make_session();
+    nv.fp.kv_format = 7;
+    nv.resident = sys;
+    nv.note_save(0, 48, sys.data(), 64);
+    PrefixHit nv_hit = prefix_select(nv, sys.data(), 64, 64, 64, false, true);
+    check(nv_hit.kind == PrefixHitKind::Checkpoint && nv_hit.pos == 48, "nvfp4 checkpoint resumes when the KV format matches");
+    nv.fp.kv_format = 1;
+    PrefixHit nv_miss = prefix_select(nv, sys.data(), 64, 64, 64, false, true);
+    check(nv_miss.kind == PrefixHitKind::Cold, "an nvfp4 checkpoint does not resume under another --kv");
+
     // resume=0 / force_cold always reads from the start.
     PrefixHit cold = prefix_select(s, turn2.data(), static_cast<int>(turn2.size()), 64, 64, true, true);
     check(cold.kind == PrefixHitKind::Cold && cold.pos == 0, "force_cold ignores live state and checkpoints");

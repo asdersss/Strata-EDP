@@ -10,7 +10,7 @@
 //   --info                              print the file's tiers / codes and exit
 //   --mtp MTP.strata [--spec K] [--mtp-vocab N (draft head over the first N token ids, default 65536, 0 = all)] [--spec-eager]         speculative decoding (K drafts per round, 1..3, default 2) for --ids ... --gen N (greedy: the ids are the plain greedy ones)
 //   --prompts FILE --gen N [--mtp ...]  one comma-separated id list per line: plain greedy, then (with --mtp) speculative, compared, with tok/s and the acceptance per step
-// Options: --kv fp16|int8|fp8|k8v4|q4_0 (fp16) --max-tokens N (256) --max-ctx N (8192) --device N --top K (256) --capture-dir DIR --version
+// Options: --kv fp16|int8|fp8|k8v4|q4_0|seal4|seal2|nvfp4 (fp16) --max-tokens N (256) --max-ctx N (8192) --device N --top K (256) --capture-dir DIR --version
 #include "strata/core/q4_arch_switch.hpp"
 #include "strata/ling32/ling32_json.hpp"
 #include "strata/q4lite/q4_file.hpp"
@@ -255,11 +255,11 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--max-tokens") { o.max_tokens = std::atoi(next()); o.chunk_set = true; }
         else if (a == "--max-ctx") o.max_ctx = std::atoi(next());
         else if (a == "--device") o.device = std::atoi(next());
-        else if (a == "--kv") {   // fp16 | int8 | fp8 | k8v4 | q4_0 | seal4 | seal2
+        else if (a == "--kv") {   // fp16 | int8 | fp8 | k8v4 | q4_0 | seal4 | seal2 | nvfp4
             const std::string v = next();
             if (v == "fp16") o.kv_format = 0; else if (v == "int8") o.kv_format = 1; else if (v == "fp8") o.kv_format = 2; else if (v == "k8v4") o.kv_format = 3; else if (v == "q4_0" || v == "q4") o.kv_format = 4;
-            else if (v == "seal4") o.kv_format = 5; else if (v == "seal2") o.kv_format = 6;
-            else { std::fprintf(stderr, "--kv must be fp16, int8, fp8, k8v4, q4_0, seal4 or seal2\n"); return false; }
+            else if (v == "seal4") o.kv_format = 5; else if (v == "seal2") o.kv_format = 6; else if (v == "nvfp4") o.kv_format = 7;
+            else { std::fprintf(stderr, "--kv must be fp16, int8, fp8, k8v4, q4_0, seal4, seal2 or nvfp4\n"); return false; }
         }
         else if (a == "--top") o.top = std::atoi(next());
         else if (a == "--capture-dir") { o.capture_dir = next(); o.capture = true; }

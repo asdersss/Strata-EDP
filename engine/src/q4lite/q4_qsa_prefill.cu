@@ -306,17 +306,27 @@ __device__ __forceinline__ Query query_of(const int32_t* steps, int64_t qi) {
     return q;
 }
 
-__device__ void emit_cells(const uint64_t* sel, const Query& q, unsigned* bits, unsigned long long& low, Storage& s,
-                           int32_t* out) {
+// Kept blocks as cells in ascending order.  `bits` has `bit_words` words and is indexed by the partition-local
+// id `global_id - id_base`.  One partition passes id_base 0 and PART/32 words.  A merge passes id_base 0 and a
+// bitmap wide enough for every complete block, up to 262144 blocks at a 1M-token context.  The scan writes
+// global cell ids.  The smallest key gives its first last_cells cells; the tail block closes the row.
+__device__ void emit_cells(const uint64_t* sel, const Query& q, unsigned* bits, int bit_words, int id_base,
+                           unsigned long long& low, Storage& s, int32_t* out) {
     const int tid = threadIdx.x;
-    const int words = (q.n_bid + 31) / 32;
+    int words = (q.n_bid - id_base + 31) / 32;
+    if (words < 1) words = 1;
+    if (words > bit_words) words = bit_words;
     for (int i = tid; i < words; i += PT) bits[i] = 0u;
     if (tid == 0) low = ~0ull;
     __syncthreads();
     for (int i = tid; i < q.K; i += PT) {
-        const int b = key_id(sel[i]);
-        atomicOr(&bits[b >> 5], 1u << (b & 31));
-        atomicMin(&low, (unsigned long long) sel[i]);
+        const uint64_t key = sel[i];
+        if (!key) continue;
+        const int b = key_id(key);
+        const int local = b - id_base;
+        if (b < 0 || b >= q.n_bid || local < 0 || (local >> 5) >= bit_words) continue;
+        atomicOr(&bits[local >> 5], 1u << (local & 31));
+        atomicMin(&low, (unsigned long long) key);
     }
     __syncthreads();
     const int last = key_id((uint64_t) low);
@@ -330,7 +340,7 @@ __device__ void emit_cells(const uint64_t* sel, const Query& q, unsigned* bits, 
         while (m) {
             const int bit = __ffs(m) - 1;
             m &= m - 1;
-            const int b = w * 32 + bit;
+            const int b = id_base + w * 32 + bit;
             int at = run * RB;
             if (b > last) at -= RB - q.last_cells;
             const int nc = b == last ? q.last_cells : RB;
@@ -352,7 +362,7 @@ __global__ void __launch_bounds__(PT) partition_kernel(const float* __restrict__
                                                        int64_t max_blocks, int64_t cap, int parts,
                                                        uint64_t* __restrict__ cand, int32_t* __restrict__ ids) {
     __shared__ Selection m;
-    __shared__ unsigned bits[PART / 32];
+    __shared__ unsigned bits[PART / 32];   // emit bitmap of one partition: local ids 0..PART-1
     const int64_t qi = blockIdx.x / parts;
     const int part = blockIdx.x % parts;
     const Query q = query_of(steps, qi);
@@ -371,21 +381,34 @@ __global__ void __launch_bounds__(PT) partition_kernel(const float* __restrict__
 #pragma unroll
     for (int j = 0; j < PITEMS; ++j) {
         const int i = j * PT + tid;
+        // Keys keep the global block id.  The shared emit below runs only when that id is also the local id.
         keys[j] = i < count ? block_key(__ldg(sc + i), first + i) : 0ull;
     }
-    if (q.n_bid <= PART) {
-        select_topk_fast(keys, count, q.K, m.s, [&](int r, uint64_t k) { m.sel[r] = k; });
+    for (int r = tid; r < KMAX; r += PT) m.sel[r] = 0ull;
+    __syncthreads();
+    // A query longer than one partition is merged later.  Its block ids run past PART, and those ids do not
+    // fit in `bits`.
+    if (q.n_bid <= PART && part == 0) {
+        select_topk_fast(keys, count, q.K, m.s, [&](int r, uint64_t k) {
+            if ((unsigned) r < (unsigned) KMAX) m.sel[r] = k;
+        });
         __syncthreads();
-        emit_cells(m.sel, q, bits, m.low, m.s, out);
-    } else {
+        emit_cells(m.sel, q, bits, PART / 32, 0, m.low, m.s, out);
+    } else if (q.n_bid > PART) {
         uint64_t* dst = cand + ((int64_t) qi * parts + part) * KMAX;
-        select_topk_fast(keys, count, q.K, m.s, [&](int r, uint64_t k) { dst[r] = k; });
+        for (int r = tid; r < KMAX; r += PT) dst[r] = 0ull;
+        __threadfence_block();
+        __syncthreads();
+        select_topk_fast(keys, count, q.K, m.s, [&](int r, uint64_t k) {
+            if ((unsigned) r < (unsigned) KMAX) dst[r] = k;
+        });
     }
 }
 
 template <int Items, bool Last>
 __global__ void __launch_bounds__(PT) merge_kernel(const int32_t* __restrict__ steps, int64_t cap, int parts, int stride,
-                                                   int groups, uint64_t* __restrict__ cand, int32_t* __restrict__ ids) {
+                                                   int groups, uint64_t* __restrict__ cand, unsigned* __restrict__ emit_bits,
+                                                   int bit_words, int32_t* __restrict__ ids) {
     __shared__ Selection m;
     const int64_t qi = blockIdx.x / groups;
     const int group = blockIdx.x % groups;
@@ -407,11 +430,19 @@ __global__ void __launch_bounds__(PT) merge_kernel(const int32_t* __restrict__ s
         keys[j] = i < count ? src[(int64_t) p * stride * KMAX + r] : 0ull;
     }
     if (Last) {
-        select_topk(keys, count, q.K, m.s, [&](int r, uint64_t k) { m.sel[r] = k; });
+        for (int r = tid; r < KMAX; r += PT) m.sel[r] = 0ull;
         __syncthreads();
-        emit_cells(m.sel, q, reinterpret_cast<unsigned*>(cand + (int64_t) qi * parts * KMAX), m.low, m.s, ids + qi * cap);
+        select_topk(keys, count, q.K, m.s, [&](int r, uint64_t k) {
+            if ((unsigned) r < (unsigned) KMAX) m.sel[r] = k;
+        });
+        __syncthreads();
+        // Global ids, including ids >= PART.  The bitmap covers the query's complete blocks, not one partition.
+        unsigned* bits = emit_bits + (int64_t) qi * bit_words;
+        emit_cells(m.sel, q, bits, bit_words, 0, m.low, m.s, ids + qi * cap);
     } else {
-        select_topk(keys, count, q.K, m.s, [&](int r, uint64_t k) { src[r] = k; });
+        select_topk(keys, count, q.K, m.s, [&](int r, uint64_t k) {
+            if ((unsigned) r < (unsigned) KMAX) src[r] = k;
+        });
     }
 }
 constexpr int kItemsFew = (7 * KMAX + PT - 1) / PT;
@@ -657,8 +688,13 @@ bool q4_qsa_topk_part(const float* scores, const int32_t* steps, int64_t nq, int
         cudaGetLastError();
         return false;
     }
-    const uint64_t per_q = parts > 1 ? (uint64_t) parts * KMAX * sizeof(uint64_t) : 0;
+    const uint64_t cand_per_q = parts > 1 ? (uint64_t) parts * KMAX * sizeof(uint64_t) : 0;
+    // reach is the last query's n_bid + 1, so this bitmap covers every complete block the launch can select.
+    const int bit_words = parts > 1 ? qsa_topk_bit_words(reach) : 0;
+    const uint64_t bit_per_q = parts > 1 ? ((uint64_t) bit_words * sizeof(unsigned) + 7u) & ~7ull : 0;
+    const uint64_t per_q = cand_per_q + bit_per_q;
     uint64_t* cand = nullptr;
+    unsigned* emit_bits = nullptr;
     int64_t sub = nq;
     if (per_q) {
         std::lock_guard<std::mutex> lock(g_mu);
@@ -683,18 +719,21 @@ bool q4_qsa_topk_part(const float* scores, const int32_t* steps, int64_t nq, int
         const int32_t* st0 = steps + q0 * K::kStepCount;
         const float* sc0 = scores + q0 * max_blocks;
         int32_t* ids0 = ids + q0 * cap;
+        if (parts > 1) emit_bits = reinterpret_cast<unsigned*>(cand + (uint64_t) n * (uint64_t) parts * (uint64_t) KMAX);
         partition_kernel<<<(unsigned) (n * parts), PT, 0, stream>>>(sc0, st0, max_blocks, cap, (int) parts, cand, ids0);
         if (parts == 1) continue;
         int64_t stride = 1;
         for (; parts > stride * FAN; stride *= FAN) {
             const int64_t groups = (parts + stride * FAN - 1) / (stride * FAN);
-            merge_kernel<kItemsFan, false><<<(unsigned) (n * groups), PT, 0, stream>>>(st0, cap, (int) parts, (int) stride,
-                                                                                     (int) groups, cand, nullptr);
+            merge_kernel<kItemsFan, false><<<(unsigned) (n * groups), PT, 0, stream>>>(
+                st0, cap, (int) parts, (int) stride, (int) groups, cand, nullptr, 0, nullptr);
         }
         if ((parts + stride - 1) / stride <= 7)
-            merge_kernel<kItemsFew, true><<<(unsigned) n, PT, 0, stream>>>(st0, cap, (int) parts, (int) stride, 1, cand, ids0);
+            merge_kernel<kItemsFew, true><<<(unsigned) n, PT, 0, stream>>>(st0, cap, (int) parts, (int) stride, 1, cand,
+                                                                          emit_bits, bit_words, ids0);
         else
-            merge_kernel<kItemsFan, true><<<(unsigned) n, PT, 0, stream>>>(st0, cap, (int) parts, (int) stride, 1, cand, ids0);
+            merge_kernel<kItemsFan, true><<<(unsigned) n, PT, 0, stream>>>(st0, cap, (int) parts, (int) stride, 1, cand,
+                                                                          emit_bits, bit_words, ids0);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

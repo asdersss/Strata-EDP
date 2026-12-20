@@ -69,10 +69,31 @@ inline int64_t qsa_topk_part_count(int64_t reach) {
     return (reach + kQsaTopkPartBlocks - 1) / kQsaTopkPartBlocks;
 }
 
+/// Words in an emit bitmap of `n_bid` complete blocks.  One partition needs PART/32 words; a longer query needs
+/// one bit per complete block, up to 262144 blocks at a 1M-token context.
+inline int qsa_topk_bit_words(int64_t n_bid) {
+    if (n_bid < 1) return 1;
+    return (int) ((n_bid + 31) / 32);
+}
+
+/// Block `global_id` inside partition `part`, as an index in 0..PART-1.  The partition emit bitmap is indexed
+/// with this local id.  A global id >= PART is outside that bitmap.
+inline int qsa_topk_part_local(int global_id, int part) {
+    return global_id - part * kQsaTopkPartBlocks;
+}
+
 inline uint64_t qsa_topk_part_scratch_bytes(int64_t nq, int64_t reach) {
     const int64_t parts = qsa_topk_part_count(reach);
     if (nq < 1 || parts <= 1) return 0;
     return (uint64_t) nq * (uint64_t) parts * (uint64_t) kQsaTopkKMax * sizeof(uint64_t);
+}
+
+/// Per-query emit bitmap for the merge path, 8-byte aligned.  Zero when one partition covers `reach`.
+inline uint64_t qsa_topk_emit_bitmap_bytes(int64_t nq, int64_t reach) {
+    if (nq < 1 || qsa_topk_part_count(reach) <= 1) return 0;
+    const uint64_t words = (uint64_t) qsa_topk_bit_words(reach);
+    const uint64_t bytes = words * sizeof(uint32_t);
+    return (uint64_t) nq * ((bytes + 7u) & ~7ull);
 }
 
 }  // namespace strata::q4lite

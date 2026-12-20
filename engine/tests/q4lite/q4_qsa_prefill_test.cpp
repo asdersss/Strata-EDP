@@ -126,6 +126,72 @@ static void emit_part(const std::vector<uint64_t>& sel, const Query& q, int ixb,
     for (int c = 0; c < q.tail_cells; ++c) ids[(size_t) head + c] = q.n_bid * ixb + c;
 }
 
+// CUDA emit_cells: set one bitmap bit per kept block, then write that block's cells in ascending order.
+// `id_base` turns a global block id into the bitmap index.  Returns false if an index falls outside `bit_words`.
+static bool emit_bitmap(const std::vector<uint64_t>& sel, const Query& q, int ixb, int id_base, int bit_words,
+                        std::vector<int32_t>& ids) {
+    ids.assign((size_t) q.width, -1);
+    if (q.n_kv <= q.width) {
+        for (int j = 0; j < q.n_kv; ++j) ids[(size_t) j] = j;
+        return true;
+    }
+    std::vector<unsigned> bits((size_t) bit_words, 0u);
+    uint64_t low = ~0ull;
+    for (uint64_t key : sel) {
+        if (!key) continue;
+        const int b = key_id(key);
+        const int local = b - id_base;
+        if (b < 0 || b >= q.n_bid || local < 0 || (local >> 5) >= bit_words) return false;
+        bits[(size_t) (local >> 5)] |= 1u << (local & 31);
+        if (key < low) low = key;
+    }
+    const int last = key_id(low);
+    int run = 0;
+    for (int w = 0; w < bit_words; ++w) {
+        unsigned m = bits[(size_t) w];
+        while (m) {
+            int bit = 0;
+            while (((m >> bit) & 1u) == 0u) ++bit;
+            m &= m - 1;
+            const int b = id_base + w * 32 + bit;
+            int at = run * ixb;
+            if (b > last) at -= ixb - q.last_cells;
+            const int nc = b == last ? q.last_cells : ixb;
+            for (int c = 0; c < nc; ++c) ids[(size_t) (at + c)] = b * ixb + c;
+            ++run;
+        }
+    }
+    const int head = q.width - q.tail_cells;
+    for (int c = 0; c < q.tail_cells; ++c) ids[(size_t) head + c] = q.n_bid * ixb + c;
+    return true;
+}
+
+// Partition-local indexing for every complete block, including blocks past PART.
+static void check_partition_local(int n_bid, const char* tag) {
+    const int parts = (int) qsa_topk_part_count(n_bid);
+    const int shared_words = kQsaTopkPartBlocks / 32;
+    bool local_ok = true, shared_ok = true;
+    for (int b = 0; b < n_bid; ++b) {
+        const int part = b / kQsaTopkPartBlocks;
+        const int local = qsa_topk_part_local(b, part);
+        local_ok = local_ok && part < parts && local >= 0 && local < kQsaTopkPartBlocks;
+        local_ok = local_ok && (local >> 5) < shared_words;
+        if (b >= kQsaTopkPartBlocks) shared_ok = shared_ok && (b >> 5) >= shared_words;
+    }
+    char name[96];
+    std::snprintf(name, sizeof name, "%s partition-local ids n_blocks=%d", tag, n_bid);
+    check(local_ok, name);
+    std::snprintf(name, sizeof name, "%s shared bitmap covers n_blocks=%d", tag, n_bid);
+    check(n_bid <= kQsaTopkPartBlocks ? qsa_topk_bit_words(n_bid) <= shared_words : shared_ok, name);
+    if (n_bid > kQsaTopkPartBlocks) {
+        std::snprintf(name, sizeof name, "%s global id %d is outside the partition bitmap", tag, kQsaTopkPartBlocks);
+        check((kQsaTopkPartBlocks >> 5) >= shared_words, name);
+        std::snprintf(name, sizeof name, "%s merge bitmap words n_blocks=%d", tag, n_bid);
+        check(qsa_topk_bit_words(n_bid) > shared_words, name);
+        check(qsa_topk_emit_bitmap_bytes(1, n_bid) >= (uint64_t) qsa_topk_bit_words(n_bid) * 4u, name);
+    }
+}
+
 // Same partition / merge structure as q4_qsa_topk_part: 4096-block lists of K keys, fan-in 16.
 static void topk_part(const float* scores, const Query& q, std::vector<int32_t>& ids) {
     if (q.n_kv <= q.width) {
@@ -231,13 +297,26 @@ int main() {
     check(qsa_topk_part_count(4096) == 1, "one partition at 16k tokens");
     check(qsa_topk_part_count(4097) == 2, "two partitions past 4096 blocks");
     check(qsa_topk_part_count(32000) == 8, "128k -> 8 partitions");
+    check(qsa_topk_part_count(262144) == 64, "1M context -> 64 partitions");
     check(qsa_topk_part_scratch_bytes(256, 4096) == 0, "no scratch for one partition");
     check(qsa_topk_part_scratch_bytes(256, 32000) == 256ull * 8 * 513 * 8, "128k scratch bytes");
+    check(qsa_topk_bit_words(4096) == 128, "one partition bitmap is 128 words");
+    check(qsa_topk_bit_words(4097) == 129, "4097 blocks need 129 bitmap words");
+    check(qsa_topk_bit_words(262144) == 8192, "1M context bitmap is 8192 words");
+    check(qsa_topk_part_local(4096, 1) == 0, "block 4096 is local id 0 of partition 1");
+    check(qsa_topk_part_local(5000, 1) == 904, "block 5000 is local id 904 of partition 1");
+    check(qsa_topk_emit_bitmap_bytes(1, 4096) == 0, "no merge bitmap for one partition");
+    check_partition_local(4096, "16k");
+    check_partition_local(4097, "boundary");
+    check_partition_local(5000, "5k");
+    check_partition_local(32000, "128k");
+    check_partition_local(262144, "1M");
 
     // --- partitioned ids match the cell-weighted reference, including ties, tail, identity, 32k-1M depths
     const int cases[][2] = {{16, 100},     {2048, 1},    {2052, 2},    {4096, 3},    {4097, 4},
-                            {8192, 5},     {16384, 6},   {32768, 7},   {65536, 8},   {128000, 9},
-                            {128001, 10},  {262144, 11}, {1000000, 12}};
+                            {8192, 5},     {16384, 6},   {16385, 13},  {16388, 14},  {16896, 15},
+                            {20000, 16},   {32768, 7},   {65536, 8},   {128000, 9},  {128001, 10},
+                            {262144, 11},  {1000000, 12}, {1048576, 17}};
     for (const auto& c : cases) {
         const int n_kv = c[0];
         const Query q = query_of(n_kv, 2048, 4);
@@ -271,6 +350,68 @@ int main() {
             for (int t = 0; t < q.tail_cells; ++t) tail = tail && part[(size_t) head + t] == q.n_bid * 4 + t;
             std::snprintf(name, sizeof name, "topk tail cells n_kv=%d", n_kv);
             check(tail, name);
+        }
+    }
+
+    // --- n_blocks > PART: partition-local bitmap indices, merge bitmap covers every block, ids match the reference
+    const int block_cases[] = {4096, 4097, 4224, 5000, 32000, 262144};
+    for (int n_bid : block_cases) {
+        const int n_kv = n_bid * 4;
+        const Query q = query_of(n_kv, 2048, 4);
+        check(q.n_bid == n_bid, "n_blocks case uses complete blocks only");
+        std::vector<float> sc;
+        fill_scores(sc, q.n_bid, n_kv, (unsigned) n_bid * 13u + 5u);
+        // Force at least one selected block past the first partition when the query is longer than PART.
+        if (n_bid > kQsaTopkPartBlocks) {
+            for (int b = kQsaTopkPartBlocks; b < n_bid && b < kQsaTopkPartBlocks + 8; ++b) sc[(size_t) b] = 1000.f;
+        }
+        std::vector<int32_t> ref, part;
+        topk_ref(sc.data(), q, 4, ref);
+        topk_part(sc.data(), q, part);
+        char name[96];
+        std::snprintf(name, sizeof name, "topk ids n_blocks=%d", n_bid);
+        check(ids_eq(ref, part), name);
+
+        const int parts = (int) qsa_topk_part_count(q.n_bid);
+        std::vector<uint64_t> merged;
+        bool local_ok = true;
+        for (int p = 0; p < parts; ++p) {
+            const int first = p * kQsaTopkPartBlocks;
+            if (first >= q.n_bid) continue;
+            const int count = std::min(kQsaTopkPartBlocks, q.n_bid - first);
+            std::vector<uint64_t> keys;
+            for (int i = 0; i < count; ++i) {
+                const int global_id = first + i;
+                const int local = qsa_topk_part_local(global_id, p);
+                local_ok = local_ok && local == i && local >= 0 && local < kQsaTopkPartBlocks;
+                keys.push_back(block_key(sc[(size_t) global_id], global_id));
+            }
+            keep_best(keys, q.K);
+            if (q.n_bid <= kQsaTopkPartBlocks) {
+                std::vector<int32_t> emitted;
+                const bool fit = emit_bitmap(keys, q, 4, 0, kQsaTopkPartBlocks / 32, emitted);
+                std::snprintf(name, sizeof name, "partition emit fits shared bitmap n_blocks=%d", n_bid);
+                check(fit && ids_eq(ref, emitted), name);
+            } else {
+                merged.insert(merged.end(), keys.begin(), keys.end());
+            }
+        }
+        std::snprintf(name, sizeof name, "partition-local index n_blocks=%d", n_bid);
+        check(local_ok, name);
+        if (q.n_bid > kQsaTopkPartBlocks) {
+            keep_best(merged, q.K);
+            bool past = false;
+            for (uint64_t key : merged) past = past || key_id(key) >= kQsaTopkPartBlocks;
+            std::snprintf(name, sizeof name, "selection keeps a block past PART n_blocks=%d", n_bid);
+            check(past, name);
+            std::vector<int32_t> shared_try, merged_ids;
+            const bool shared_fit = emit_bitmap(merged, q, 4, 0, kQsaTopkPartBlocks / 32, shared_try);
+            std::snprintf(name, sizeof name, "shared partition bitmap rejects n_blocks=%d", n_bid);
+            check(!shared_fit, name);
+            const int words = qsa_topk_bit_words(q.n_bid);
+            const bool merge_fit = emit_bitmap(merged, q, 4, 0, words, merged_ids);
+            std::snprintf(name, sizeof name, "merge bitmap emit n_blocks=%d", n_bid);
+            check(merge_fit && ids_eq(ref, merged_ids), name);
         }
     }
 

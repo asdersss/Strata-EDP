@@ -254,6 +254,11 @@ add_executable(q4_edp_format_test ${engine_root}/tests/q4lite/q4_edp_format_test
 target_include_directories(q4_edp_format_test PRIVATE ${engine_root}/include)
 add_test(NAME q4_edp_format_test COMMAND q4_edp_format_test)
 
+# Prefix-cache checkpoint selection and longest-prefix match. Header only, no GPU.
+add_executable(q4_prefix_cache_test ${engine_root}/tests/q4lite/q4_prefix_cache_test.cpp)
+target_include_directories(q4_prefix_cache_test PRIVATE ${engine_root}/include)
+add_test(NAME q4_prefix_cache_test COMMAND q4_prefix_cache_test)
+
 # Joint EDP prefill schedule: header only, no GPU. One prompt's tokens stay in order and apart from the others.
 add_executable(q4_edp_prefill_batch_test ${engine_root}/tests/q4lite/q4_edp_prefill_batch_test.cpp)
 target_include_directories(q4_edp_prefill_batch_test PRIVATE ${engine_root}/include)

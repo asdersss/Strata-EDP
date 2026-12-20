@@ -19,6 +19,7 @@ This page does not turn that option on, and it does not change it.
 | Hand-off | The prompt state moves over TCP on `127.0.0.1`. The bytes are the GDN state, the attention K/V for the tokens already read, the indexer state, and the PLE history. With `--mtp` or `--dflash2` the same blob also carries that drafter. See the layout note below |
 | Drafter | `--mtp <file>` or `--dflash2 <pack>` on every worker, the same file and the same `--spec` as the single engine. If both flags are set, DFlash2 is the one that runs. Temperature 0 still has to match one engine |
 | Router | `strata edp serve` speaks HTTP on localhost. The body is token ids. Repeat `--prefill-cmd` once per prefill worker and `--decode-cmd` once per decode worker. One of each is still a single pair. A request takes one free prefill worker, then one free decode worker. A prefill command may add `--edp-prefill-batch N` so that worker reads up to N waiting prompts in one forward, including prompts of different lengths. Each prompt still has its own snapshot. `strata edp plan` names the drafter, the counts and that batch, and refuses a pool that does not share one drafter and one `--spec` |
+| Prefix cache | On by default. Each `strata-q4-lite --serve` keeps up to 3 running-state checkpoints. A later prompt that shares a saved prefix restores that checkpoint and reads only the tail. `--no-prefix-cache` turns the checkpoints off. `GEN ... resume=0 ...` forces one cold prefill. An EDP prefill worker keeps its resident KV after the hand-off. The router prefers an idle prefill worker that already holds the longest matching prefix. The snapshot bytes do not change |
 
 Not wired, and left as they are:
 
@@ -78,6 +79,18 @@ strata edp plan \
 That is two and two. Five and three is the same pattern with `--gpu` 0 through 4 on the prefill commands and `--gpu` 5 through 7 on the decode commands. Every command in the pool uses the same model, the same `--kv`, and, when you want a drafter, the same `--mtp` or `--dflash2` and the same `--spec`.
 
 A request waits until a prefill worker is free, then that worker reads the prompt and pushes one snapshot on its own localhost port. The prefill worker is then free for another request. The snapshot stays with this request until a decode worker is free. That decode worker pulls it. Any prefill worker can hand off to any decode worker. Two requests do not share a snapshot. When every worker of a role is busy, further requests wait, up to `--queue-timeout`.
+
+When more than one prefill worker is idle, the router sends the prompt to the idle worker whose last prompt shares the longest token prefix. If that worker is busy, or no idle worker shares a prefix, the router uses the usual free-worker order. The prefill worker keeps its KV and its three running-state checkpoints after it pushes, so a later prompt with the same system prefix does not read that prefix again. The snapshot it exports is still the full state at the end of the new prompt. `--no-prefix-cache` on the worker, or `resume=0` on a GEN line, reads the prompt from the start.
+
+## Prefix cache
+
+The positional / running-state split and the three-checkpoint policy follow [jesdga95/basalt](https://github.com/jesdga95/basalt) (MIT). QSA K/V and pooled indexer keys are positional: rewinding to position `p` sets `n_past = p` and writes from `p` onward. GDN recurrent state, GDN conv history, the indexer tail / dead key / block position, PLE history and the last two token ids, and SealKV aux when `--kv` is seal4 or seal2, are running state: a checkpoint copies only that compact set.
+
+On Qwen4-35B-A3B the stock checkpoint is **66,179,120 bytes** (63.11 MiB): 30 GDN layers × (2,097,152 + 98,304) + 10 indexer tails × 2,052 + 294,912 bytes of PLE history + 8 bytes of PLE ids. Three checkpoints are 198,537,360 bytes (189.34 MiB). They sit in VRAM by default. `--prefix-cache-host` keeps them in pinned RAM. A layer-split prefill always uses pinned RAM.
+
+`--prefix-checkpoints N` sets the count (1 to 3, default 3). Slot 0 stays at the first saved boundary. Slots 1 and 2 roll over the later turn and last-chunk boundaries. A match needs the same KV format, layer count, vocabulary, width, and exact token ids. A mismatch, a disabled flag, or `resume=0` falls back to a cold prefill.
+
+`--parallel`, the Loop, paged KV, and bf16 GDN state do not take checkpoints in this version. `--mtp` and `--dflash2` keep a live extension and skip checkpoint rewind, because the drafter is not in the running-state snapshot. Decode workers do not keep a prefix cache: they install the hand-off. `--edp-prefill-batch` uses several slots, so that worker does not keep checkpoints.
 
 `edp.prefill_worker` and `edp.decode_worker` in the JSON are the indexes of the workers that served that request, in the order the commands were given. A one-token answer has no decode index.
 
@@ -306,7 +319,7 @@ Repeat both serves with `--mtp $MTP --spec 2` added to every worker command (`MT
 - Each worker is one request at a time. A request waits when every worker of the role it needs is busy, up to `--queue-timeout` (600 seconds unless you set it). After that the HTTP status is 503.
 - One prefill worker can read a prompt while another request is still being written on a decode worker. Any prefill worker can hand its snapshot to any decode worker. The snapshot is that request's alone.
 - A worker that prints `ERR` stays up and takes a later request. A worker that exits, or that does not answer within the ready timeout, is started again with the same command. If that was the prefill worker, the request fails. If that was the decode worker and another decode worker is up, the same snapshot is given to it. If a whole role is down, the request fails and `/health` says `degraded` until a worker is back.
-- The prefill worker forgets the prompt after the push. The decode worker can continue a prompt that extends what it holds; this router sends a fresh hand-off every call.
+- With the prefix cache on, the prefill worker keeps the prompt after the push. The decode worker can continue a prompt that extends what it holds; this router sends a fresh hand-off every call.
 - The hand-off is copied to host RAM and then over TCP. A long context needs that much free RAM on the machine, twice for a moment (the blob, and the socket buffer).
 - One section cannot be larger than 4 GiB. A Qwen4 context of about a million tokens stays under that for the pools above.
 - Pictures, the Loop file, and `--parallel` are refused when `--edp-role` is set. Paged KV is refused at the hand-off. MTP and DFlash2 are carried only when every worker is started with that drafter. A separate vision role is not part of this step. A prefill can use `--layer-split` (the next section). Decode cannot. The router does not split a worker across cards. When that prefill names a card the decode worker also uses, the router quits the prefill process before it starts decode.
@@ -323,6 +336,8 @@ EDP 在这里就是 prefill / decode 拆开：一个进程读提示，一个进�
 已经接上的是 `strata-q4-lite`（Compact / Balanced / Ultra 这类 `.strata`，以及这个程序原本就要的 PLE GGUF）。两边都加上同一个 `--mtp` 或 `--dflash2`（以及同一个 `--spec`）时，投机解码也走这条交接：MTP 交的是预热好的那一层缓存和已经排出的 draft id，DFlash2 交的是固定长度的上下文环和 tag。只靠 token id 重建不了 MTP，因为 drafter 要的是 prefill 那张卡上的残差。块输入的 tap 不进快照，它们在 prefill 上已经写进环里；decode 用提示的 id 重建后缀索引。两个参数都给时，跑的是 DFlash2。没有 drafter 的快照和以前一样，版本号仍是 1。
 
 没有接上的是：主程序 `strata` 上的 Unsloth GGUF、Mac Metal、SYCL 的 q4 mixer、Loop、图片、`--parallel`、单独的视觉角色。DFlash2 本身只有 CUDA。`--kv seal4` 和 `seal2` 会多交一份固定的 sink / ring 辅助状态。分页 KV 会在交接时拒绝。主引擎里已有的 [split serving](SPLIT_SERVE.md) 是另一条路，这里没有改它，也不把它当成 Qwen4 的 EDP。
+
+前缀缓存默认打开。每个 `--serve` 进程最多留 3 份运行状态检查点。后来的提示如果和已保存的前缀逐个 token 相同，就从那份检查点接着读。`--no-prefix-cache` 关掉检查点。`GEN ... resume=0` 让这一条从头读。Qwen4-35B-A3B 上一份检查点是 66,179,120 字节，三份是 198,537,360 字节。EDP 的 prefill 在交出快照之后留下 KV 和检查点。路由器把新提示交给空闲且前缀最长的 prefill。快照格式不变。
 
 每个进程要装得下整个模型，这是平常的用法。`--kv`、模型文件要一致。decode 的上下文不能短于这条提示。`strata edp serve` 会自己拉起这些引擎命令，不要再手动各启动一次。只给一条 `--prefill-cmd` 和一条 `--decode-cmd` 时，还是原来的一 P 一 D。
 

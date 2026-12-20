@@ -1849,3 +1849,61 @@ class Processes(unittest.TestCase):
                                 by_prompt[tuple(prompts[1])]["choices"][0]["token_ids"][0])
         finally:
             router.close()
+
+
+class PrefixRouting(unittest.TestCase):
+    def test_common_prefix_and_hashes(self):
+        self.assertEqual(rt._common_prefix([1, 2, 3, 4], [1, 2, 9]), 2)
+        self.assertEqual(rt._common_prefix([], [1]), 0)
+        ids = list(range(300))
+        hashes = rt.prefix_hashes(ids)
+        self.assertIn(256, hashes)
+        self.assertNotIn(1024, hashes)
+        self.assertEqual(hashes[256], rt.prefix_hashes(ids[:256] + [99])[256])
+
+    def test_shared_system_prompt_prefers_the_worker_that_holds_it(self):
+        prefills = [Lane("prefill", 0), Lane("prefill", 1)]
+        decodes = [Lane("decode", 0), Lane("decode", 1)]
+        router = _router(prefills, decodes)
+        httpd = _http(router)
+        try:
+            system = list(range(1, 33))
+            first = _post(httpd, system + [100])
+            holder = first["edp"]["prefill_worker"]
+            other = 1 - holder
+            second = _post(httpd, system + [200])
+            self.assertEqual(second["edp"]["prefill_worker"], holder)
+            third = _post(httpd, [9, 9, 9, 9])
+            self.assertIn(third["edp"]["prefill_worker"], (holder, other))
+        finally:
+            httpd.shutdown()
+            router.close()
+
+    def test_multi_turn_affinity_and_fallback_when_the_holder_is_busy(self):
+        hold = threading.Event()
+        entered = threading.Event()
+        prefills = [Lane("prefill", 0), Lane("prefill", 1)]
+        decodes = [Lane("decode", 0), Lane("decode", 1)]
+        router = _router(prefills, decodes)
+        httpd = _http(router)
+        try:
+            turn1 = [1, 2, 3, 4, 5]
+            warm = _post(httpd, turn1)
+            holder = warm["edp"]["prefill_worker"]
+            turn2 = turn1 + [6, 7]
+            follow = _post(httpd, turn2)
+            self.assertEqual(follow["edp"]["prefill_worker"], holder)
+            # Occupy the holder, then a matching prompt must fall back to the idle worker.
+            prefills[holder].hold = hold
+            prefills[holder].entered = entered
+            busy = threading.Thread(target=lambda: _post(httpd, turn2 + [8], timeout=8))
+            busy.start()
+            self.assertTrue(entered.wait(5), "the holder did not take the busy request")
+            fallback = _post(httpd, turn2 + [9], timeout=8)
+            self.assertEqual(fallback["edp"]["prefill_worker"], 1 - holder)
+            hold.set()
+            busy.join(8)
+        finally:
+            hold.set()
+            httpd.shutdown()
+            router.close()

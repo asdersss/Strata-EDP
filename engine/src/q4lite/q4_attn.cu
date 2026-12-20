@@ -626,6 +626,21 @@ void attn_state_reset(const AttnShape& s, const AttnState& st, cudaStream_t stre
     // the KV pools need no clearing: cells are read only after they are written
 }
 
+void attn_prefix_realign(const AttnShape& s, AttnState& st, int pos, cudaStream_t stream) {
+    if (!st.ix_pooled || !st.ix_dead || pos < 0) return;
+    const int group = s.ixb > 0 ? s.ixb : 1;
+    const int row = pos / group;
+    const int cap = st.max_ctx / group + 1;
+    if (row >= 0 && row < cap)
+        cudaMemcpyAsync(st.ix_pooled + static_cast<size_t>(row) * static_cast<size_t>(s.ixd), st.ix_dead,
+                        static_cast<size_t>(s.ixd) * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+    if (st.ix_i8 && st.ix_env && pos > 0)
+        halo_qsa::halo_ix_update_range(st.ix_pooled, 0, pos, static_cast<halo_qsa::HaloIxBlockI8*>(st.ix_i8),
+                                       static_cast<halo_qsa::HaloIxSuperEnvI8*>(st.ix_env), stream);
+    if (st.ward.centroids && K::qsa_ward_lsa_enabled())
+        K::qsa_ward_cluster_range(st.ix_pooled, pos / group, st.ward, stream);
+}
+
 size_t attn_scratch_bytes(const AttnShape& s, int max_n, int max_ctx) {
     const K::QsaShapes q = qshapes(s);
     const int cap = (int) K::qsa_selection_width(K::kTopkMaxCells, q);

@@ -9,6 +9,7 @@
 #include "q4_model.hpp"
 #include "strata/q4lite/q4_edp_format.hpp"
 #include "strata/q4lite/q4_ple.hpp"
+#include "strata/q4lite/q4_prefix_cache.hpp"
 
 #include <cuda_runtime.h>
 
@@ -69,6 +70,14 @@ public:
 
     void set_graphs(bool on);            // Q4-ELASTIC: off while the SSD tier is attached (it synchronises the stream at every MoE layer: nothing may be captured)
     void reset();                        // empty context: position 0, zero recurrent state / histories / caches
+    // Prefix cache (Phase 0): compact running-state checkpoints. Positional KV stays in place; restore rewinds n_past.
+    bool prefix_cache_supported(std::string& why) const;
+    size_t prefix_running_bytes() const;
+    bool prefix_cache_alloc(int n_slots, bool host, std::string& err);
+    void prefix_cache_free();
+    bool prefix_save(int slot, std::string& err);
+    bool prefix_restore(int slot, int pos, std::string& err);
+    int prefix_slots() const;
     // ---- pictures (--vision).  enable_mm() allocates the device M-RoPE table [max_ctx][3] (identity: text) and registers it for the rope kernels; it must be called before the first forward (the decode
     // graphs capture the table's address).  set_mm_positions() uploads the (t, h, w) of cells 0..cells-1 (host int32 [cells][3]); null = the identity again.  set_embd_rows() gives the NEXT forward() call
     // the embedding of some of its N rows: rows[i] (float [D], the model's true domain, no FWHT) replaces the token embedding of row i when not null; consumed by that call.  Rows are read during the call.

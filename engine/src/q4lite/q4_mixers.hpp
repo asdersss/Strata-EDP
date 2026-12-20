@@ -102,6 +102,15 @@ public:
         (void)pos; (void)out; (void)gdn_s; (void)gdn_hist; err = "edp: this mixer cannot export state"; return false;
     }
     virtual void edp_set_pos(int pos) { (void)pos; }
+    // Prefix cache: compact running state of the current slot (not positional KV / pooled keys). Default mixers cannot checkpoint.
+    virtual bool prefix_cache_ok(std::string& why) const { why = "prefix cache: this mixer cannot checkpoint"; return false; }
+    virtual size_t prefix_running_bytes() const { return 0; }
+    virtual bool prefix_save_running(void* dst, size_t cap, bool host, cudaStream_t s, std::string& err) {
+        (void)dst; (void)cap; (void)host; (void)s; err = "prefix cache: this mixer cannot save running state"; return false;
+    }
+    virtual bool prefix_restore_running(const void* src, size_t n, int pos, bool host, cudaStream_t s, std::string& err) {
+        (void)src; (void)n; (void)pos; (void)host; (void)s; err = "prefix cache: this mixer cannot restore running state"; return false;
+    }
 };
 
 // Defined by the implementation (q4_mixers_fn.cu): a new instance of the production mixers

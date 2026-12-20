@@ -78,6 +78,29 @@ def _is_down(exc: BaseException) -> bool:
     return isinstance(exc, RouterError) and str(exc) in _DOWN_LINES
 
 
+def _common_prefix(held: list[int], incoming: list[int]) -> int:
+    n = min(len(held), len(incoming))
+    i = 0
+    while i < n and held[i] == incoming[i]:
+        i += 1
+    return i
+
+
+def prefix_hashes(ids: list[int]) -> dict[int, int]:
+    """Rolling hashes of the first 256 / 1024 / 4096 tokens, for logs and tests."""
+    out = {}
+    for mark in (256, 1024, 4096):
+        if len(ids) >= mark:
+            h = 14695981039346656037
+            for tok in ids[:mark]:
+                v = tok & 0xFFFFFFFF
+                for b in range(4):
+                    h ^= (v >> (8 * b)) & 0xFF
+                    h = (h * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+            out[mark] = h
+    return out
+
+
 def _engine_dead(engine) -> bool:
     if engine is None:
         return True
@@ -763,6 +786,7 @@ class Worker:
         self.prefill_batch = prefill_batch_n(self.argv) if role == "prefill" else 1
         self.alive = True
         self.retired = False
+        self.prefix_ids: list[int] = []   # last prompt this prefill worker read; used for prefix-aware routing
 
 
 class WorkerPool:
@@ -798,7 +822,23 @@ class WorkerPool:
                 "restarting": self._restarting,
             }
 
-    def acquire(self) -> Worker:
+    def _pick_idle(self, prefix_ids: list[int] | None) -> Worker:
+        """Prefer the idle prefill worker that shares the longest token prefix. Otherwise FIFO."""
+        if self.role != "prefill" or not prefix_ids:
+            return self._idle.popleft()
+        best = None
+        best_n = 0
+        for worker in self._idle:
+            n = _common_prefix(worker.prefix_ids, prefix_ids)
+            if n > best_n:
+                best_n = n
+                best = worker
+        if best is not None and best_n > 0:
+            self._idle.remove(best)
+            return best
+        return self._idle.popleft()
+
+    def acquire(self, prefix_ids: list[int] | None = None) -> Worker:
         ticket = object()
         deadline = time.monotonic() + self.queue_timeout
         with self._cv:
@@ -809,7 +849,7 @@ class WorkerPool:
                         raise RouterUnavailable("the router is stopping")
                     if self._idle and self._tickets[0] is ticket:
                         self._tickets.popleft()
-                        return self._idle.popleft()
+                        return self._pick_idle(prefix_ids)
                     alive = any(worker.alive for worker in self.workers)
                     remaining = deadline - time.monotonic()
                     if not alive and self._restarting == 0:
@@ -1144,8 +1184,8 @@ class Router:
 
         threading.Thread(target=recover, name=f"edp-{worker.role}-{worker.index}", daemon=True).start()
 
-    def _on(self, pool: WorkerPool, fn):
-        worker = pool.acquire()
+    def _on(self, pool: WorkerPool, fn, prefix_ids: list[int] | None = None):
+        worker = pool.acquire(prefix_ids)
         try:
             return fn(worker)
         except Exception as exc:
@@ -1162,9 +1202,10 @@ class Router:
             def run(worker: Worker) -> dict:
                 raw = _receive_prefill(worker.engine, ids, max_new, sampling, self.timeout, on_token)
                 raw["prefill_worker"] = worker.index
+                worker.prefix_ids = list(ids)
                 return raw
             # Back in the pool before the CRC, so the next prompt can start while this snapshot is checked.
-            raw = self._on(self.prefill_pool, run)
+            raw = self._on(self.prefill_pool, run, ids)
             pre = _finish_prefill(raw["plines"], raw["blob"], ids, max_new, self.eos, self.kv_format)
             pre["prefill_worker"] = raw["prefill_worker"]
             return pre
@@ -1222,7 +1263,8 @@ class Router:
             self._clear_batch_sealer(token)
             if not group:
                 return
-            worker = self.prefill_pool.acquire()
+            hint = group[0].ids if group else None
+            worker = self.prefill_pool.acquire(hint)
             keep = prefill_group_size(len(group), worker.prefill_batch)
             extra = group[keep:]
             group = group[:keep]
@@ -1272,6 +1314,7 @@ class Router:
                     self.timeout, group[0].on_token)
                 group[0].raw = (raw["plines"], raw["blob"])
                 group[0].worker_index = worker.index
+                worker.prefix_ids = list(group[0].ids)
                 return
             results = prefill_batch_phase(
                 worker.engine,
@@ -1283,6 +1326,8 @@ class Router:
                 else:
                     job.raw = pre
                     job.worker_index = worker.index
+            if group:
+                worker.prefix_ids = list(group[-1].ids)
         except Exception as exc:
             err = exc if isinstance(exc, RouterError) else RouterError(str(exc))
             for job in group:

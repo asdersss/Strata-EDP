@@ -427,6 +427,11 @@ struct Q4Engine::Impl {
     struct SlotSt { int pos = 0; int32_t ctx[2] = {0, 0}; float* hist = nullptr; std::vector<cudaGraphExec_t> gexec; std::vector<cudaGraphExec_t> gexec_bp; std::map<int64_t, std::vector<cudaGraphExec_t>> gexec_buckets, gexec_bp_buckets; };
     int nslots = 1, cur = 0;
     std::vector<SlotSt> slots;
+    void* prefix_buf[kPrefixCheckpointsMax] = {};
+    bool prefix_host = false;
+    int prefix_n = 0;
+    size_t prefix_bytes = 0;
+    int prefix_pos[kPrefixCheckpointsMax] = {-1, -1, -1};
     std::vector<cudaGraphExec_t>& gx() { return cur == 0 ? gexec : slots[cur].gexec; }
     std::vector<cudaGraphExec_t>& gx_bp() { return cur == 0 ? gexec_bp : slots[cur].gexec_bp; }
     std::vector<cudaGraphExec_t>& gx_bucket(int64_t b) { return cur == 0 ? gexec_buckets[b] : slots[cur].gexec_buckets[b]; }
@@ -847,6 +852,7 @@ bool Q4Engine::select_slot(int k) {
 
 void Q4Engine::destroy() {
     if (!p_) return;
+    prefix_cache_free();
     Impl& I = *p_;
     if (g_ple_calls > 0 && std::getenv("STRATA_Q4_TIMING")) { std::fprintf(stderr, "q4lite timing: PLE gather (host) %.1f us per single-token forward over %ld calls\n", 1000.0 * g_ple_ms / g_ple_calls, g_ple_calls); g_ple_calls = 0; g_ple_ms = 0; }
     if (I.hop_h) { cudaFreeHost(I.hop_h); I.hop_h = nullptr; }
@@ -1004,6 +1010,7 @@ void Q4Engine::set_graphs(bool on) { if (p_) p_->graphs = on && p_->graphs; }
 
 void Q4Engine::reset() {
     Impl& I = *p_;
+    for (int i = 0; i < kPrefixCheckpointsMax; ++i) I.prefix_pos[i] = -1;
     I.pipe_have = false;
     I.pipe_n = 0;
     I.pipe_ids.clear();
@@ -3527,6 +3534,178 @@ bool Q4Engine::edp_import(const uint8_t* data, size_t n, int& pos_out, int& toke
     I.mix->edp_set_pos(pos_);
     pos_out = pos_;
     token_out = info.first_token;
+    return true;
+}
+
+namespace {
+size_t prefix_ple_bytes(const GpuModel* m, const float* hist) {
+    if (!m || !hist) return 0;
+    return sizeof(float) * static_cast<size_t>(m->cfg.hcD()) * static_cast<size_t>(m->cfg.ple_conv_k - 1) * static_cast<size_t>(m->cfg.ngram);
+}
+}  // namespace
+
+bool Q4Engine::prefix_cache_supported(std::string& why) const {
+    if (!p_ || !m_ || !p_->mix) { why = "prefix cache: engine is not initialised"; return false; }
+    if (p_->nslots != 1) { why = "prefix cache: --parallel is not checkpointed"; return false; }
+    if (opt.loop_passes >= 2) { why = "prefix cache: the Loop is not checkpointed"; return false; }
+    if (!p_->mix->prefix_cache_ok(why)) return false;
+    if (p_->prev && !p_->prev->prefix_cache_supported(why)) return false;
+    return true;
+}
+
+size_t Q4Engine::prefix_running_bytes() const {
+    if (!p_ || !m_ || !p_->mix) return 0;
+    size_t n = p_->mix->prefix_running_bytes();
+    if (p_->prev) n += p_->prev->p_ && p_->prev->p_->mix ? p_->prev->p_->mix->prefix_running_bytes() : 0;
+    const float* hist = p_->ple_hist;
+    const GpuModel* mm = m_;
+    if (p_->prev && p_->prev->p_ && p_->prev->p_->has_ple && p_->prev->p_->ple_hist) {
+        hist = p_->prev->p_->ple_hist;
+        mm = p_->prev->m_;
+    }
+    n += prefix_ple_bytes(mm, hist);
+    n += 2 * sizeof(int32_t);
+    return n;
+}
+
+void Q4Engine::prefix_cache_free() {
+    if (!p_) return;
+    Impl& I = *p_;
+    for (int i = 0; i < kPrefixCheckpointsMax; ++i) {
+        if (!I.prefix_buf[i]) continue;
+        if (I.prefix_host) cudaFreeHost(I.prefix_buf[i]);
+        else cudaFree(I.prefix_buf[i]);
+        I.prefix_buf[i] = nullptr;
+        I.prefix_pos[i] = -1;
+    }
+    I.prefix_n = 0;
+    I.prefix_bytes = 0;
+}
+
+bool Q4Engine::prefix_cache_alloc(int n_slots, bool host, std::string& err) {
+    prefix_cache_free();
+    std::string why;
+    if (!prefix_cache_supported(why)) { err = why; return false; }
+    if (n_slots < 1 || n_slots > kPrefixCheckpointsMax) { err = "prefix cache: checkpoint count must be 1..3"; return false; }
+    Impl& I = *p_;
+    I.prefix_bytes = prefix_running_bytes();
+    if (I.prefix_bytes == 0) { err = "prefix cache: running state is empty"; return false; }
+    if (I.prev) host = true;   // two cards: one pinned host image, no peer copy of the running state
+    I.prefix_host = host;
+    I.prefix_n = n_slots;
+    if (!cu_ok(cudaSetDevice(opt.device), "prefix cache device", err)) return false;
+    for (int i = 0; i < n_slots; ++i) {
+        cudaError_t e = host ? cudaMallocHost(&I.prefix_buf[i], I.prefix_bytes) : cudaMalloc(&I.prefix_buf[i], I.prefix_bytes);
+        if (e != cudaSuccess) {
+            prefix_cache_free();
+            err = std::string("prefix cache alloc: ") + cudaGetErrorString(e);
+            return false;
+        }
+        I.prefix_pos[i] = -1;
+    }
+    return true;
+}
+
+int Q4Engine::prefix_slots() const { return p_ ? p_->prefix_n : 0; }
+
+bool Q4Engine::prefix_save(int slot, std::string& err) {
+    if (!p_ || !m_ || !p_->mix) { err = "prefix cache: engine is not initialised"; return false; }
+    Impl& I = *p_;
+    if (slot < 0 || slot >= I.prefix_n || !I.prefix_buf[slot]) { err = "prefix cache: checkpoint slot is not allocated"; return false; }
+    if (pos_ < 1) { err = "prefix cache: nothing to save"; return false; }
+    if (!cu_ok(cudaStreamSynchronize(I.s), "prefix cache save sync", err)) return false;
+    uint8_t* out = static_cast<uint8_t*>(I.prefix_buf[slot]);
+    size_t off = 0;
+    auto save_mix = [&](Q4Engine& eng) -> bool {
+        if (!eng.p_ || !eng.p_->mix) { err = "prefix cache: mixer is missing"; return false; }
+        if (!cu_ok(cudaSetDevice(eng.opt.device), "prefix cache device", err)) return false;
+        const size_t n = eng.p_->mix->prefix_running_bytes();
+        if (!eng.p_->mix->prefix_save_running(out + off, I.prefix_bytes - off, I.prefix_host, eng.p_->s, err)) return false;
+        if (!cu_ok(cudaStreamSynchronize(eng.p_->s), "prefix cache save mixer", err)) return false;
+        off += n;
+        return true;
+    };
+    if (I.prev && !save_mix(*I.prev)) return false;
+    if (!save_mix(*this)) return false;
+    Q4Engine* ple_eng = this;
+    if (I.prev && I.prev->p_ && I.prev->p_->has_ple) ple_eng = I.prev;
+    Impl& P = *ple_eng->p_;
+    const size_t ple_n = prefix_ple_bytes(ple_eng->m_, P.ple_hist);
+    if (ple_n) {
+        if (!cu_ok(cudaSetDevice(ple_eng->opt.device), "prefix cache device", err)) return false;
+        const cudaMemcpyKind kind = I.prefix_host ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice;
+        if (!cu_ok(cudaMemcpyAsync(out + off, P.ple_hist, ple_n, kind, P.s), "prefix cache save PLE", err)) return false;
+        if (!cu_ok(cudaStreamSynchronize(P.s), "prefix cache save PLE sync", err)) return false;
+        off += ple_n;
+    }
+    int32_t ctx[2] = {P.ple_ctx[0], P.ple_ctx[1]};
+    if (I.prefix_host) std::memcpy(out + off, ctx, sizeof ctx);
+    else {
+        if (!cu_ok(cudaSetDevice(opt.device), "prefix cache device", err)) return false;
+        if (!cu_ok(cudaMemcpy(static_cast<uint8_t*>(I.prefix_buf[slot]) + off, ctx, sizeof ctx, cudaMemcpyHostToDevice), "prefix cache save PLE ids", err))
+            return false;
+    }
+    off += sizeof ctx;
+    if (off != I.prefix_bytes) { err = "prefix cache: save size drifted"; return false; }
+    I.prefix_pos[slot] = pos_;
+    if (I.prev) I.prev->p_->prefix_pos[slot] = I.prev->pos_;
+    if (!cu_ok(cudaSetDevice(opt.device), "prefix cache device", err)) return false;
+    return true;
+}
+
+bool Q4Engine::prefix_restore(int slot, int pos, std::string& err) {
+    if (!p_ || !m_ || !p_->mix) { err = "prefix cache: engine is not initialised"; return false; }
+    Impl& I = *p_;
+    if (slot < 0 || slot >= I.prefix_n || !I.prefix_buf[slot] || I.prefix_pos[slot] != pos) {
+        err = "prefix cache: checkpoint is missing or at another position";
+        return false;
+    }
+    if (pos < 1 || pos > opt.max_ctx) { err = "prefix cache: restore position is outside the context"; return false; }
+    if (opt.kv_elastic && !I.mix->ensure_ctx(pos, err)) return false;
+    const uint8_t* in = static_cast<const uint8_t*>(I.prefix_buf[slot]);
+    size_t off = 0;
+    auto restore_mix = [&](Q4Engine& eng) -> bool {
+        if (!eng.p_ || !eng.p_->mix) { err = "prefix cache: mixer is missing"; return false; }
+        if (!cu_ok(cudaSetDevice(eng.opt.device), "prefix cache device", err)) return false;
+        const size_t n = eng.p_->mix->prefix_running_bytes();
+        if (!eng.p_->mix->prefix_restore_running(in + off, n, pos, I.prefix_host, eng.p_->s, err)) return false;
+        if (!cu_ok(cudaStreamSynchronize(eng.p_->s), "prefix cache restore mixer", err)) return false;
+        eng.pos_ = pos;
+        eng.p_->gdn_pos_dirty = true;
+        eng.p_->hint.clear();
+        eng.p_->pre_valid = false;
+        eng.p_->spec_open = false;
+        off += n;
+        return true;
+    };
+    if (I.prev && !restore_mix(*I.prev)) return false;
+    if (!restore_mix(*this)) return false;
+    Q4Engine* ple_eng = this;
+    if (I.prev && I.prev->p_ && I.prev->p_->has_ple) ple_eng = I.prev;
+    Impl& P = *ple_eng->p_;
+    const size_t ple_n = prefix_ple_bytes(ple_eng->m_, P.ple_hist);
+    if (ple_n) {
+        if (!cu_ok(cudaSetDevice(ple_eng->opt.device), "prefix cache device", err)) return false;
+        const cudaMemcpyKind kind = I.prefix_host ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
+        if (!cu_ok(cudaMemcpyAsync(P.ple_hist, in + off, ple_n, kind, P.s), "prefix cache restore PLE", err)) return false;
+        if (!cu_ok(cudaStreamSynchronize(P.s), "prefix cache restore PLE sync", err)) return false;
+        off += ple_n;
+    }
+    int32_t ctx[2] = {0, 0};
+    if (I.prefix_host) std::memcpy(ctx, in + off, sizeof ctx);
+    else {
+        if (!cu_ok(cudaSetDevice(opt.device), "prefix cache device", err)) return false;
+        if (!cu_ok(cudaMemcpy(ctx, in + off, sizeof ctx, cudaMemcpyDeviceToHost), "prefix cache restore PLE ids", err)) return false;
+    }
+    P.ple_ctx[0] = ctx[0];
+    P.ple_ctx[1] = ctx[1];
+    if (ple_eng != this) {
+        I.ple_ctx[0] = ctx[0];
+        I.ple_ctx[1] = ctx[1];
+    }
+    I.ids_hist.clear();
+    pos_ = pos;
+    if (!cu_ok(cudaSetDevice(opt.device), "prefix cache device", err)) return false;
     return true;
 }
 

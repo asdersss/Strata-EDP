@@ -103,6 +103,9 @@ struct Opts {
     bool serve = false;
     int edp_role = 0;            // --edp-role off|prefill|decode (0 / 1 / 2). Off leaves the single-engine path unchanged.
     int edp_prefill_batch = 1;   // --edp-prefill-batch N: one prefill worker reads up to N prompts together. 1 (the default) is one prompt at a time.
+    bool prefix_cache = true;    // --prefix-cache / --no-prefix-cache: 3 running-state checkpoints (default on)
+    int prefix_checkpoints = 3;  // --prefix-checkpoints N: 1..3
+    bool prefix_cache_host = false;   // --prefix-cache-host: checkpoints in pinned RAM
     std::string eos_csv, bench_win;
     int reps = 20;
     std::vector<std::string> ignored;   // "--flag [value]" words that were accepted and ignored
@@ -182,6 +185,10 @@ bool parse_args(int argc, char** argv, Opts& o) {
             else { std::fprintf(stderr, "--edp-role must be off, prefill or decode\n"); return false; }
         }
         else if (a == "--edp-prefill-batch") o.edp_prefill_batch = std::atoi(next());   // prompts one prefill worker reads together. 1 = today's one prompt.
+        else if (a == "--prefix-cache") o.prefix_cache = true;
+        else if (a == "--no-prefix-cache") o.prefix_cache = false;
+        else if (a == "--prefix-checkpoints") o.prefix_checkpoints = std::atoi(next());
+        else if (a == "--prefix-cache-host") o.prefix_cache_host = true;
         else if (a == "--chunk") { o.max_tokens = std::atoi(next()); o.chunk_set = true; }
         else if (a == "--max-context") o.max_ctx = std::atoi(next());
         else if (a == "--gpu") o.device = std::atoi(next());
@@ -339,6 +346,10 @@ int main(int argc, char** argv) {
     if (!parse_args(argc, argv, o)) return 2;
     if (o.edp_prefill_batch < 1 || o.edp_prefill_batch > 16) {
         std::fprintf(stderr, "q4-lite: --edp-prefill-batch must be 1 to 16 (1 reads one prompt at a time, which is the default)\n");
+        return 2;
+    }
+    if (o.prefix_checkpoints < 0 || o.prefix_checkpoints > 3) {
+        std::fprintf(stderr, "q4-lite: --prefix-checkpoints must be 0 to 3 (0 turns the checkpoint cache off)\n");
         return 2;
     }
     if (o.edp_prefill_batch > 1) {
@@ -1026,6 +1037,10 @@ int main(int argc, char** argv) {
         sc.max_ctx = o.max_ctx;
         sc.loop_passes = eo.loop_passes;
         sc.chunk = o.max_tokens;
+        sc.kv_format = o.kv_format;
+        sc.prefix_cache = o.prefix_cache && o.prefix_checkpoints > 0;
+        sc.prefix_checkpoints = std::max(0, std::min(o.prefix_checkpoints, 3));
+        sc.prefix_cache_host = o.prefix_cache_host;
         sc.layers = model.cfg.n_layers;
         sc.vocab = V;
         int ev = model.experts_vram, eh = model.experts_host;

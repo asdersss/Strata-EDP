@@ -99,6 +99,9 @@ bool attn_state_assign_ext_ix(const AttnShape& s, int max_ctx, void* base, uint8
 size_t attn_state_bytes_paged_meta(const AttnShape& s, int max_ctx);
 bool attn_state_assign_paged(const AttnShape& s, int max_ctx, void* meta_base, uint8_t* const* pools, int n_pools, int32_t* ext_page_table, AttnState& out);
 void attn_state_reset(const AttnShape& s, const AttnState& st, cudaStream_t stream);
+// After a running-state restore at `pos`: the spare pooled row is the unfinished block's dead key, then the Halo
+// INT8 indexer cache and the optional Ward clusters are rebuilt from the pooled prefix. Positional K/V is unchanged.
+void attn_prefix_realign(const AttnShape& s, AttnState& st, int pos, cudaStream_t stream);
 
 // per-call scratch for up to max_n tokens
 struct AttnScratch {

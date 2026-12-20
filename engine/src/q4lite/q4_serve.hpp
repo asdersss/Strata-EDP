@@ -25,8 +25,10 @@
 //
 // Only protocol lines go to stdout; everything else (the loader's reports, notes about ignored flags) goes to stderr.
 //
-// Prefix reuse (always on): the KV caches and the GDN / conv state stay between requests.  A prompt that extends the resident tokens (the previous prompt plus what it generated, minus the
-// last token that was never fed) continues from there; anything else resets (the recurrent state cannot be rewound).  RESUME n says how many prompt tokens were not read again.
+// Prefix reuse: the KV caches and the GDN / conv state stay between requests.  A prompt that extends the resident tokens (the previous prompt plus what it generated, minus the
+// last token that was never fed) continues from there.  With prefix caching (default on, 3 running-state checkpoints) a prompt that shares a saved prefix restores that
+// checkpoint, rewinds n_past, and reads only the tail.  Anything else resets.  RESUME n says how many prompt tokens were not read again.  GEN resume=0 forces a cold prefill.
+// The positional / running-state split and the 3-checkpoint policy follow jesdga95/basalt (MIT).
 #pragma once
 
 #include "q4_dflash2_bw.hpp"
@@ -34,6 +36,7 @@
 #include "q4_edp_xfer.hpp"
 #include "q4_mtp.hpp"
 #include "q4_vision.hpp"
+#include "strata/q4lite/q4_prefix_cache.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -78,6 +81,10 @@ struct ServeCfg {
     int edp_prefill_batch = 1;                        // --edp-prefill-batch N: prompts read together by one prefill worker. 1 = one prompt at a time (q4_serve)
     int64_t prefill_yield_tokens = 0;                 // STRATA_PREFILL_YIELD_TOKENS / --prefill-yield-tokens (q4_serve_batch.hpp): 0 = off (every pass reads `chunk` tokens)
     bool prefill_yield_exact = false;                 // STRATA_PREFILL_YIELD_TOKENS_EXACT: whole chunks only (prefill_yield.hpp)
+    bool prefix_cache = true;                         // --prefix-cache / --no-prefix-cache: running-state checkpoints (default on)
+    int prefix_checkpoints = 3;                       // --prefix-checkpoints N: 1..3, default 3
+    bool prefix_cache_host = false;                   // --prefix-cache-host: keep checkpoints in pinned RAM instead of VRAM
+    int kv_format = 0;                                // --kv, stored on each checkpoint fingerprint
 };
 
 namespace serve_detail {
@@ -164,6 +171,7 @@ struct GenReq {
     bool has_image = false;
     std::vector<std::string> images;   // image=<path> keys (percent-decoded), in prompt order
     int loop_passes = 0;       // GEN loop_passes=N (0: not given)
+    bool force_cold = false;   // GEN resume=0: read the prompt from the start
     bool has_edp_push = false; // edp_push=127.0.0.1:PORT on a prefill worker
     std::string edp_host;
     int edp_port = 0;
@@ -227,6 +235,7 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         else if (key == "penalty_last_n") r.pen_last_n = static_cast<int>(d);
         else if (key == "pen_from") r.pen_from = static_cast<int>(d);
         else if (key == "loop_passes") r.loop_passes = static_cast<int>(d);
+        else if (key == "resume") r.force_cold = static_cast<int>(d) == 0;
         else if (key == "edp_push") {
             const size_t colon = val.rfind(':');
             char* ee = nullptr;
@@ -362,6 +371,26 @@ inline void chunk_rows(Q4Engine& E, const MmPrompt& mp, int done, int n, std::ve
     E.set_embd_rows(any ? crow.data() : nullptr);
 }
 
+inline PrefixFingerprint prefix_fp_of(const ServeCfg& cfg, bool bypass) {
+    PrefixFingerprint fp;
+    fp.kv_format = cfg.kv_format;
+    fp.n_layers = cfg.layers;
+    fp.vocab = cfg.vocab;
+    fp.hidden = cfg.n_embd;
+    fp.loop_passes = cfg.loop_passes;
+    fp.loop_bypass = bypass;
+    return fp;
+}
+
+inline bool prefix_save_at(Q4Engine& E, PrefixSession& sess, int pos, const int* ids, int n_ids, std::string& err) {
+    if (!sess.enabled || pos <= 0 || n_ids < pos) return true;
+    const int slot = sess.slot_for_save(pos);
+    if (slot < 0) return true;
+    if (!E.prefix_save(slot, err)) return false;
+    sess.note_save(slot, pos, ids, n_ids);
+    return true;
+}
+
 }  // namespace serve_detail
 
 // The serve loop; the engine is initialised (model loaded) and idle.  Returns the process exit code.
@@ -386,8 +415,30 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             df2_run = df2_run_own.get();
         }
     }
-    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d loop=%d%s%s",
-          cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks,
+    PrefixSession prefix;
+    prefix.enabled = false;
+    prefix.n_slots = std::max(0, std::min(cfg.prefix_checkpoints, kPrefixCheckpointsMax));
+    prefix.fp = prefix_fp_of(cfg, false);
+    {
+        std::string why;
+        if (cfg.prefix_cache && prefix.n_slots > 0 && cfg.edp_role != 2 && E.prefix_cache_supported(why)) {
+            std::string aerr;
+            if (E.prefix_cache_alloc(prefix.n_slots, cfg.prefix_cache_host, aerr)) {
+                prefix.enabled = true;
+                const size_t one = E.prefix_running_bytes();
+                std::fprintf(stderr, "q4-lite: prefix cache: %d running-state checkpoints x %zu bytes (%.2f MiB), %s\n",
+                             prefix.n_slots, one, static_cast<double>(one) / (1 << 20),
+                             cfg.prefix_cache_host ? "pinned host" : "VRAM");
+            } else {
+                std::fprintf(stderr, "q4-lite: prefix cache off (%s)\n", aerr.c_str());
+            }
+        } else if (cfg.prefix_cache && cfg.edp_role != 2) {
+            std::fprintf(stderr, "q4-lite: prefix cache off (%s)\n", why.empty() ? "not available" : why.c_str());
+        }
+    }
+    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 prefix_cache=%d prefix_checkpoints=%d prefix_ckpt_bytes=%zu tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d loop=%d%s%s",
+          cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, prefix.enabled ? 1 : 0, prefix.enabled ? prefix.n_slots : 0,
+          prefix.enabled ? E.prefix_running_bytes() : 0, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks,
           df2_dev ? "dflash2" : (cfg.mtp ? "mtp" : "off"),
           cfg.vision && E.mm_enabled() ? 1 : 0, cfg.loop_passes >= 2 ? 1 : 0,
           cfg.loop_passes >= 2 ? (" loop_passes=" + std::to_string(cfg.loop_passes)).c_str() : "", cfg.extra_info.c_str());
@@ -526,19 +577,32 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         const int limit = std::min(q.max_new, std::max(0, room));
         const double t_req = now_s();
         // ---- the M-RoPE table: a picture request has its own; the first text request after one puts the identity back and starts from an empty context (the resident cells were rotated by the picture's positions)
-        { bool mf = false; if (mm_table_for(E, mm_req, mp, mm_dirty, err, mf)) { tok.clear(); fed = 0; } if (mf) { proto("ERR image: %s", err.c_str()); return 1; } }
+        { bool mf = false; if (mm_table_for(E, mm_req, mp, mm_dirty, err, mf)) { tok.clear(); fed = 0; prefix.clear(); } if (mf) { proto("ERR image: %s", err.c_str()); return 1; } }
         // ---- prefix reuse
-        int common = 0;
-        {
-            const int m = std::min<int>(static_cast<int>(tok.size()), T0);
-            while (common < m && tok[common] == q.ids[common]) ++common;
-        }
-        int start = 0;
-        if (!mm_req && fed > 0 && E.pos() == fed && common >= fed && fed < T0) start = fed;   // the resident state is a prefix of this prompt (never for a picture request)
-        if (start > 0 && bypass != res_bypass) start = 0;
+        prefix.fp = prefix_fp_of(cfg, bypass);
+        prefix.resident = tok;
+        if (static_cast<int>(prefix.resident.size()) > fed) prefix.resident.resize(static_cast<size_t>(fed));
+        PrefixHit hit;
+        // Drafter KV is not in the running-state checkpoint. Live extension still resumes; a rewind uses the cold path.
+        const bool allow_ckpt = prefix.enabled && spec == nullptr && df2_dev == nullptr;
+        if (!mm_req && !q.force_cold && bypass == res_bypass)
+            hit = prefix_select(prefix, q.ids.data(), T0, fed, E.pos(), false, allow_ckpt);
+        int start = hit.pos;
         if (cfg.edp_role == 2 && (!edp_armed || start == 0)) { proto("ERR EDP decode worker will not prefill; EDP_PULL and EDP_ARM a hand-off that is a prefix of this prompt"); continue; }
+        if (hit.kind == PrefixHitKind::Checkpoint) {
+            if (!E.prefix_restore(hit.slot, hit.pos, err)) {
+                std::fprintf(stderr, "q4-lite: prefix restore failed (%s); reading the prompt from the start\n", err.c_str());
+                hit = PrefixHit{};
+                start = 0;
+            } else {
+                prefix.drop_after(hit.pos);
+                fed = hit.pos;
+            }
+        }
         if (start == 0) {
             E.reset();
+            prefix.clear();
+            prefix.fp = prefix_fp_of(cfg, bypass);
             if (df2_dev) df2_dev->reset(E.stream());
             if (df2_run) df2_run->reset_suffix(E.stream());
             fed = 0;
@@ -548,7 +612,10 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             df2_run->ingest_suffix_host(q.ids.data(), start, E.stream());
         }
         if (cfg.loop_passes >= 2) { E.set_loop_bypass(bypass); res_bypass = bypass; }
-        if (spec) spec->resume_at(start);   // keeps the drafter only when it covers exactly the resident positions
+        if (spec) {
+            if (hit.kind == PrefixHitKind::Checkpoint) spec->reset();
+            spec->resume_at(start);   // keeps the drafter only when it covers exactly the resident positions
+        }
         tok.assign(q.ids.begin(), q.ids.end());
         if (start > 0) proto("RESUME %d", start);
         // A drafter on the decode worker must see the engine still at the prompt. The first answer token stays pending, as it does on one engine.
@@ -579,8 +646,18 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         int last_off = 0, last_n = 0;   // the last prefill chunk: the drafter's rows need it once the first token is known
         lg.clear();
         while (done < prefill_end) {
-            const int n = std::min(cfg.chunk, T0 - done);
-            const bool last = done + n >= T0;
+            int n = std::min(cfg.chunk, T0 - done);
+            bool last = done + n >= T0;
+            // A prompt that fits in one chunk still needs a checkpoint strictly below T0, so the same prompt can resume.
+            if (prefix.enabled && !mm_req && last && done == 0 && T0 > 1 && n == T0) {
+                n = T0 - 1;
+                last = false;
+            }
+            if (prefix.enabled && !mm_req && last && done > 0 && done < T0) {
+                std::string cerr;
+                if (!prefix_save_at(E, prefix, done, q.ids.data(), T0, cerr))
+                    std::fprintf(stderr, "q4-lite: prefix checkpoint at %d failed (%s)\n", done, cerr.c_str());
+            }
             if (!last) E.hint_next(q.ids.data() + done + n, std::min(cfg.chunk, T0 - done - n));   // the engine gathers the next chunk's PLE rows while the GPU runs this one
             if (mm_req) chunk_rows(E, mp, done, n, crow);   // the picture rows of this chunk replace the token embeddings
             if (!E.forward(q.ids.data() + done, n, last ? 1 : 0, (last && !dev_pick) ? &lg : nullptr, err, (last && dev_pick) ? &dev_tok : nullptr)) {
@@ -603,11 +680,23 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             }
             done += n;
             fed = done;
+            // Pin the first interior boundary so a later prompt that shares only that prefix can resume.
+            if (prefix.enabled && !mm_req && done > 0 && done < T0 && prefix.ckpt[0].pos < 0) {
+                std::string cerr;
+                if (!prefix_save_at(E, prefix, done, q.ids.data(), T0, cerr))
+                    std::fprintf(stderr, "q4-lite: prefix checkpoint at %d failed (%s)\n", done, cerr.c_str());
+            }
             const double ms = (now_s() - t0) * 1000.0;
             proto("PP %d %d %.0f %.1f", done, T0, ms, (done - start) / std::max(1e-9, ms / 1000.0));
             if (!last && in.stop.load()) { cancelled = true; break; }
         }
         const double prompt_ms = (now_s() - t0) * 1000.0;
+        if (!cancelled && prefix.enabled && !mm_req && E.pos() == T0) {
+            std::string cerr;
+            prefix.resident.assign(q.ids.begin(), q.ids.end());
+            if (!prefix_save_at(E, prefix, T0, q.ids.data(), T0, cerr))
+                std::fprintf(stderr, "q4-lite: prefix checkpoint at %d failed (%s)\n", T0, cerr.c_str());
+        }
         if (cancelled) {
             proto("STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=0 prefill_tps=%.1f", (fed - start) / std::max(1e-9, prompt_ms / 1000.0));
             proto("DONE 0 %d %.1f 0.0 cancel 0 0 %d 0 0", T0, prompt_ms, start);
@@ -638,6 +727,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             if (std::string(finish) == "nonfinite") {
                 tok.clear();
                 fed = 0;
+                prefix.clear();
                 E.reset();
                 proto("STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=0 prefill_tps=%.1f", (T0 - start) / std::max(1e-9, prompt_ms / 1000.0));
                 proto("DONE 0 %d %.1f 0.0 nonfinite 0 0 %d 0 0", T0, prompt_ms, start);
@@ -664,6 +754,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 proto("ERR EDP push: %s", err.c_str());
                 tok.clear();
                 fed = 0;
+                prefix.clear();
                 E.reset();
                 if (spec) spec->reset();
                 if (df2_dev) df2_dev->reset(E.stream());
@@ -672,11 +763,20 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             const int at = E.pos();
             std::fprintf(stderr, "q4-lite: EDP pushed %zu bytes at position %d\n", blob.size(), at);
             proto("EDP_KV %zu %d %d", blob.size(), at, token);
-            tok.clear();
-            fed = 0;
-            E.reset();   // the next prompt is read from the start; the decode worker holds this one
-            if (spec) spec->reset();
-            if (df2_dev) df2_dev->reset(E.stream());
+            if (prefix.enabled) {
+                // Keep the resident KV and the running-state checkpoints. The decode worker already has the full [0..L) snapshot.
+                tok.assign(q.ids.begin(), q.ids.end());
+                fed = T0;
+                prefix.resident = tok;
+                // Keep the drafter too: the next live extension calls resume_at at this position.
+            } else {
+                tok.clear();
+                fed = 0;
+                prefix.clear();
+                E.reset();   // the next prompt is read from the start; the decode worker holds this one
+                if (spec) spec->reset();
+                if (df2_dev) df2_dev->reset(E.stream());
+            }
             proto("STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=0 prefill_tps=%.1f", (T0 - start) / std::max(1e-9, prompt_ms / 1000.0));
             proto("DONE %d %d %.1f 0.0 %s 0 0 %d 0 0", made, T0, prompt_ms, finish, start);
             continue;
@@ -927,11 +1027,16 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         if (std::string(finish) == "nonfinite") {
             tok.clear();
             fed = 0;
+            prefix.clear();
             E.reset();
             if (spec) spec->reset();
             if (df2_dev) df2_dev->reset(E.stream());
             if (df2_run) df2_run->reset_suffix(E.stream());
         }   // drop the cached state: the next request reads its prompt from the start
+        else if (prefix.enabled) {
+            prefix.resident = tok;
+            if (static_cast<int>(prefix.resident.size()) > fed) prefix.resident.resize(static_cast<size_t>(fed));
+        }
         if (have_stats && sstats.rounds > 0)   // spec rounds of this request: tokens kept, window widths, tokens that came from host drafts ("forced"), per source rounds / drafted / accepted
             proto("SPEC rounds=%ld tokens=%ld width=%ld forced=%ld ext_rounds=%ld ext_drafted=%ld mtp_rounds=%ld mtp_drafted=%ld mtp_accepted=%ld lk_rounds=%ld lk_drafted=%ld lk_accepted=%ld num_rounds=%ld num_drafted=%ld num_accepted=%ld verify_ms=%.1f",
                   sstats.rounds, sstats.tokens, sstats.width_sum, sstats.ext_accepted, sstats.ext_rounds, sstats.ext_drafted, sstats.src_rounds[0], sstats.src_drafted[0], sstats.src_accepted[0],

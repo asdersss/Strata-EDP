@@ -1208,6 +1208,114 @@ public:
         }
     }
 
+    bool prefix_cache_ok(std::string& why) const override {
+        if (!m_) { why = "prefix cache: mixers are not initialised"; return false; }
+        if (T_ != 1) { why = "prefix cache: the Loop is not checkpointed"; return false; }
+        if (S_ != 1) { why = "prefix cache: --parallel slots are not checkpointed"; return false; }
+        if (use_gdn_bf16_) { why = "prefix cache: bf16 GDN state is not checkpointed"; return false; }
+        if (use_radix_) { why = "prefix cache: paged KV is not checkpointed"; return false; }
+        return true;
+    }
+
+    size_t prefix_running_bytes() const override {
+        if (!m_ || T_ != 1 || S_ != 1) return 0;
+        const bool gdn_bf16 = use_gdn_bf16_;
+        const size_t s_bytes = gdn_bf16 ? gdn_state_bytes_bf16(gs_) : gdn_state_bytes(gs_);
+        const size_t h_bytes = gdn_hist_bytes(gs_);
+        const int group = as_.ixb > 0 ? as_.ixb : 1;
+        const size_t tail = static_cast<size_t>(group - 1) * static_cast<size_t>(as_.ixd) * sizeof(float);
+        const size_t dead = static_cast<size_t>(as_.ixd) * sizeof(float);
+        const bool seal = attn_kv_format() == kKvSeal4 || attn_kv_format() == kKvSeal2;
+        const size_t seal_aux = seal ? sealkv_aux_bytes(as_.nkv, as_.hd) : 0;
+        size_t n = 0;
+        for (int il = layer_lo_; il < layer_hi_; ++il) {
+            if (!m_->cfg.is_full[static_cast<size_t>(il)]) n += s_bytes + h_bytes;
+            else n += tail + dead + sizeof(int32_t) + seal_aux;
+        }
+        return n;
+    }
+
+    bool prefix_save_running(void* dst, size_t cap, bool host, cudaStream_t s, std::string& err) override {
+        std::string why;
+        if (!prefix_cache_ok(why)) { err = why; return false; }
+        const size_t need = prefix_running_bytes();
+        if (!dst || cap < need) { err = "prefix cache: save buffer is too small"; return false; }
+        const cudaMemcpyKind kind = host ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice;
+        uint8_t* out = static_cast<uint8_t*>(dst);
+        const size_t s_bytes = gdn_state_bytes(gs_);
+        const size_t h_bytes = gdn_hist_bytes(gs_);
+        const int group = as_.ixb > 0 ? as_.ixb : 1;
+        const size_t tail = static_cast<size_t>(group - 1) * static_cast<size_t>(as_.ixd) * sizeof(float);
+        const size_t dead = static_cast<size_t>(as_.ixd) * sizeof(float);
+        const bool seal = attn_kv_format() == kKvSeal4 || attn_kv_format() == kKvSeal2;
+        const size_t seal_aux = seal ? sealkv_aux_bytes(as_.nkv, as_.hd) : 0;
+        auto copy = [&](const void* src, size_t n) -> bool {
+            if (n == 0) return true;
+            if (!src) { err = "prefix cache: a running-state pointer is missing"; return false; }
+            if (cudaMemcpyAsync(out, src, n, kind, s) != cudaSuccess) {
+                err = std::string("prefix cache save: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            out += n;
+            return true;
+        };
+        for (int il = layer_lo_; il < layer_hi_; ++il) {
+            const int sl = edp_mixer_index(slot_, il, nl_);
+            if (!m_->cfg.is_full[static_cast<size_t>(il)]) {
+                G& g = gdn_[static_cast<size_t>(sl)];
+                if (!copy(g.st.S, s_bytes) || !copy(g.st.hist, h_bytes)) return false;
+            } else {
+                A& a = attn_[static_cast<size_t>(sl)];
+                if (!copy(a.st.ix_tail, tail) || !copy(a.st.ix_dead, dead) || !copy(a.st.ix_block_pos, sizeof(int32_t))) return false;
+                if (seal && !copy(a.st.seal.k_sink, seal_aux)) return false;
+            }
+        }
+        return true;
+    }
+
+    bool prefix_restore_running(const void* src, size_t n, int pos, bool host, cudaStream_t s, std::string& err) override {
+        std::string why;
+        if (!prefix_cache_ok(why)) { err = why; return false; }
+        const size_t need = prefix_running_bytes();
+        if (!src || n != need) { err = "prefix cache: restore size does not match this model"; return false; }
+        if (pos < 0 || pos > max_ctx_) { err = "prefix cache: restore position is outside the context"; return false; }
+        const cudaMemcpyKind kind = host ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
+        const uint8_t* in = static_cast<const uint8_t*>(src);
+        const size_t s_bytes = gdn_state_bytes(gs_);
+        const size_t h_bytes = gdn_hist_bytes(gs_);
+        const int group = as_.ixb > 0 ? as_.ixb : 1;
+        const size_t tail = static_cast<size_t>(group - 1) * static_cast<size_t>(as_.ixd) * sizeof(float);
+        const size_t dead = static_cast<size_t>(as_.ixd) * sizeof(float);
+        const bool seal = attn_kv_format() == kKvSeal4 || attn_kv_format() == kKvSeal2;
+        const size_t seal_aux = seal ? sealkv_aux_bytes(as_.nkv, as_.hd) : 0;
+        auto copy = [&](void* dst, size_t nbytes) -> bool {
+            if (nbytes == 0) return true;
+            if (!dst) { err = "prefix cache: a running-state pointer is missing"; return false; }
+            if (cudaMemcpyAsync(dst, in, nbytes, kind, s) != cudaSuccess) {
+                err = std::string("prefix cache restore: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            in += nbytes;
+            return true;
+        };
+        for (int il = layer_lo_; il < layer_hi_; ++il) {
+            const int sl = edp_mixer_index(slot_, il, nl_);
+            if (!m_->cfg.is_full[static_cast<size_t>(il)]) {
+                G& g = gdn_[static_cast<size_t>(sl)];
+                if (!copy(g.st.S, s_bytes) || !copy(g.st.hist, h_bytes)) return false;
+                g.pending = false;
+            } else {
+                A& a = attn_[static_cast<size_t>(sl)];
+                if (!copy(a.st.ix_tail, tail) || !copy(a.st.ix_dead, dead) || !copy(a.st.ix_block_pos, sizeof(int32_t))) return false;
+                if (seal && !copy(a.st.seal.k_sink, seal_aux)) return false;
+                attn_prefix_realign(as_, a.st, pos, s);
+                a.pending = false;
+            }
+        }
+        edp_set_pos(pos);
+        return true;
+    }
+
 private:
     struct G { GdnWeights w; GdnState st; GdnVerifyBuf vb; bool pending = false; };
     struct A { AttnWeights w; AttnState st; AttnVerifyBuf vb; bool pending = false; };

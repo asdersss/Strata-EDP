@@ -17,6 +17,7 @@
 #include "q4_mtp_q4math.hpp"
 #include "ling32_kernels.hpp"
 #include "strata/core/q4_arch_switch.hpp"
+#include "strata/q4lite/q4_nvfp4.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
 #include <cuda_fp16.h>
@@ -1141,6 +1142,7 @@ bool mtp_edp_spans(const AttnShape& as, const AttnState& st, int pos, int max_ct
     else if (fmt == kKvQ4) { pools[0] = st.k_q4; pools[1] = st.v_q4; n = 2; }
     else if (fmt == kKvK8V4) { pools[0] = st.k_q; pools[1] = st.k_scale; pools[2] = st.v_q4; n = 3; }
     else if (seal) { pools[0] = st.seal.k_seal; pools[1] = st.seal.v_seal; n = 2; }
+    else if (fmt == kKvNvfp4) { pools[0] = st.k_nv; pools[1] = st.v_nv; pools[2] = st.k_nv_sc; pools[3] = st.v_nv_sc; n = 4; }
     else { err = "edp: this MTP KV format is not part of the hand-off"; return false; }
     if (n != np) { err = "edp: the MTP KV pool count does not match the format"; return false; }
     for (int j = 0; j < n; ++j) {
@@ -1153,6 +1155,10 @@ bool mtp_edp_spans(const AttnShape& as, const AttnState& st, int pos, int max_ct
         const size_t aux = sealkv_aux_bytes(as.nkv, as.hd);
         if (!st.seal.k_sink || aux == 0 || aux > 0xffffffffu) { err = "edp: the MTP SealKV aux is missing"; return false; }
         out.push_back(EdpSpan{kEdpMtpIx, kEdpMtpLayer, kEdpMtpIxSeal, st.seal.k_sink, aux});
+    }
+    if (fmt == kKvNvfp4) {
+        if (!st.nv_gs) { err = "edp: the MTP NVFP4 global scale is missing"; return false; }
+        out.push_back(EdpSpan{kEdpMtpIx, kEdpMtpLayer, kEdpMtpIxNvfp4, st.nv_gs, kNvfp4GlobalScaleBytes});
     }
     if (!st.ix_tail || !st.ix_dead || !st.ix_pooled || !st.ix_block_pos) { err = "edp: the MTP indexer state is missing"; return false; }
     const int group = as.ixb > 0 ? as.ixb : 1;

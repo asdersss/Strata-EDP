@@ -1,5 +1,6 @@
 // tests/q4lite/q4_edp_format_test.cpp - the EDP blob layout, no GPU. The same bytes are checked from Python in terminal/serve/test_edp.py.
 #include "strata/q4lite/q4_edp_format.hpp"
+#include "strata/q4lite/q4_nvfp4.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -186,6 +187,42 @@ int main(int argc, char** argv) {
     }, err), "walk blob with prime");
     check(seen_kinds == 2 && extra.n_sections == 2 && edp_load_u16(with_prime.data() + 4) == 1, "optional section keeps version 1");
     check(blob.size() + 12 + kEdpMtpPrimeBytes == with_prime.size(), "prime is only an extra section");
+
+    std::vector<uint8_t> nv;
+    edp_begin(nv);
+    const uint8_t codes[4] = {0x21, 0x43, 0x65, 0x87};
+    const float gs[2] = {1.f, 1.f};
+    uint8_t gs_bytes[8];
+    std::memcpy(gs_bytes, gs, 8);
+    check(edp_add(nv, kEdpAttnKv, 3, 0, codes, 4, err), "add nvfp4 codes");
+    check(edp_add(nv, kEdpNvfp4Gs, 3, 0, gs_bytes, kNvfp4GlobalScaleBytes, err), "add nvfp4 scales");
+    EdpInfo nvinfo;
+    nvinfo.kv_format = 7;
+    nvinfo.n_layers = 40;
+    nvinfo.pos = 1;
+    nvinfo.max_ctx = 8192;
+    nvinfo.n_sections = 2;
+    check(edp_finish(nv, nvinfo, err), "finish nvfp4");
+    check(edp_load_u16(nv.data() + 4) == 1, "nvfp4 keeps version 1");
+    check(edp_load_u32(nv.data() + 16) == 7u, "header kv_format is nvfp4");
+    int nv_kinds = 0;
+    check(edp_walk(nv.data(), nv.size(), nvinfo, [&](uint16_t kind, int16_t layer, uint16_t aux, const uint8_t* p, uint32_t n, std::string&) {
+        if (nv_kinds == 0) check(kind == kEdpAttnKv && layer == 3 && aux == 0 && n == 4 && p[0] == 0x21, "nvfp4 pool section");
+        if (nv_kinds == 1) {
+            float got[2];
+            std::memcpy(got, p, 8);
+            check(kind == kEdpNvfp4Gs && n == 8 && got[0] == 1.f && got[1] == 1.f, "nvfp4 global scale section");
+        }
+        ++nv_kinds;
+        return true;
+    }, err), "walk nvfp4 blob");
+    check(nv_kinds == 2, "nvfp4 blob has both sections");
+    int int8_gs = 0;
+    check(edp_walk(blob.data(), blob.size(), extra, [&](uint16_t kind, int16_t, uint16_t, const uint8_t*, uint32_t, std::string&) {
+        if (kind == kEdpNvfp4Gs) ++int8_gs;
+        return true;
+    }, err, false), "int8 fixture still opens");
+    check(int8_gs == 0 && edp_load_u32(blob.data() + 16) == 1u, "an int8 snapshot has no nvfp4 section");
 
     if (g_fail) { std::fprintf(stderr, "%d check(s) failed\n", g_fail); return 1; }
     std::printf("q4_edp_format_test ok\n");

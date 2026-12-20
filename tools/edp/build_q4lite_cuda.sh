@@ -12,6 +12,7 @@ set -eu
 
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 arch=${Q4LITE_CUDA_ARCH:-120}
+hw_cvt=0
 jobs=${JOBS:-24}
 build=${BUILD_DIR:-$repo/build-q4lite}
 
@@ -29,11 +30,30 @@ command -v ninja >/dev/null
 command -v nvcc >/dev/null
 
 cudafull=$(nvcc --version | sed -n 's/.*release \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -1)
-case "$arch:$cudafull" in
-  120:13.*) ;;
-  120:*)
-    echo "build_q4lite_cuda.sh: sm_120 needs the CUDA 13 toolkit; nvcc here is ${cudafull:-missing}" >&2
-    exit 2
+case "$arch" in
+  120|120a|120f)
+    case "$cudafull" in
+      13.*) ;;
+      *)
+        echo "build_q4lite_cuda.sh: sm_120 needs the CUDA 13 toolkit; nvcc here is ${cudafull:-missing}" >&2
+        exit 2
+        ;;
+    esac
+    ;;
+esac
+
+# cvt.rn.f16x2.e2m1x2 is an sm_120a / sm_120f instruction. Generic sm_120 keeps the FP16 table.
+# Ask for sm_120a when this nvcc accepts it, and keep sm_120 in the same binary as the fallback image.
+case "$arch" in
+  120a|120f) hw_cvt=1 ;;
+  120)
+    probe=$(mktemp)
+    printf '__global__ void k() {}\n' > "$probe.cu"
+    if nvcc -arch=sm_120a -c "$probe.cu" -o "$probe.o" >/dev/null 2>&1; then
+      arch="120;120a"
+      hw_cvt=1
+    fi
+    rm -f "$probe" "$probe.cu" "$probe.o"
     ;;
 esac
 
@@ -56,4 +76,8 @@ cmake --build "$build" --target strata-q4-lite q4_edp_format_test -j "$jobs"
 "$build/q4_edp_format_test"
 said=$("$build/strata-q4-lite" --version | head -n 1)
 echo "build_q4lite_cuda.sh: $said"
-echo "build_q4lite_cuda.sh: binary $build/strata-q4-lite (sm_$arch, CUDA $cudafull)"
+if [ "$hw_cvt" = 1 ]; then
+  echo "build_q4lite_cuda.sh: binary $build/strata-q4-lite (sm_$arch, CUDA $cudafull, sm_120a E2M1 cvt on)"
+else
+  echo "build_q4lite_cuda.sh: binary $build/strata-q4-lite (sm_$arch, CUDA $cudafull, E2M1 cvt table)"
+fi

@@ -259,6 +259,11 @@ add_executable(q4_edp_prefill_batch_test ${engine_root}/tests/q4lite/q4_edp_pref
 target_include_directories(q4_edp_prefill_batch_test PRIVATE ${engine_root}/include)
 add_test(NAME q4_edp_prefill_batch_test COMMAND q4_edp_prefill_batch_test)
 
+# QSA prefill score-window / stride / partitioned top-k layout. Header only, no GPU.
+add_executable(q4_qsa_prefill_test ${engine_root}/tests/q4lite/q4_qsa_prefill_test.cpp)
+target_include_directories(q4_qsa_prefill_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${engine_root}/include)
+add_test(NAME q4_qsa_prefill_test COMMAND q4_qsa_prefill_test)
+
 # --layer-split parsing and the order of a two-stage EDP gather. Header only, no GPU.
 add_executable(q4_layer_split_test ${engine_root}/tests/q4lite/q4_layer_split_test.cpp)
 target_include_directories(q4_layer_split_test PRIVATE ${engine_root}/include)

@@ -108,7 +108,7 @@ struct AttnScratch {
     float* raw = nullptr;              // [max_n][ixd]
     int32_t* pos = nullptr;            // [max_n * nh]  rope positions per row
     int32_t* steps = nullptr;          // [max_n][4]
-    float* sel_scores = nullptr;       // [sel_batch][max_blocks]
+    float* sel_scores = nullptr;       // allocated [sel_batch][max_blocks]; prefill may pack a compact row stride
     int32_t* sel_ids = nullptr;        // [max_n][cap]
     float* attn = nullptr;             // [max_n][nh*hd]
     float* attn_scratch = nullptr;     // attn_batch x per-query split-K partials

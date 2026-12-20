@@ -64851,6 +64851,105 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_QSA_BF16",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_qsa_prefill.cu",
+     "line": 48,
+     "backend": "cuda-hip",
+     "fn": "env_off"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "1ea04b8ef0",
+   "first_date": "2026-12-20",
+   "since": null,
+   "last_commit": "1ea04b8ef0",
+   "last_date": "2026-12-20",
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "Kill switch (STRATA_Q4_QSA_BF16=0) for q4-lite prefill BF16 tensor-core QSA block scoring; default on. Falls back to the 3xTF32 / warp scorer.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_QSA_L2WIN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_qsa_prefill.cu",
+     "line": 56,
+     "backend": "cuda-hip",
+     "fn": "env_off"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "1ea04b8ef0",
+   "first_date": "2026-12-20",
+   "since": null,
+   "last_commit": "1ea04b8ef0",
+   "last_date": "2026-12-20",
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "Kill switch (STRATA_Q4_QSA_L2WIN=0) for q4-lite prefill compact score stride and ~24 MiB L2 windows; default on. Falls back to the 256 x max_blocks score tile.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_QSA_TOPK_PART",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_qsa_prefill.cu",
+     "line": 52,
+     "backend": "cuda-hip",
+     "fn": "env_off"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "1ea04b8ef0",
+   "first_date": "2026-12-20",
+   "since": null,
+   "last_commit": "1ea04b8ef0",
+   "last_date": "2026-12-20",
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "Kill switch (STRATA_Q4_QSA_TOPK_PART=0) for q4-lite prefill partitioned radix QSA top-k; default on. Falls back to qsa_block_topk / bw_qsa_block_topk_256k.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_SCRATCH_ALIAS",
    "backends": [
     "cuda-hip"

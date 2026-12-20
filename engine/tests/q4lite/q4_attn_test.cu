@@ -1,5 +1,7 @@
 // tests/q4lite/q4_attn_test.cu - runs the q4lite token mixers (q4_gdn / q4_attn) on the data written by q4_attn_ref.py gen and writes DIR/gpu/* for q4_attn_ref.py cmp.
 //   q4_attn_test DIR [--no-tc] [--fp32-indexer] [--time]
+// Prefill QSA A/B (same GPU, same DIR): STRATA_Q4_QSA_BF16=0 keeps the 3xTF32 scorer; STRATA_Q4_QSA_TOPK_PART=0 keeps
+// qsa_block_topk / bw_qsa_block_topk_256k; STRATA_Q4_QSA_L2WIN=0 keeps the 256 x max_blocks score tile.
 // The manifest is read with a tiny scanner (the ops' "kind", "n", "keep" fields in order; the scenario name), no JSON library.
 #include "../../src/q4lite/q4_attn.hpp"
 #include "../../src/q4lite/q4_gdn.hpp"

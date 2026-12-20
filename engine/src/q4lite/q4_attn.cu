@@ -4,6 +4,7 @@
 #include "q4_attn.hpp"
 #include "q4_bw.hpp"
 #include "q4_qsa_bw.hpp"
+#include "q4_qsa_prefill.hpp"
 #include "q4_qsa_tc_bw.hpp"
 #include "q4_sealkv_bw.hpp"
 #include "q4_nvfp4_kern.hpp"
@@ -751,6 +752,7 @@ void attn_global_release() {
     cudaFree(g_sin);
     g_cos = g_sin = nullptr;
     gpu::bw_qsa_release();
+    gpu::q4_qsa_prefill_release();
 }
 
 size_t attn_verify_bytes(const AttnShape& s, int max_n) {
@@ -847,15 +849,25 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
         const bool use_bw_topk256k = have_dev && bw::qsa_256k_on(dev_bw);
         std::vector<int32_t> nbid(N);
         for (int t = 0; t < N; ++t) nbid[t] = (pos0 + t + 1) / s.ixb;
-        for (int t0 = 0; t0 < N; t0 += sc.sel_batch) {
-            const int nb = std::min(sc.sel_batch, N - t0);
+        // Compact score rows to the blocks this chunk reaches, and keep each score tile inside ~24 MiB so
+        // top-k reads L2.  Opt-in selectors still take the capacity stride (their kernels assume it).
+        const bool halo_sel = st.ix_i8 && st.ix_env && sc.tp_buf && N >= 16;
+        const bool ward_sel = st.ward.centroids && K::qsa_ward_lsa_enabled();
+        const bool lsa_sel = K::qsa_lsa_scan_enabled();
+        const bool compact = gpu::q4_qsa_l2win_on() && !use_bw_two_pass && !halo_sel && !ward_sel && !lsa_sel;
+        const QsaPrefillWindow plan = qsa_prefill_window(sc.sel_batch, sc.max_blocks, nbid[N - 1], compact);
+        const int sel_win = (int) plan.win;
+        const int64_t sel_stride = plan.stride;
+        const bool bf16_ready = opt.score_tc && gpu::q4_qsa_scores_bf16_ready(q);
+        for (int t0 = 0; t0 < N; t0 += sel_win) {
+            const int nb = std::min(sel_win, N - t0);
             const int32_t* steps0 = sc.steps + (size_t) t0 * K::kStepCount;
             const int64_t active = (int64_t) nbid[t0 + nb - 1] + 1;
             const float* qi0 = sc.qi + (size_t) t0 * qw;
             bool scored = false;
             bool tp_done = false;
             if (use_bw_two_pass && active >= 4096) {
-                scored = gpu::bw_qsa_two_pass_scores(st.ix_pooled, st.ix_dead, qi0, steps0, nb, sc.max_blocks, active, sc.sel_scores, stream);
+                scored = gpu::bw_qsa_two_pass_scores(st.ix_pooled, st.ix_dead, qi0, steps0, nb, sel_stride, active, sc.sel_scores, stream);
             }
             if (!scored && st.ix_i8 && st.ix_env && sc.tp_buf && N >= 16) {   // STRATA_HALO_Q4 fast form: the two-pass int8 scorer selects by itself
                 halo_qsa::TwoPassScratch tp;
@@ -868,20 +880,23 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
             }
             if (!scored && !tp_done && st.ward.centroids && K::qsa_ward_lsa_enabled()) {
                 tp_done = K::qsa_block_select_ward_lsa(
-                    st.ward, st.ix_pooled, st.ix_dead, qi0, steps0, nb, sc.max_blocks, sc.cap, q,
+                    st.ward, st.ix_pooled, st.ix_dead, qi0, steps0, nb, sel_stride, sc.cap, q,
                     sc.sel_ids + (size_t) t0 * sc.cap, stream, active);
             }
             if (!scored && !tp_done && K::qsa_lsa_scan_enabled() && active >= K::qsa_lsa_min_blocks()) {
                 tp_done = K::qsa_block_select_lsa(
-                    st.ix_pooled, st.ix_dead, qi0, steps0, nb, sc.max_blocks, sc.cap, q,
+                    st.ix_pooled, st.ix_dead, qi0, steps0, nb, sel_stride, sc.cap, q,
                     sc.sel_ids + (size_t) t0 * sc.cap, stream, active,
                     sc.sel_scores, (uint64_t) sc.sel_batch * (uint64_t) sc.max_blocks * sizeof(float));
             }
             if (!tp_done) {
-                if (!scored && !(opt.score_tc && K::qsa_block_scores_tc(st.ix_pooled, st.ix_dead, qi0, steps0, nb, sc.max_blocks, q, sc.sel_scores, stream, active)))
-                    K::qsa_block_scores(st.ix_pooled, st.ix_dead, qi0, steps0, nb, sc.max_blocks, q, sc.sel_scores, stream, active);
-                if (!(use_bw_topk256k && gpu::bw_qsa_block_topk_256k(sc.sel_scores, steps0, nb, sc.max_blocks, sc.cap, active, sc.sel_ids + (size_t) t0 * sc.cap, stream)))
-                    K::qsa_block_topk(sc.sel_scores, steps0, nb, sc.max_blocks, sc.cap, q, sc.sel_ids + (size_t) t0 * sc.cap, stream, active);
+                if (!scored && bf16_ready)
+                    scored = gpu::q4_qsa_scores_bf16(st.ix_pooled, st.ix_dead, qi0, steps0, nb, sel_stride, q, sc.sel_scores, stream, active);
+                if (!scored && !(opt.score_tc && K::qsa_block_scores_tc(st.ix_pooled, st.ix_dead, qi0, steps0, nb, sel_stride, q, sc.sel_scores, stream, active)))
+                    K::qsa_block_scores(st.ix_pooled, st.ix_dead, qi0, steps0, nb, sel_stride, q, sc.sel_scores, stream, active);
+                if (!gpu::q4_qsa_topk_part(sc.sel_scores, steps0, nb, sel_stride, sc.cap, q, sc.sel_ids + (size_t) t0 * sc.cap, stream, active) &&
+                    !(use_bw_topk256k && gpu::bw_qsa_block_topk_256k(sc.sel_scores, steps0, nb, sel_stride, sc.cap, active, sc.sel_ids + (size_t) t0 * sc.cap, stream)))
+                    K::qsa_block_topk(sc.sel_scores, steps0, nb, sel_stride, sc.cap, q, sc.sel_ids + (size_t) t0 * sc.cap, stream, active);
             }
         }
         // 5. attention over the selected tokens

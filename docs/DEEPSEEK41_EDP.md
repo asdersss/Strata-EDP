@@ -21,7 +21,22 @@ are later steps.
 
 The snapshot uses the same EDP1 envelope as Qwen4 EDP, with model tag `DS41`.
 Payload: DeepSeek running state (window rings + compressor) and compressed K/V
-layers from `save_cells`. Drafter state is not included: both roles need `--spec 0`.
+layers from `save_cells`. Version stays 1.
+
+`--spec` defaults to 0 under `--edp-role` (plain decode). Pass the same `--spec N`
+(`N >= 2`) on **both** the prefill and decode commands to opt in to DSpark. The
+prefill worker then flushes target features into that session's drafter rings and
+adds optional sections after the KV layers: kind 3 (meta: `--spec`, stage count,
+window slots, latent width, `ring_pos`) and kind 4 (one fp16 ring per DSpark stage).
+Decode restores those rings after the KV and running state and does not reset that
+window. Token ids cannot rebuild the rings. A `--spec 0` blob has none of those
+sections and still loads. The pack must contain `dspark/gguf`; if it does not, the
+worker refuses `--spec >= 2`. Native 1214 conversion is specified to include that
+section; whether a given file on disk has it is not assumed here.
+
+DSpark drafts at most 8 slots in one pass (`kDsparkMaxBatchSlots`). Continuous
+decode can hold 64 snapshots. This cut refuses `--edp-decode-batch` above 8 when
+`--spec >= 2`.
 
 Transport and control lines match Qwen4 EDP (`edp_push=`, `EDP_PULL`, `EDP_ARM`,
 `EDP_KV`, `EBATCH`, `EITEM`, `T`, `DONE`, `READY`), so `terminal/serve/edp_router.py` can own the workers.
@@ -157,9 +172,19 @@ nvidia-smi after those requests, MiB: GPU0 96556, GPU1 83122, GPU2–3 96658, GP
 GPU5 83122, GPU6–7 96658. No OOM. This retest did not start a second flag-off serve;
 the non-batched ids are the same-day 4+4 P/D baseline.
 
+### DSpark (opt-in, not measured on this tree)
+
+Basalt's DeepSeek page reports, on the UD-IQ1_M pack at 400 W + 180 W, greedy
+`--spec 3` with 32 drafter experts: code 62.2 → 82.6 tok/s, conversation
+64.7 → 78.1, prose 65.2 → 69.6. Those are single-engine Basalt numbers, not a
+P/D run and not a PRO 6000 measurement. Temperature 0 on EDP still has to match
+one engine; that match has not been run on a GPU for this change.
+
 ## Limits in this step
 
-- `--spec` must be 0; `--gpu-mode split` is refused under `--edp-role`
+- `--spec` defaults to 0 under `--edp-role`. `--spec >= 2` is opt-in and must match on every prefill and decode command. `--gpu-mode split` is refused under `--edp-role`
+- With `--spec >= 2`, `--edp-decode-batch` must be at most 8
+- DSpark GPU validation of this hand-off is not in this document yet
 - `--edp-prefill-batch` is refused on the decode role; `--edp-decode-batch` is refused on the prefill role
 - Without `--edp-decode-batch`, decode stays one sequence (same as Qwen4 EDP)
 - Prompt bodies still use each session’s `prefill_chunk` (same kernels as a solo GEN); the joint prefill step is the first-token `decode_batch`

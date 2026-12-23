@@ -165,6 +165,11 @@ public:
     // session_state.cpp
     model::Result running_state(int64_t pos, bool save, core::RunningState& s) override;
     model::Result running_restored(int64_t pos, const uint8_t*) override;
+    bool edp_has_drafter() const override { return drafter_ != nullptr && max_window() > 1; }
+    model::Result edp_flush_drafter(int64_t pos) override;
+    model::Result edp_export_drafter(int64_t pos, std::vector<uint8_t>& meta, std::vector<std::vector<uint8_t>>& rings) override;
+    model::Result edp_import_drafter(int64_t pos, const uint8_t* meta, uint32_t meta_n, const uint8_t* const* rings,
+                                     const uint32_t* ring_n, int n_rings) override;
     model::Result set_low_memory(bool low, int64_t& expert_slots) override;
     model::Result set_vram_reserve(int64_t mib, int64_t& expert_slots) override;
 

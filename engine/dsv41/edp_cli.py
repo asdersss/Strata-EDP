@@ -6,7 +6,9 @@ EOS id 1). Prefill and decode workers are basalt --serve --edp-role … processe
 
 Example (4+4 on an 8-GPU host; peer mode is at most 5 cards per worker).
 Add `--edp-prefill-batch 2` on the prefill command for batch prefill, and/or
-`--edp-decode-batch 2` on the decode command for concurrent decode:
+`--edp-decode-batch 2` on the decode command for concurrent decode.
+`--spec` defaults to 0; pass the same `--spec 3` on both commands to opt in to DSpark
+(decode batch at most 8):
 
   python3 engine/dsv41/edp_cli.py serve \\
     --prefill-cmd "./engine/third_party/basalt/bin/basalt --serve --edp-role prefill \\

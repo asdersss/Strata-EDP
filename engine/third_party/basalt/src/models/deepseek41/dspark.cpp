@@ -453,4 +453,87 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
     return true;
 }
 
+int DsparkDrafter::window_slots() const { return kWindowSlots; }
+int DsparkDrafter::latent() const { return kLatent; }
+
+bool DsparkDrafter::save_window(int w, std::vector<int64_t>& ring_pos, std::vector<std::vector<uint16_t>>& rings,
+                                std::string& err) {
+    core::OnDevice g(p_->device);
+    Impl& d = *p_;
+    if (w < 0 || (size_t) w >= d.ring_pos.size()) {
+        err = "dspark save_window: window out of range";
+        return false;
+    }
+    if (d.block_live) {
+        const cudaError_t se = cudaStreamSynchronize(d.st);
+        d.block_live = false;
+        if (se != cudaSuccess) {
+            err = std::string("dspark save_window: ") + cudaGetErrorString(se);
+            return false;
+        }
+    }
+    d.bind(w);
+    if (cudaStreamSynchronize(d.st) != cudaSuccess) {
+        err = "dspark save_window: stream sync failed";
+        return false;
+    }
+    ring_pos = d.ring_pos[(size_t) w];
+    rings.assign((size_t) kStages, {});
+    const size_t n = (size_t) kWindowSlots * (size_t) kLatent;
+    for (int l = 0; l < kStages; ++l) {
+        rings[(size_t) l].resize(n);
+        if (cudaMemcpy(rings[(size_t) l].data(), d.ring_of(w, l), n * sizeof(uint16_t), cudaMemcpyDeviceToHost) !=
+            cudaSuccess) {
+            err = "dspark save_window: ring copy failed";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool DsparkDrafter::restore_window(int w, const std::vector<int64_t>& ring_pos,
+                                   const std::vector<std::vector<uint16_t>>& rings, std::string& err) {
+    core::OnDevice g(p_->device);
+    Impl& d = *p_;
+    if (w < 0 || (size_t) w >= d.ring_pos.size()) {
+        err = "dspark restore_window: window out of range";
+        return false;
+    }
+    if ((int) ring_pos.size() != kWindowSlots) {
+        err = "dspark restore_window: ring_pos length does not match";
+        return false;
+    }
+    if ((int) rings.size() != kStages) {
+        err = "dspark restore_window: stage count does not match";
+        return false;
+    }
+    const size_t n = (size_t) kWindowSlots * (size_t) kLatent;
+    for (int l = 0; l < kStages; ++l) {
+        if (rings[(size_t) l].size() != n) {
+            err = "dspark restore_window: ring size does not match";
+            return false;
+        }
+    }
+    if (d.block_live) {
+        const cudaError_t se = cudaStreamSynchronize(d.st);
+        d.block_live = false;
+        if (se != cudaSuccess) {
+            err = std::string("dspark restore_window: ") + cudaGetErrorString(se);
+            return false;
+        }
+    }
+    d.bind(w);
+    d.ring_pos[(size_t) w] = ring_pos;
+    for (int l = 0; l < kStages; ++l) {
+        if (cudaMemcpy(d.ring_of(w, l), rings[(size_t) l].data(), n * sizeof(uint16_t), cudaMemcpyHostToDevice) !=
+            cudaSuccess) {
+            err = "dspark restore_window: ring copy failed";
+            return false;
+        }
+    }
+    d.staged_w = -1;
+    d.staged_n = 0;
+    return true;
+}
+
 }  // namespace basalt::models::deepseek41

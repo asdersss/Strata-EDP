@@ -442,6 +442,28 @@ public:
     /// The regions of running_state() hold a checkpoint's bytes again, `head` (its size as running_state gave it) the host
     /// part saved with them: the session's own record of them follows.
     virtual Result running_restored(int64_t pos, const uint8_t* head) { (void) pos; (void) head; return {}; }
+    /// True when this session holds DSpark (or another EDP drafter) state that a hand-off must carry.
+    virtual bool edp_has_drafter() const { return false; }
+    /// After the prompt (and the first sampled token) the drafter rings must hold every committed row.
+    virtual Result edp_flush_drafter(int64_t pos) { (void) pos; return {}; }
+    /// Host copy of this session's drafter rings. Empty meta means this session has nothing to ship.
+    virtual Result edp_export_drafter(int64_t pos, std::vector<uint8_t>& meta, std::vector<std::vector<uint8_t>>& rings) {
+        (void) pos;
+        meta.clear();
+        rings.clear();
+        return {};
+    }
+    /// Install rings exported by edp_export_drafter. Called after restore_cells and running_restored.
+    virtual Result edp_import_drafter(int64_t pos, const uint8_t* meta, uint32_t meta_n, const uint8_t* const* rings,
+                                     const uint32_t* ring_n, int n_rings) {
+        (void) pos;
+        (void) meta;
+        (void) meta_n;
+        (void) rings;
+        (void) ring_n;
+        (void) n_rings;
+        return {Status::Error, "this model has no EDP drafter state"};
+    }
     /// The positional state below `positions`, one entry per layer that holds any, in the store's K/V form: a layer's
     /// `page_size` is the positions behind one of its rows, `cells` its rows times that.  What a conversation parked
     /// out of VRAM takes along; a store cuts it at any position, so restore takes what a cut left.

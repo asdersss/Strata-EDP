@@ -116,6 +116,14 @@ public:
     void forget_from(int w, int64_t pos);
     /// Forgets the whole of window `w`.
     void reset(int w);
+    /// Host copy of window `w`'s stage rings (fp16) and ring_pos. Binds `w` first so a multi-slot store is current.
+    bool save_window(int w, std::vector<int64_t>& ring_pos, std::vector<std::vector<uint16_t>>& rings, std::string& err);
+    /// Writes rings and ring_pos into window `w`. Does not reset other windows.
+    bool restore_window(int w, const std::vector<int64_t>& ring_pos, const std::vector<std::vector<uint16_t>>& rings,
+                        std::string& err);
+    int window_slots() const;
+    int stages() const { return kDsparkStages; }
+    int latent() const;
 
 private:
     struct Impl;

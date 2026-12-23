@@ -1085,6 +1085,24 @@ def _flag(argv: list[str], name: str) -> str | None:
     return argv[i + 1]
 
 
+def _deepseek_worker(argv: list[str]) -> bool:
+    """True when this command is a DeepSeek basalt worker rather than strata-q4-lite."""
+    if not argv:
+        return False
+    blob = " ".join(argv).lower()
+    return "basalt" in blob or ".basalt" in blob or "deepseek" in blob
+
+
+def _spec_n(argv: list[str]) -> int:
+    raw = _flag(argv, "--spec")
+    if raw is None:
+        return 0
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise RouterError("--spec must be an integer") from exc
+
+
 def drafter_of(argv: list[str]) -> tuple[str, str]:
     """Which drafter this worker will run. DFlash2 wins when both files are passed, as the engine does."""
     df2 = _flag(argv, "--dflash2") or _flag(argv, "--draft-model")
@@ -1096,17 +1114,29 @@ def drafter_of(argv: list[str]) -> tuple[str, str]:
         return "dflash2", draft
     if mtp:
         return "mtp", mtp
+    if _deepseek_worker(argv) and _spec_n(argv) >= 2:
+        return "dspark", "dspark"
     return "none", ""
 
 
 def check_drafter(prefills: list[list[str]], decodes: list[list[str]]) -> str:
     argv = prefills + decodes
+    deepseek = any(_deepseek_worker(item) for item in argv)
+    if deepseek:
+        specs = [_spec_n(item) for item in argv]
+        if any(spec != specs[0] for spec in specs):
+            raise RouterError("every prefill and decode worker must use the same --spec")
     kinds = [drafter_of(item) for item in argv]
     if any(kind != kinds[0] for kind in kinds):
         raise RouterError("every prefill and decode worker must be started with the same drafter (--mtp or --dflash2)")
     specs = [_flag(item, "--spec") for item in argv]
     if any(spec != specs[0] for spec in specs):
         raise RouterError("every prefill and decode worker must use the same --spec")
+    spec_n = _spec_n(argv[0]) if argv else 0
+    if spec_n >= 2 and deepseek:
+        for item in decodes:
+            if decode_batch_n(item) > 8:
+                raise RouterError("--edp-decode-batch above 8 needs --spec 0 (DSpark drafts at most 8 slots)")
     return kinds[0][0]
 
 
@@ -1177,6 +1207,8 @@ def _wired(drafter: str, n_prefill: int, n_decode: int, prefill_batch: int = 1, 
         head += ", MTP"
     elif drafter == "dflash2":
         head += ", DFlash2"
+    elif drafter == "dspark":
+        head = "basalt, DeepSeek-V4.1-Flash, DSpark"
     text = f"{head}, {n_prefill} prefill, {n_decode} decode"
     if prefill_batch > 1:
         text += f", prefill batch {prefill_batch}"
@@ -1222,6 +1254,7 @@ def plan(prefill_cmd, decode_cmd, host: str, port: int, queue_timeout: float = 6
         "kv_transport": "tcp-localhost",
         "pairing": "any prefill worker to any decode worker",
         "drafter": drafter,
+        "spec": _spec_n(prefill_argv[0]) if prefill_argv else 0,
         "wired": _wired(drafter, len(prefill_argv), len(decode_argv), batch_n, decode_n),
         "not_wired": "the strata qwen4exp GGUF binary, Metal, SYCL, Loop, pictures, --parallel, a separate vision role, the router splitting one worker across cards",
     }

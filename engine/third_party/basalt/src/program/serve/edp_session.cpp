@@ -108,6 +108,32 @@ bool export_blob(basalt::model::ModelSession& sess, int32_t first_token, uint32_
             return false;
         ++sections;
     }
+    if (sess.edp_has_drafter()) {
+        if (const auto r = sess.edp_flush_drafter(pos); !r.ok()) {
+            err = r.message;
+            return false;
+        }
+        std::vector<uint8_t> meta;
+        std::vector<std::vector<uint8_t>> rings;
+        if (const auto r = sess.edp_export_drafter(pos, meta, rings); !r.ok()) {
+            err = r.message;
+            return false;
+        }
+        if (meta.empty() || rings.size() != edp::kDsparkStages) {
+            err = "edp: --spec >= 2 needs DSpark rings in the hand-off";
+            return false;
+        }
+        if (!edp::add(blob, edp::kDsparkMeta, edp::kDsparkMetaLayer, 0, meta.data(),
+                      static_cast<uint32_t>(meta.size()), err))
+            return false;
+        ++sections;
+        for (size_t s = 0; s < rings.size(); ++s) {
+            if (!edp::add(blob, edp::kDsparkRing, static_cast<int16_t>(s), 0, rings[s].data(),
+                          static_cast<uint32_t>(rings[s].size()), err))
+                return false;
+            ++sections;
+        }
+    }
     info.n_sections = sections;
     return edp::finish(blob, info, err, crc_ms_out);
 }
@@ -138,6 +164,8 @@ bool import_blob(basalt::model::ModelSession& sess, const uint8_t* data, size_t 
         return false;
     }
     const edp::Section* running = nullptr;
+    const edp::Section* dspark_meta = nullptr;
+    const edp::Section* dspark_rings[edp::kDsparkStages] = {};
     std::vector<basalt::core::ConversationKv> kv;
     kv.reserve(info.kv_layers);
     for (const edp::Section& s : sections) {
@@ -147,6 +175,26 @@ bool import_blob(basalt::model::ModelSession& sess, const uint8_t* data, size_t 
                 return false;
             }
             running = &s;
+            continue;
+        }
+        if (s.kind == edp::kDsparkMeta) {
+            if (dspark_meta) {
+                err = "edp: a second DSpark meta section";
+                return false;
+            }
+            dspark_meta = &s;
+            continue;
+        }
+        if (s.kind == edp::kDsparkRing) {
+            if (s.layer < 0 || s.layer >= static_cast<int16_t>(edp::kDsparkStages)) {
+                err = "edp: DSpark ring stage is out of range";
+                return false;
+            }
+            if (dspark_rings[s.layer]) {
+                err = "edp: a second DSpark ring for one stage";
+                return false;
+            }
+            dspark_rings[s.layer] = &s;
             continue;
         }
         if (s.kind != edp::kKvLayer) {
@@ -204,6 +252,33 @@ bool import_blob(basalt::model::ModelSession& sess, const uint8_t* data, size_t 
     if (!basalt::core::running_copy_in(rs, running->payload, err)) return false;
     if (const auto r = sess.running_restored(pos, running->payload); !r.ok()) {
         err = r.message;
+        return false;
+    }
+    bool have_drafter = dspark_meta != nullptr;
+    for (uint16_t s = 0; s < edp::kDsparkStages; ++s) have_drafter = have_drafter || dspark_rings[s] != nullptr;
+    if (sess.edp_has_drafter()) {
+        if (!dspark_meta) {
+            err = "edp: --spec >= 2 needs DSpark rings in the hand-off";
+            return false;
+        }
+        const uint8_t* ring_ptr[edp::kDsparkStages] = {};
+        uint32_t ring_n[edp::kDsparkStages] = {};
+        for (uint16_t s = 0; s < edp::kDsparkStages; ++s) {
+            if (!dspark_rings[s]) {
+                err = "edp: DSpark hand-off is missing a stage ring";
+                return false;
+            }
+            ring_ptr[s] = dspark_rings[s]->payload;
+            ring_n[s] = dspark_rings[s]->nbytes;
+        }
+        if (const auto r = sess.edp_import_drafter(pos, dspark_meta->payload, dspark_meta->nbytes, ring_ptr, ring_n,
+                                                   static_cast<int>(edp::kDsparkStages));
+            !r.ok()) {
+            err = r.message;
+            return false;
+        }
+    } else if (have_drafter) {
+        err = "edp: this worker was started with --spec 0 and cannot take DSpark rings";
         return false;
     }
     pos_out = pos;
@@ -444,6 +519,65 @@ bool prefill_prompts_batch(std::vector<basalt::model::ModelSession*>& sessions, 
     return true;
 }
 
+bool token_is_stop(int32_t tok, const std::vector<int64_t>& stop) {
+    for (int64_t s : stop)
+        if (s == tok) return true;
+    return false;
+}
+
+int accepted_drafts(const int32_t* window, const int32_t* rows, int T, int tree_acc) {
+    if (tree_acc >= 0) return tree_acc;
+    int a = 0;
+    while (a < T - 1 && window[a + 1] == rows[a]) ++a;
+    return a;
+}
+
+/// Feed `cur` (not yet in the cache) and, when the session drafts, verify a window of drafts after it.
+/// `rows_out[0..a]` are the picks after the accepted prefix; `a` is the accepted draft count.
+bool verify_from(basalt::model::ModelSession& sess, int32_t cur, int64_t pos,
+                 const basalt::kernels::SamplerParams& sampling, int32_t* rows_out, int& accepted, int64_t& pos_out,
+                 std::string& err) {
+    const int cap = std::max(1, sess.max_window());
+    int n_draft = 0;
+    std::vector<int32_t> window(static_cast<size_t>(cap), 0);
+    std::vector<int32_t> drafts(static_cast<size_t>(cap), 0);
+    std::vector<float> conf(static_cast<size_t>(cap), 0.0f);
+    window[0] = cur;
+    if (cap > 1) {
+        basalt::model::Result dres = sess.draft_begin(cur, pos, cap - 1);
+        if (dres.ok()) dres = sess.draft_end(drafts.data(), conf.data(), cap - 1, n_draft, {});
+        if (!dres.ok() && dres.status != basalt::model::Status::NotImplemented) {
+            err = dres.message;
+            return false;
+        }
+        if (!dres.ok()) n_draft = 0;
+        for (int i = 0; i < n_draft; ++i) window[static_cast<size_t>(i + 1)] = drafts[static_cast<size_t>(i)];
+    }
+    const int T = 1 + n_draft;
+    basalt::model::DecodeRequest dr;
+    dr.tokens = window.data();
+    dr.n_tokens = T;
+    dr.pos = pos;
+    dr.sampling = &sampling;
+    int32_t one = -1;
+    int tree_acc = -1;
+    if (T > 1) {
+        dr.row_tokens = rows_out;
+        dr.tree_accepted = &tree_acc;
+    } else {
+        dr.next_token = &one;
+    }
+    const auto r = sess.decode_window(dr);
+    if (!r.ok()) {
+        err = r.message;
+        return false;
+    }
+    if (T == 1) rows_out[0] = one;
+    accepted = accepted_drafts(window.data(), rows_out, T, tree_acc);
+    pos_out = pos + accepted + 1;
+    return true;
+}
+
 bool decode_continue(basalt::model::ModelSession& sess, const std::vector<int32_t>& prompt_and_first,
                      int start, int max_new, const std::vector<int64_t>& stop, const basalt::kernels::SamplerParams& sampling,
                      int& made, const char*& finish, double& decode_ms, std::string& err) {
@@ -474,30 +608,41 @@ bool decode_continue(basalt::model::ModelSession& sess, const std::vector<int32_
         ++pos;
         cur = out;
     }
-    for (int i = 0; i < max_new; ++i) {
+    const int cap = std::max(1, sess.max_window());
+    std::vector<int32_t> rows(static_cast<size_t>(std::max(cap, 1)), -1);
+    while (made < max_new) {
         basalt::protocol::emit("T %d\n", cur);
         ++made;
-        for (int64_t s : stop)
-            if (s == cur) {
-                finish = "stop";
-                decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-                return true;
-            }
-        if (i + 1 >= max_new) break;
-        basalt::model::DecodeRequest dr;
-        dr.tokens = &cur;
-        dr.n_tokens = 1;
-        dr.pos = pos;
-        int32_t out = -1;
-        dr.next_token = &out;
-        dr.sampling = &sampling;
-        const auto r = sess.decode_window(dr);
-        if (!r.ok()) {
-            err = r.message;
-            return false;
+        if (token_is_stop(cur, stop)) {
+            finish = "stop";
+            decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            return true;
         }
-        ++pos;
-        cur = out;
+        if (made >= max_new) break;
+        int accepted = 0;
+        int64_t next_pos = pos;
+        if (!verify_from(sess, cur, pos, sampling, rows.data(), accepted, next_pos, err)) return false;
+        pos = next_pos;
+        bool done = false;
+        for (int i = 0; i < accepted; ++i) {
+            cur = rows[static_cast<size_t>(i)];
+            basalt::protocol::emit("T %d\n", cur);
+            ++made;
+            if (token_is_stop(cur, stop)) {
+                finish = "stop";
+                done = true;
+                break;
+            }
+            if (made >= max_new) {
+                done = true;
+                break;
+            }
+        }
+        if (done) {
+            decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            return true;
+        }
+        cur = rows[static_cast<size_t>(accepted)];
     }
     decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     return true;
@@ -614,6 +759,81 @@ bool decode_batch_slots(std::vector<DecodeSlot>& slots, const std::vector<int>& 
     return true;
 }
 
+/// After `cur` has been emitted, draft and verify. Extra accepted tokens (not the bonus pick) land in `extra`.
+bool spec_advance_slots(std::vector<DecodeSlot>& slots, const std::vector<int>& which,
+                        std::vector<std::vector<int32_t>>& extra, std::string& err) {
+    extra.assign(which.size(), {});
+    if (which.empty()) return true;
+    const int cap = std::max(1, slots[static_cast<size_t>(which[0])].sess->max_window());
+    if (cap <= 1) return decode_batch_slots(slots, which, err);
+
+    const int n = static_cast<int>(which.size());
+    std::vector<basalt::model::ModelSession*> peers(static_cast<size_t>(n));
+    std::vector<int32_t> anchors(static_cast<size_t>(n));
+    std::vector<int64_t> dpos(static_cast<size_t>(n));
+    std::vector<int> dn(static_cast<size_t>(n), cap - 1);
+    for (int j = 0; j < n; ++j) {
+        DecodeSlot& sl = slots[static_cast<size_t>(which[static_cast<size_t>(j)])];
+        peers[static_cast<size_t>(j)] = sl.sess;
+        anchors[static_cast<size_t>(j)] = sl.cur;
+        dpos[static_cast<size_t>(j)] = sl.dec_pos;
+    }
+    const auto dres = peers[0]->draft_batch(peers.data(), anchors.data(), dpos.data(), dn.data(), n);
+    if (!dres.ok() && dres.status != basalt::model::Status::NotImplemented) {
+        err = dres.message;
+        return false;
+    }
+    const bool drafted = dres.ok();
+    std::vector<std::vector<int32_t>> windows(static_cast<size_t>(n));
+    std::vector<std::vector<int32_t>> rows(static_cast<size_t>(n));
+    std::vector<int> n_draft(static_cast<size_t>(n), 0);
+    std::vector<int> tree_acc(static_cast<size_t>(n), -1);
+    std::vector<basalt::model::DecodeRequest> reqs(static_cast<size_t>(n));
+    for (int j = 0; j < n; ++j) {
+        DecodeSlot& sl = slots[static_cast<size_t>(which[static_cast<size_t>(j)])];
+        windows[static_cast<size_t>(j)].assign(static_cast<size_t>(cap), 0);
+        rows[static_cast<size_t>(j)].assign(static_cast<size_t>(cap), -1);
+        windows[static_cast<size_t>(j)][0] = sl.cur;
+        if (drafted) {
+            std::vector<float> conf(static_cast<size_t>(cap), 0.0f);
+            int got = 0;
+            const auto eres = sl.sess->draft_end(windows[static_cast<size_t>(j)].data() + 1, conf.data(), cap - 1, got, {});
+            if (!eres.ok()) {
+                err = eres.message;
+                return false;
+            }
+            n_draft[static_cast<size_t>(j)] = got;
+        }
+        const int T = 1 + n_draft[static_cast<size_t>(j)];
+        reqs[static_cast<size_t>(j)].tokens = windows[static_cast<size_t>(j)].data();
+        reqs[static_cast<size_t>(j)].n_tokens = T;
+        reqs[static_cast<size_t>(j)].pos = sl.dec_pos;
+        reqs[static_cast<size_t>(j)].sampling = &sl.sampling;
+        if (T > 1) {
+            reqs[static_cast<size_t>(j)].row_tokens = rows[static_cast<size_t>(j)].data();
+            reqs[static_cast<size_t>(j)].tree_accepted = &tree_acc[static_cast<size_t>(j)];
+        } else {
+            reqs[static_cast<size_t>(j)].next_token = rows[static_cast<size_t>(j)].data();
+        }
+    }
+    const auto r = peers[0]->decode_batch(peers.data(), reqs.data(), n);
+    if (!r.ok()) {
+        err = r.message;
+        return false;
+    }
+    for (int j = 0; j < n; ++j) {
+        DecodeSlot& sl = slots[static_cast<size_t>(which[static_cast<size_t>(j)])];
+        const int T = 1 + n_draft[static_cast<size_t>(j)];
+        const int a = accepted_drafts(windows[static_cast<size_t>(j)].data(), rows[static_cast<size_t>(j)].data(), T,
+                                      tree_acc[static_cast<size_t>(j)]);
+        extra[static_cast<size_t>(j)].assign(rows[static_cast<size_t>(j)].begin(),
+                                             rows[static_cast<size_t>(j)].begin() + a);
+        sl.cur = rows[static_cast<size_t>(j)][static_cast<size_t>(a)];
+        sl.dec_pos += a + 1;
+    }
+    return true;
+}
+
 void finish_decode_slot(DecodeSlot& sl, int slot, const char* finish) {
     sl.finish = finish;
     sl.decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.started).count();
@@ -665,7 +885,22 @@ bool decode_pump_window(std::vector<DecodeSlot>& slots, const std::vector<int64_
         }
         advance.push_back(slot);
     }
-    return decode_batch_slots(slots, advance, err);
+    std::vector<std::vector<int32_t>> extra;
+    if (!spec_advance_slots(slots, advance, extra, err)) return false;
+    for (size_t j = 0; j < advance.size(); ++j) {
+        DecodeSlot& sl = slots[static_cast<size_t>(advance[j])];
+        if (!sl.active) continue;
+        for (int32_t tok : extra[j]) {
+            basalt::protocol::emit("BT %d %d\n", advance[j], tok);
+            ++sl.made;
+            const bool stop_here = token_is_stop(tok, stop);
+            if (stop_here || sl.made >= sl.limit) {
+                finish_decode_slot(sl, advance[j], stop_here ? "stop" : "length");
+                break;
+            }
+        }
+    }
+    return true;
 }
 
 struct LineInbox {
@@ -793,27 +1028,22 @@ bool decode_continue_batch(std::vector<DecodeSlot>& slots, const std::vector<int
             advance.push_back(slot);
         }
         if (advance.empty()) break;
-        std::vector<basalt::model::ModelSession*> peers(advance.size());
-        std::vector<basalt::model::DecodeRequest> reqs(advance.size());
-        std::vector<int32_t> outs(advance.size(), -1);
+        std::vector<std::vector<int32_t>> extra;
+        if (!spec_advance_slots(slots, advance, extra, err)) return false;
         for (size_t j = 0; j < advance.size(); ++j) {
             DecodeSlot& sl = slots[static_cast<size_t>(advance[j])];
-            peers[j] = sl.sess;
-            reqs[j].tokens = &sl.cur;
-            reqs[j].n_tokens = 1;
-            reqs[j].pos = sl.dec_pos;
-            reqs[j].next_token = &outs[j];
-            reqs[j].sampling = &sl.sampling;
-        }
-        const auto r = peers[0]->decode_batch(peers.data(), reqs.data(), static_cast<int>(advance.size()));
-        if (!r.ok()) {
-            err = r.message;
-            return false;
-        }
-        for (size_t j = 0; j < advance.size(); ++j) {
-            DecodeSlot& sl = slots[static_cast<size_t>(advance[j])];
-            ++sl.dec_pos;
-            sl.cur = outs[j];
+            for (int32_t tok : extra[j]) {
+                basalt::protocol::emit("BT %d %d\n", advance[j], tok);
+                ++sl.made;
+                bool stop_here = token_is_stop(tok, stop);
+                if (stop_here || sl.made >= sl.limit) {
+                    sl.finish = stop_here ? "stop" : "length";
+                    sl.decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                    basalt::protocol::emit("BDONE %d %d %s %.1f\n", advance[j], sl.made, sl.finish, sl.decode_ms);
+                    sl.active = false;
+                    break;
+                }
+            }
         }
     }
     return true;
@@ -1077,12 +1307,12 @@ int run_edp_session(CommonOptions& o, basalt::model::Started& started) {
     const std::vector<int64_t> stop = o.stop_eos ? o.eos_ids : std::vector<int64_t>{};
 
     if (o.edp_role == 1 && prefill_slots > 1)
-        basalt::log::info("basalt", "EDP role prefill (DS41 hand-off, --spec 0, prefill batch %d)", prefill_slots);
+        basalt::log::info("basalt", "EDP role prefill (DS41 hand-off, --spec %d, prefill batch %d)", o.spec, prefill_slots);
     else if (o.edp_role == 2 && decode_slots > 1)
-        basalt::log::info("basalt", "EDP role decode (DS41 hand-off, --spec 0, decode batch %d)", decode_slots);
+        basalt::log::info("basalt", "EDP role decode (DS41 hand-off, --spec %d, decode batch %d)", o.spec, decode_slots);
     else
-        basalt::log::info("basalt", "EDP role %s (DS41 hand-off, --spec 0)",
-                          o.edp_role == 1 ? "prefill" : "decode");
+        basalt::log::info("basalt", "EDP role %s (DS41 hand-off, --spec %d)",
+                          o.edp_role == 1 ? "prefill" : "decode", o.spec);
     // edp_router.wait_ready requires INFO ... edp=<role> before READY.
     if (o.edp_role == 1 && prefill_slots > 1)
         basalt::protocol::emit("INFO edp=prefill engine=basalt-ds41 edp_prefill_batch=%d\n", prefill_slots);

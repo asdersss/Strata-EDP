@@ -412,21 +412,23 @@ int run_edp_session(CommonOptions& o, basalt::model::Started& started) {
         return 1;
     }
     auto& sess = *started.sessions.front();
+    if (const auto r = sess.prepare(); !r.ok()) {
+        basalt::log::error("basalt", "edp: %s", r.message.c_str());
+        return 1;
+    }
     const auto& desc = started.model->desc();
     const uint32_t n_layers = static_cast<uint32_t>(desc.n_layers);
-    const uint32_t max_ctx = static_cast<uint32_t>(o.max_context);
+    const uint32_t max_ctx = static_cast<uint32_t>(o.max_context > 0 ? o.max_context : started.model->context());
     const uint32_t kv_fmt = kv_format_id(o.kv);
     const int64_t V = desc.n_vocab;
-    std::vector<int64_t> stop = o.stop_eos ? o.eos_ids : std::vector<int64_t>{};
-    if (stop.empty() && o.stop_eos) {
-        // pack defaults come from the adapter when the CLI left eos_ids empty; leave empty = never stop on eos
-    }
+    // startup.cpp fills eos_ids from the pack when --stop-eos is set and the list was empty.
+    const std::vector<int64_t> stop = o.stop_eos ? o.eos_ids : std::vector<int64_t>{};
 
     basalt::log::info("basalt", "EDP role %s (DS41 hand-off, --spec 0)",
                       o.edp_role == 1 ? "prefill" : "decode");
     // edp_router.wait_ready requires INFO ... edp=<role> before READY.
     basalt::protocol::emit("INFO edp=%s engine=basalt-ds41\n", o.edp_role == 1 ? "prefill" : "decode");
-    basalt::protocol::emit("READY %lld stop\n", (long long) o.max_context);
+    basalt::protocol::emit("READY %lld stop\n", (long long) max_ctx);
 
     bool edp_armed = false;
     int64_t edp_pos = 0;

@@ -570,6 +570,7 @@ private:
         int T = 0;
         uint64_t hash = 0;
         int set = -1;
+        int raw_row0 = 0;   // Engram rows into this set's layer slice; packed sequences share the slice at distinct offsets
         std::vector<ngram::PleReader::Ticket> tickets;
         std::vector<uint8_t> open;
     };
@@ -603,9 +604,17 @@ private:
         return host_->engram_raw[r.set].data() + layer * host_->engram_layer;
     }
 
-    // Reads into the set `other` does not hold.
+    // The rows this read owns. A serial chunk starts at the layer slice; a packed sequence starts at its own rows.
+    uint8_t* raw_rows(const EngramReads& r, size_t layer) const {
+        const EngramInfo& en = m_.pack().engram;
+        return raw(r, layer) + (size_t) r.raw_row0 * en.row_bytes;
+    }
+
+    // Reads into the set `other` does not hold. `raw_row0` places the rows inside that set, so several packed
+    // sequences can be in flight together without writing over each other. The reader stores the destination
+    // at issue, so a later sequence must not reuse an earlier sequence's rows.
     void issue_reads(EngramReads& r, const EngramReads& other, const int32_t* tokens, int T, int64_t pos0,
-                     const std::vector<int32_t>& hist) {
+                     const std::vector<int32_t>& hist, int raw_row0 = 0) {
         const EngramInfo& en = m_.pack().engram;
         const int n_cols = en.hash.n_cols();
         finish_reads(r);
@@ -613,6 +622,7 @@ private:
         r.T = T;
         r.hash = engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
         r.set = other.set == 0 ? 1 : 0;
+        r.raw_row0 = raw_row0;
         r.tickets.assign(en.layers.size(), {});
         r.open.assign(en.layers.size(), 1);
         int32_t prev[8] = {0};
@@ -625,7 +635,7 @@ private:
             std::vector<int32_t> ids((size_t) T * n_cols);
             engram_hash(en.hash, (int) k, tokens, T, pos0, pos0 == 0 ? nullptr : prev, ids.data());
             std::vector<uint32_t> rows(ids.begin(), ids.end());
-            r.tickets[k] = m_.engram_reader().issue(rows.data(), rows.size(), raw(r, k));
+            r.tickets[k] = m_.engram_reader().issue(rows.data(), rows.size(), raw_rows(r, k));
         }
     }
 
@@ -657,7 +667,7 @@ private:
         DS_CUDA(cudaStreamWaitEvent(cd.stage_st, cd.stage_free, 0));
         if (nr > 0 && en.row_values == 256 && en.row_bytes == kernels::iq_row_bytes(en.type, 256) &&
             kernels::embed_type_supported(en.type) && raw_bytes <= cd.stage_raw_bytes) {
-            DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
+            DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw_rows(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
             kernels::iq_dequant_f32(en.type, cd.stage_raw, (int64_t) nr * 256, dst, cd.stage_st);
             DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
             return true;
@@ -669,7 +679,7 @@ private:
             DS_CUDA(cudaEventSynchronize(cd.stage_host[q & 1]));
             auto dequant = [&](size_t r0, size_t r1) {
                 for (size_t r = r0; r < r1; ++r)
-                    engram_row_f32(en.type, en.row_values, raw(cur, k) + (p0 + r) * en.row_bytes, rows_f + r * 256);
+                    engram_row_f32(en.type, en.row_values, raw_rows(cur, k) + (p0 + r) * en.row_bytes, rows_f + r * 256);
             };
             const auto dq0 = std::chrono::steady_clock::now();
             {
@@ -1087,8 +1097,11 @@ private:
             for (int i = 0; i < nseq; ++i) {
                 const int take = pack_take_[(size_t) i];
                 if (take <= 0) continue;
+                const int raw_row0 = pack_row0_[(size_t) i] * n_cols;
+                if (host_->engram_layer < (size_t) (raw_row0 + take * n_cols) * en.row_bytes)
+                    return fail("deepseek41: packed Engram rows do not fit the prompt read buffer");
                 issue_reads(reads[(size_t) i], none, seqs[i].tokens + pack_pos_[(size_t) i], take, pack_pos_[(size_t) i],
-                            *seqs[i].hist);
+                            *seqs[i].hist, raw_row0);
             }
         }
 

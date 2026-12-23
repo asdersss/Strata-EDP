@@ -1,7 +1,7 @@
 // src/models/deepseek41/session_prefill_batch.cpp - several prompt bodies through the layers together.
 #include "models/deepseek41/session_internal.hpp"
 
-#include "basalt/models/deepseek41/attn_batch.hpp"
+#include "models/deepseek41/attn_batch.hpp"
 #include "models/deepseek41/prefill_pack.hpp"
 
 namespace basalt::models::deepseek41 {

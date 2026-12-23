@@ -51,11 +51,42 @@ python3 engine/dsv41/edp_cli.py serve \
 `POST /v1/completions` with `"prompt": [<token ids>]` as for Qwen4 EDP.
 Temperature 0 is the path that can match a single `basalt` process.
 
-## GPU memory
+## GPU memory (pro6000, measured)
 
-Peer mode places experts across the worker's cards. A 4-card peer load may still
-spill experts to RAM; measure with `nvidia-smi` and the engine's expert-tier log
-lines. Prefer reporting measured MiB per GPU over assuming a 4+4 layout fits in VRAM.
+Hardware: 8× RTX PRO 6000 Blackwell, 97887 MiB each. Pack:
+`DeepSeek-V4.1-Flash-1214-01.basalt` + part `02`. Commit of the binary under test:
+the EDP branch after rebuild (`basalt` v0.11.0).
+
+Single-engine peer (no EDP), prompt `"Reply with the word ready."`, `--max-new 8`:
+
+| Layout | nvidia-smi peak (MiB) | VRAM experts | RAM experts |
+| --- | --- | --- | --- |
+| 5-card `0,1,2,3,4` | 0: 96498, 1: 8030, 2–4: 90650 each | 84.75 GiB, 121/384 (32%) | **0.0 GiB (0/384)** |
+| 4-card `0,1,2,3` | 0: 96250, 1: 83122, 2–3: 96658 | 84.75 GiB, 121/384 (32%) | **2.1 GiB (3/384)** |
+
+4-card expert cards sit near the device limit (~94 GiB of 95.6 GiB). The spill is
+only three experts per layer. A 3-card decode would spill more, so the smoke used
+**4+4** (desired), not 5+3.
+
+EDP 4+4 (`--edp-role` prefill on `0–3`, decode on `4–7`, `--kv fp8 --spec 0`):
+each role matched the 4-card single-engine footprint (VRAM experts 84.75 GiB /
+121 of 384; RAM experts 2.1 GiB). Loaded: 0/4 ≈96466 MiB, 1/5 ≈83122, 2/3/6/7
+≈96658. After one completion: GPU0 96516, GPU4 96488. Weights are **not** fully
+in VRAM on a 4-card worker; the 2.1 GiB RAM expert tier remains.
+
+## Validation (pro6000)
+
+`edp_cli serve` with the plan above, then:
+
+```sh
+curl -sS http://127.0.0.1:8090/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":[0,128803,19905,418,270,2004,7692,16,128804,128822],"temperature":0,"max_tokens":32}'
+```
+
+Returned `token_ids: [3793, 1]` (text `ready`), matching a single-engine
+`basalt --serve` on four cards with the same ids and greedy settings. Snapshot
+size was 2 911 936 bytes.
 
 ## Limits in this step
 

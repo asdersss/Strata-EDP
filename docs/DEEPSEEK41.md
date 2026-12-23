@@ -1,5 +1,43 @@
 # DeepSeek V4.1-Flash
 
-Strata no longer runs DeepSeek V4.1-Flash. Version 0.2.13 was the last one that set it up and started it.
-Model files you already downloaded stay where they are. When you try to start one, Strata names the folder and its size, so you can delete it if you no longer need it.
-To run a model now, run `strata launch` (or open the app) and choose one of the Qwen models: [MODELS.md](MODELS.md) lists them.
+This tree can run **DeepSeek-V4.1-Flash-1214** from a Native MXFP4 `.basalt` pack.
+The Terminal and the app still refuse a saved DeepSeek config: `strata launch` is unchanged, and Qwen4 still runs on `strata-q4-lite`.
+
+The engine is a vendored copy of [Basalt](https://github.com/jesdga95/basalt) (MIT), built for architecture `deepseek41` only.
+Open part 1 of the pack. The other parts stay in the same folder.
+
+## What you need
+
+- An NVIDIA Blackwell GPU (sm_120). DeepSeek peer mode takes at most five cards.
+- CUDA 13, GCC 13 or newer, CMake 3.24 or newer.
+- The pack `DeepSeek-V4.1-Flash-1214-01.basalt` and `DeepSeek-V4.1-Flash-1214-02.basalt` together.
+- Python 3 with the `regex` package, for the tokenizer.
+
+The Engram table stays on disk (`--ple-io direct`). The baseline turns the DSpark drafter off (`--spec 0`).
+
+## Build
+
+```sh
+tools/dsv41/build_linux.sh
+```
+
+That writes `engine/third_party/basalt/bin/basalt`. Details for one 8-GPU machine: [DEEPSEEK41_PRO6000.md](DEEPSEEK41_PRO6000.md).
+
+## Generate
+
+```sh
+python3 engine/dsv41/strata_dsv41.py \
+  --model /path/to/DeepSeek-V4.1-Flash-1214-01.basalt \
+  --prompt "Reply with the word ready." \
+  --max-new 32 \
+  --gpu 0,1,2,3,4
+```
+
+The program prints the generated text. Token ids go to stderr.
+
+`--raw` tokenizes the prompt as written. Without it, the DeepSeek chat encoder wraps the text as one user turn in chat mode.
+
+## What this step does not do
+
+Prefill/decode disaggregation, batch prefill, streaming, multi-P multi-D, nvfp4 KV, indexer changes and prefix cache are later work.
+The old GGUF engine from Strata 0.2.13 is not restored.

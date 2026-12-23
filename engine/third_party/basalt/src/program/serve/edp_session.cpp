@@ -56,7 +56,8 @@ bool inflate_buf(basalt::core::ConversationBuffer& b, const uint8_t* p, size_t n
 }
 
 bool export_blob(basalt::model::ModelSession& sess, int32_t first_token, uint32_t n_layers, uint32_t max_ctx,
-                 uint32_t kv_format, int64_t pos, std::vector<uint8_t>& blob, std::string& err) {
+                 uint32_t kv_format, int64_t pos, std::vector<uint8_t>& blob, std::string& err,
+                 double* crc_ms_out = nullptr) {
     basalt::core::RunningState rs;
     if (const auto r = sess.running_state(pos, true, rs); !r.ok()) {
         err = r.message;
@@ -103,15 +104,18 @@ bool export_blob(basalt::model::ModelSession& sess, int32_t first_token, uint32_
         ++sections;
     }
     info.n_sections = sections;
-    return edp::finish(blob, info, err);
+    return edp::finish(blob, info, err, crc_ms_out);
 }
 
 bool import_blob(basalt::model::ModelSession& sess, const uint8_t* data, size_t n, uint32_t expect_kv,
                  uint32_t expect_layers, uint32_t max_ctx, int64_t& pos_out, int32_t& token_out,
                  std::string& err) {
+    const auto t_import0 = Clock::now();
     edp::Info info;
     std::vector<edp::Section> sections;
-    if (!edp::open(data, n, info, sections, err)) return false;
+    double crc_ms = 0.0;
+    // One CRC pass only. There is no second walk that re-reads the trailer (unlike an older Qwen4 path).
+    if (!edp::open(data, n, info, sections, err, true, &crc_ms)) return false;
     if (info.kv_format != expect_kv) {
         err = "edp: --kv does not match this hand-off";
         return false;
@@ -199,6 +203,9 @@ bool import_blob(basalt::model::ModelSession& sess, const uint8_t* data, size_t 
     }
     pos_out = pos;
     token_out = info.first_token;
+    const double import_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_import0).count();
+    basalt::log::info("basalt", "EDP imported %zu bytes at position %lld in %.1f ms (crc %.1f ms)", n,
+                      (long long) pos, import_ms, crc_ms);
     return true;
 }
 
@@ -553,8 +560,6 @@ int run_edp_session(CommonOptions& o, basalt::model::Started& started) {
             edp_token = got_token;
             edp_armed = false;
             armed_ids.clear();
-            basalt::log::info("basalt", "EDP imported %zu bytes at position %lld", blob.size(),
-                              (long long) got_pos);
             basalt::protocol::emit("EDP_NEED_ARM %lld %d\n", (long long) edp_pos, edp_token);
             continue;
         }
@@ -630,6 +635,8 @@ int run_edp_session(CommonOptions& o, basalt::model::Started& started) {
             }
             return true;
         };
+        // Solo GEN: print T before export/push so `"stream": true` can leave the first token before the hand-off.
+        // Batched EBATCH: print T after that prompt's push, matching Qwen4 `--edp-prefill-batch`.
         auto push_one = [&](basalt::model::ModelSession& s, const GenReq& q, int32_t first, double prompt_ms,
                             bool framed, int slot_i) -> bool {
             const char* finish = "length";
@@ -639,21 +646,36 @@ int run_edp_session(CommonOptions& o, basalt::model::Started& started) {
                 for (int64_t sid : stop)
                     if (sid == first) finish = "stop";
             }
+            if (!framed && made) basalt::protocol::emit("T %d\n", first);
             std::vector<uint8_t> blob;
             std::string err;
-            if (!export_blob(s, first, n_layers, max_ctx, kv_fmt, static_cast<int64_t>(q.ids.size()), blob, err) ||
-                !edp::tcp_send(q.edp_host, q.edp_port, blob, err)) {
+            double crc_ms = 0.0;
+            const auto t_export0 = Clock::now();
+            if (!export_blob(s, first, n_layers, max_ctx, kv_fmt, static_cast<int64_t>(q.ids.size()), blob, err,
+                             &crc_ms)) {
                 basalt::protocol::emit("ERR EDP push: %s\n", err.c_str());
                 s.kv_trim(0);
                 return false;
             }
+            const double export_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_export0).count();
+            const auto t_xfer0 = Clock::now();
+            if (!edp::tcp_send(q.edp_host, q.edp_port, blob, err)) {
+                basalt::protocol::emit("ERR EDP push: %s\n", err.c_str());
+                s.kv_trim(0);
+                return false;
+            }
+            const double xfer_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_xfer0).count();
             if (framed)
-                basalt::log::info("basalt", "EDP pushed %zu bytes at position %zu (prefill slot %d)", blob.size(),
-                                  q.ids.size(), slot_i);
+                basalt::log::info(
+                    "basalt",
+                    "EDP pushed %zu bytes at position %zu (prefill slot %d, export %.1f ms, crc %.1f ms, transfer %.1f ms)",
+                    blob.size(), q.ids.size(), slot_i, export_ms, crc_ms, xfer_ms);
             else
-                basalt::log::info("basalt", "EDP pushed %zu bytes at position %zu", blob.size(), q.ids.size());
+                basalt::log::info("basalt",
+                                  "EDP pushed %zu bytes at position %zu (export %.1f ms, crc %.1f ms, transfer %.1f ms)",
+                                  blob.size(), q.ids.size(), export_ms, crc_ms, xfer_ms);
             if (framed) basalt::protocol::emit("EITEM %d\n", slot_i);
-            if (made) basalt::protocol::emit("T %d\n", first);
+            if (framed && made) basalt::protocol::emit("T %d\n", first);
             basalt::protocol::emit("EDP_KV %zu %zu %d\n", blob.size(), q.ids.size(), first);
             basalt::protocol::emit("DONE %d %zu %.1f 0.0 %s 0 0 0 0 0\n", made, q.ids.size(), prompt_ms, finish);
             s.kv_trim(0);

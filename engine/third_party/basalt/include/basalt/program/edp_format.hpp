@@ -15,6 +15,7 @@
 //        i32 format, i64 cells, i64 page_size, u64 k_bytes, u64 v_bytes, then k bytes, then v bytes
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -125,7 +126,9 @@ inline bool add(std::vector<uint8_t>& buf, uint16_t kind, int16_t layer, uint16_
     return true;
 }
 
-inline bool finish(std::vector<uint8_t>& buf, const Info& info, std::string& err) {
+// Writes the header and the IEEE CRC-32 trailer (slicing-by-8; same value as zlib.crc32).
+// `crc_ms_out`, when set, receives the CRC time in milliseconds.
+inline bool finish(std::vector<uint8_t>& buf, const Info& info, std::string& err, double* crc_ms_out = nullptr) {
     if (buf.size() < kHeaderBytes) {
         err = "edp: blob has no header";
         return false;
@@ -148,7 +151,11 @@ inline bool finish(std::vector<uint8_t>& buf, const Info& info, std::string& err
     store_u32(h + 52, info.kv_layers);
     store_u32(h + 56, 0);  // ple_hist unused
     store_u32(h + 60, 0);
+    const auto t0 = std::chrono::steady_clock::now();
     put_u32(buf, crc32(buf.data(), buf.size()));
+    if (crc_ms_out) {
+        *crc_ms_out = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
     return true;
 }
 
@@ -160,7 +167,10 @@ struct Section {
     uint32_t nbytes = 0;
 };
 
-inline bool open(const uint8_t* data, size_t n, Info& info, std::vector<Section>& sections, std::string& err) {
+// `check_crc` compares the trailer. A caller that already checked these bytes (or that will not trust
+// a second pass) passes false. Import calls open once, so the default true path is the only CRC read.
+inline bool open(const uint8_t* data, size_t n, Info& info, std::vector<Section>& sections, std::string& err,
+                 bool check_crc = true, double* crc_ms_out = nullptr) {
     sections.clear();
     if (data == nullptr || n < static_cast<size_t>(kHeaderBytes) + 4) {
         err = "edp: blob is too short";
@@ -196,9 +206,18 @@ inline bool open(const uint8_t* data, size_t n, Info& info, std::vector<Section>
         return false;
     }
     const size_t end = n - 4;
-    if (load_u32(data + end) != crc32(data, end)) {
-        err = "edp: CRC mismatch";
-        return false;
+    if (check_crc) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const uint32_t want = crc32(data, end);
+        if (crc_ms_out) {
+            *crc_ms_out = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        }
+        if (load_u32(data + end) != want) {
+            err = "edp: CRC mismatch";
+            return false;
+        }
+    } else if (crc_ms_out) {
+        *crc_ms_out = 0.0;
     }
     size_t at = kHeaderBytes;
     uint32_t seen = 0;

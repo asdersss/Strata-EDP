@@ -16,7 +16,7 @@ are later steps.
 | Prefill | `--serve --edp-role prefill` | Reads the prompt, samples one answer token, pushes a DS41 snapshot on localhost TCP, stops |
 | Prefill batch | add `--edp-prefill-batch N` (2–16) | One prefill worker reads up to N waiting prompts; each body uses that session’s `prefill_chunk`, then the first answer tokens are sampled in one `decode_batch` across the N sessions. One snapshot per prompt |
 | Decode | `--serve --edp-role decode` | Pulls the snapshot, arms the prompt ids, continues generation |
-| Decode batch | add `--edp-decode-batch N` (2–16) | One decode worker admits up to N imported snapshots and continues them together with `decode_batch` windows (`BT` / `BDONE`). A further `EDP_PULL` while every slot is held is refused with `EDP_FULL`. 1 (default) is one sequence |
+| Decode batch | add `--edp-decode-batch N` (1–64) | N>1 is a continuous pump. One decode worker holds up to N imported snapshots. A free slot can take a new hand-off while other slots are still decoding (`BGEN` / `BT` / `BDONE`). A further `EDP_PULL` while every slot is held is refused with `EDP_FULL`. 1 (default) is one sequence with `GEN` / `T` / `DONE` |
 | Off | omit `--edp-role` or `off` | Single-engine serve |
 
 The snapshot uses the same EDP1 envelope as Qwen4 EDP, with model tag `DS41`.
@@ -25,9 +25,11 @@ layers from `save_cells`. Drafter state is not included: both roles need `--spec
 
 Transport and control lines match Qwen4 EDP (`edp_push=`, `EDP_PULL`, `EDP_ARM`,
 `EDP_KV`, `EBATCH`, `EITEM`, `T`, `DONE`, `READY`), so `terminal/serve/edp_router.py` can own the workers.
-Decode batch adds `EBATCH_DECODE`, `BT`, `BDONE` and `EBATCH_DONE` on the decode role
-(same slot tags as basalt’s running-batch path). Qwen4 EDP still keeps decode one
-sequence per worker unless that decode command sets the DeepSeek flag.
+N>1 decode adds `BGEN`, `BSTOP`, `BT` and `BDONE` on the decode role. `EDP_NEED_ARM`
+and `EDP_OK` then carry the slot. `GEN` and `EBATCH_DECODE` are refused on that worker.
+A finished slot prints `BDONE` and frees at once, so the next request can reuse the
+lowest free index. Qwen4 EDP still keeps decode one sequence per worker unless that
+decode command sets the DeepSeek flag.
 
 ## Start
 
@@ -58,10 +60,12 @@ python3 engine/dsv41/edp_cli.py serve \
 For batch prefill, add `--edp-prefill-batch 2` (or up to 16) on the **prefill** command only.
 `strata edp plan` / `edp_cli.py plan` then prints `prefill_batch`. A lone waiting request still uses the single-prompt path after `--prefill-batch-wait` (0.02 s unless you set it).
 
-For concurrent decode, add `--edp-decode-batch 2` (or up to 16) on the **decode** command only.
-The plan prints `decode_batch`. The router waits `--decode-batch-wait` (0.02 s unless you set it)
-for more ready hand-offs, then one decode worker pulls and arms each, runs `EBATCH_DECODE`,
-and streams `BT` / `BDONE` per slot. A lone ready request still uses the single-GEN path.
+For concurrent decode, add `--edp-decode-batch 2` (or up to 64) on the **decode** command only.
+The plan prints `decode_batch`. N=1 keeps the single-GEN path. N>1 does not wait to form a
+closed batch: each ready hand-off waits for a free slot, then the router sends `EDP_PULL`,
+`EDP_ARM` and `BGEN` for that slot and reads that slot’s `BT` / `BDONE`. Another request may
+pull into a different free slot while the first is still decoding. `--decode-batch-wait` is
+kept and is not required for admission.
 
 `POST /v1/completions` with `"prompt": [<token ids>]` as for Qwen4 EDP.
 Temperature 0 is the path that can match a single `basalt` process.

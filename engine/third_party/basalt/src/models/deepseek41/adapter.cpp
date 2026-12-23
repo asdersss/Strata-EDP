@@ -106,8 +106,8 @@ public:
             basalt::log::error("basalt deepseek41", "--edp-prefill-batch must be 1 to 16");
             return 2;
         }
-        if (o.edp_decode_batch < 1 || o.edp_decode_batch > 16) {
-            basalt::log::error("basalt deepseek41", "--edp-decode-batch must be 1 to 16");
+        if (o.edp_decode_batch < 1 || o.edp_decode_batch > kMaxRows) {
+            basalt::log::error("basalt deepseek41", "--edp-decode-batch must be 1 to 64");
             return 2;
         }
         if (o.edp_prefill_batch > 1) {
@@ -147,7 +147,7 @@ public:
             }
             if (o.edp_role == 2 && o.edp_decode_batch <= 1 && (o.batch > 1 || o.max_running > 1 || o.edp_prefill_batch > 1)) {
                 basalt::log::error("basalt deepseek41",
-                                   "--edp-role decode: one sequence unless --edp-decode-batch N (2..16)");
+                                   "--edp-role decode: one sequence unless --edp-decode-batch N (2..64)");
                 return 2;
             }
             if (o.edp_role == 1 && o.edp_prefill_batch <= 1 && (o.batch > 1 || o.max_running > 1 || o.edp_decode_batch > 1)) {

@@ -1,9 +1,12 @@
-"""CPU checks for DeepSeek EDP batch-prefill and decode-batch planning. No GPU."""
+"""CPU checks for DeepSeek EDP batch-prefill and continuous decode-batch. No GPU."""
 from __future__ import annotations
 
+import os
 import queue
 import sys
+import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -107,10 +110,13 @@ class Ds41BatchPlanTest(unittest.TestCase):
         self.assertEqual(edp_router.decode_group_size(3, 4), 3)
         self.assertEqual(edp_router.decode_group_size(5, 2), 2)
         self.assertEqual(edp_router.decode_group_size(2, 0), 1)
+        self.assertEqual(
+            edp_router.decode_batch_n(["basalt", "--serve", "--edp-role", "decode", "--edp-decode-batch", "64"]),
+            64)
         with self.assertRaises(edp_router.RouterError):
             edp_router.decode_batch_n(["basalt", "--serve", "--edp-role", "decode", "--edp-decode-batch", "0"])
         with self.assertRaises(edp_router.RouterError):
-            edp_router.decode_batch_n(["basalt", "--serve", "--edp-role", "decode", "--edp-decode-batch", "17"])
+            edp_router.decode_batch_n(["basalt", "--serve", "--edp-role", "decode", "--edp-decode-batch", "65"])
 
     def test_decode_batch_reply_groups_by_slot(self):
         framed = [
@@ -170,6 +176,13 @@ class DecodeBatchFramingTest(unittest.TestCase):
                 return f"{kind} {slot} {pos} {token}"
             return f"{kind} {pos} {token}"
 
+        def lowest_free() -> int:
+            for index, slot in enumerate(slots):
+                if slot is None:
+                    return index
+            slots.append(None)
+            return len(slots) - 1
+
         def worker() -> None:
             outbound.put("INFO engine=edp-fake edp=decode")
             outbound.put("READY 8192 stop")
@@ -182,8 +195,9 @@ class DecodeBatchFramingTest(unittest.TestCase):
                     _verb, host, port_s = line.split()
                     blob = wire.pull_blob(host, int(port_s), 5)
                     info = fmt.snapshot_info(blob)
-                    slots.append({"info": info, "ids": None, "armed": False})
-                    pending["i"] = len(slots) - 1
+                    index = lowest_free()
+                    slots[index] = {"info": info, "ids": None, "armed": False}
+                    pending["i"] = index
                     outbound.put(arm_line("EDP_NEED_ARM", pending["i"], info["pos"], info["first_token"]))
                 elif line.startswith("EDP_ARM "):
                     ids = [int(x) for x in line.split(" ", 1)[1].split(",")]
@@ -198,25 +212,15 @@ class DecodeBatchFramingTest(unittest.TestCase):
                     outbound.put("T 12")
                     outbound.put("DONE 2 5 1.0 2.0 length 0 0 4 0 0")
                     slots.clear()
-                elif line.startswith("EBATCH_DECODE "):
-                    n = int(line.split()[1])
-                    gens = []
-                    for _ in range(n):
-                        nxt = inbound.get()
-                        seen.append(nxt)
-                        gens.append(nxt)
-                    if n == 1:
-                        outbound.put("T 11")
-                        outbound.put("T 12")
-                        outbound.put("DONE 2 5 1.0 2.0 length 0 0 4 0 0")
-                        outbound.put("EBATCH_DONE 1")
-                    else:
-                        for index in range(n):
-                            outbound.put(f"BT {index} 11")
-                            outbound.put(f"BT {index} 12")
-                            outbound.put(f"BDONE {index} 2 length 1.0")
-                        outbound.put(f"EBATCH_DONE {n}")
-                    slots.clear()
+                elif line.startswith("BGEN "):
+                    slot = int(line.split()[1])
+                    outbound.put(f"BT {slot} 11")
+                    outbound.put(f"BT {slot} 12")
+                    outbound.put(f"BDONE {slot} 2 length 1.0")
+                    if 0 <= slot < len(slots):
+                        slots[slot] = None
+                elif line.startswith("EBATCH_DECODE ") or line.startswith("BSTOP "):
+                    outbound.put("ERR EDP decode batch: use BGEN <slot> <max_new> [key=value ...] <ids>")
                 else:
                     outbound.put("ERR unexpected " + line.split()[0])
 
@@ -249,9 +253,9 @@ class DecodeBatchFramingTest(unittest.TestCase):
         self.assertEqual(results[1]["token_ids"], [9, 11, 12])
         self.assertEqual(got[0], [11, 12])
         self.assertEqual(got[1], [11, 12])
-        self.assertEqual(seen[4], "EBATCH_DECODE 2")
-        self.assertTrue(seen[5].startswith("GEN "))
-        self.assertTrue(seen[6].startswith("GEN "))
+        self.assertTrue(any(line.startswith("BGEN ") for line in seen))
+        self.assertFalse(any(line.startswith("EBATCH_DECODE ") for line in seen))
+        self.assertFalse(any(line.startswith("GEN ") for line in seen))
 
     def test_decode_batch_phase_n1_uses_solo_gen(self):
         seen: list[str] = []
@@ -263,6 +267,178 @@ class DecodeBatchFramingTest(unittest.TestCase):
         self.assertEqual(results[0]["token_ids"], [7, 11, 12])
         self.assertFalse(any(line.startswith("EBATCH_DECODE ") for line in seen))
         self.assertTrue(any(line.startswith("GEN ") for line in seen))
+
+
+def _spawn_worker(role: str, log_path: str, extra: list[str] | None = None):
+    argv = [sys.executable, "-u", str(ROOT / "terminal" / "serve" / "edp_fake_worker.py"), role, log_path]
+    if extra:
+        argv.extend(extra)
+    engine = edp_router.SubprocessEngine(argv)
+    edp_router.wait_ready(engine, 5, role)
+    return argv, engine
+
+
+class ContinuousDecodeProcessTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="edp-decode-batch-")
+        self.addCleanup(lambda: os.path.exists(self.tmp) and __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        self._old_delay = os.environ.get("EDP_FAKE_BT_DELAY")
+        os.environ["EDP_FAKE_BT_DELAY"] = "0.25"
+
+    def tearDown(self):
+        if self._old_delay is None:
+            os.environ.pop("EDP_FAKE_BT_DELAY", None)
+        else:
+            os.environ["EDP_FAKE_BT_DELAY"] = self._old_delay
+
+    def _router(self, decode_n: int):
+        log_p = os.path.join(self.tmp, "prefill.log")
+        log_d = os.path.join(self.tmp, "decode.log")
+        argv_p, prefill = _spawn_worker("prefill", log_p)
+        argv_d, decode = _spawn_worker("decode", log_d, ["--edp-decode-batch", str(decode_n)])
+        router = edp_router.Router(
+            prefill, decode, {1}, 8, 1, "", 8,
+            prefills=[edp_router.Worker("prefill", 0, prefill, argv_p)],
+            decodes=[edp_router.Worker("decode", 0, decode, argv_d)],
+        )
+        self.addCleanup(router.close)
+        return router, log_d
+
+    def test_plan_accepts_64_and_refuses_65(self):
+        pre = "basalt --serve --edp-role prefill --model a.basalt --gpu 0"
+        ok = "basalt --serve --edp-role decode --edp-decode-batch 64 --model a.basalt --gpu 1"
+        plan = edp_router.plan(pre, ok, "127.0.0.1", 8090)
+        self.assertEqual(plan["decode_batch"], 64)
+        bad = "basalt --serve --edp-role decode --edp-decode-batch 65 --model a.basalt --gpu 1"
+        with self.assertRaises(edp_router.RouterError) as ctx:
+            edp_router.plan(pre, bad, "127.0.0.1", 8090)
+        self.assertIn("1 to 64", str(ctx.exception))
+
+    def test_request_joins_mid_decode(self):
+        router, log_d = self._router(2)
+        started = threading.Event()
+        first_done = threading.Event()
+        results = {}
+        errors = []
+
+        def run(name, prompt):
+            try:
+                if name == "a":
+                    started.set()
+                results[name] = router.generate({"prompt": prompt, "max_tokens": 4, "temperature": 0})
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+            finally:
+                if name == "a":
+                    first_done.set()
+
+        a = threading.Thread(target=run, args=("a", [1, 2, 3]))
+        a.start()
+        self.assertTrue(started.wait(5))
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            text = Path(log_d).read_text(encoding="utf-8")
+            if "BGEN 0" in text:
+                break
+            time.sleep(0.01)
+        else:
+            self.fail("the first request did not start a decode slot")
+        b = threading.Thread(target=run, args=("b", [9, 9, 9]))
+        b.start()
+        b.join(8)
+        a.join(8)
+        self.assertEqual(errors, [])
+        self.assertEqual(results["a"]["choices"][0]["token_ids"][1], results["a"]["choices"][0]["token_ids"][0])
+        self.assertEqual(results["b"]["choices"][0]["token_ids"][2], 12)
+        log = Path(log_d).read_text(encoding="utf-8")
+        self.assertIn("BGEN 1", log)
+        self.assertLess(log.index("BGEN 1"), log.index("BDONE 0"))
+        self.assertTrue(first_done.is_set())
+
+    def test_slot_reused_after_bdone(self):
+        router, log_d = self._router(2)
+        first = router.generate({"prompt": [1, 2, 3], "max_tokens": 4, "temperature": 0})
+        second = router.generate({"prompt": [4, 5, 6], "max_tokens": 4, "temperature": 0})
+        self.assertEqual(first["choices"][0]["token_ids"][2], 12)
+        self.assertEqual(second["choices"][0]["token_ids"][2], 12)
+        log = Path(log_d).read_text(encoding="utf-8")
+        self.assertEqual(log.count("BGEN 0"), 2)
+        self.assertNotIn("BGEN 1", log)
+        self.assertIn("PULL slot 0", log)
+
+    def test_full_then_succeeds_after_free(self):
+        router, log_d = self._router(2)
+        hold = threading.Barrier(3)
+        errors = []
+        bodies = []
+
+        def run(prompt):
+            try:
+                hold.wait(5)
+                bodies.append(router.generate({"prompt": prompt, "max_tokens": 4, "temperature": 0}))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=run, args=([i + 1, i + 2, i + 3],)) for i in range(3)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(bodies), 3)
+        for body in bodies:
+            self.assertEqual(body["choices"][0]["token_ids"][2], 12)
+        log = Path(log_d).read_text(encoding="utf-8")
+        self.assertGreaterEqual(log.count("BGEN "), 3)
+
+        # Direct protocol: fill both slots, a further PULL is EDP_FULL, then a free slot accepts again.
+        log_direct = os.path.join(self.tmp, "decode-full.log")
+        _argv, engine = _spawn_worker("decode", log_direct, ["--edp-decode-batch", "2"])
+        self.addCleanup(engine.close)
+        blobs = []
+        for token, ids in ((7, [1, 2, 3]), (9, [4, 5, 6]), (11, [7, 8, 9])):
+            blobs.append((_pre(ids, token), ids, token))
+
+        def pull_arm_bgen(pre, ids, token):
+            listener = edp_router.listen_localhost()
+            port = listener.getsockname()[1]
+            box = {}
+
+            def serve():
+                conn, _addr = listener.accept()
+                try:
+                    edp_router.send_blob(conn, pre["blob"])
+                finally:
+                    conn.close()
+
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            engine.send(f"EDP_PULL 127.0.0.1 {port}")
+            need = engine.read_until(("EDP_NEED_ARM ",), 5)[-1]
+            thread.join(5)
+            listener.close()
+            slot = int(need.split()[1])
+            engine.send("EDP_ARM " + ",".join(str(i) for i in ids))
+            engine.read_until(("EDP_OK ",), 5)
+            engine.send(f"BGEN {slot} 3 " + ",".join(str(i) for i in list(ids) + [token]))
+            return slot
+
+        slot0 = pull_arm_bgen(*blobs[0])
+        slot1 = pull_arm_bgen(*blobs[1])
+        self.assertEqual({slot0, slot1}, {0, 1})
+        engine.send("EDP_PULL 127.0.0.1 9")
+        err = engine.readline(5)
+        self.assertTrue(err.startswith("ERR EDP_FULL"), err)
+        deadline = time.monotonic() + 5
+        saw_done = False
+        while time.monotonic() < deadline:
+            line = engine.readline(5)
+            if line.startswith("BDONE "):
+                saw_done = True
+                break
+        self.assertTrue(saw_done)
+        slot2 = pull_arm_bgen(*blobs[2])
+        self.assertIn(slot2, (0, 1))
 
 
 if __name__ == "__main__":

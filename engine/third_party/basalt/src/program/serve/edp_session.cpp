@@ -395,8 +395,10 @@ bool prefill_prompts_batch(std::vector<basalt::model::ModelSession*>& sessions, 
     prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     size_t tok = 0;
     for (const GenReq& q : qs) tok += q.ids.size();
-    basalt::protocol::emit("PP %d %zu %.0f %.1f\n", n, tok, prompt_ms,
-                           prompt_ms > 0 ? 1000.0 * (double) tok / prompt_ms : 0.0);
+    // Do not emit PP on the protocol pipe: edp_router groups a batch reply by EITEM, and a
+    // leading PP line is counted as an extra prompt. Solo GEN still prints PP as before.
+    basalt::log::info("basalt", "EDP prefill batch %d: %zu tokens in %.0f ms (%.1f tok/s)", n, tok, prompt_ms,
+                      prompt_ms > 0 ? 1000.0 * (double) tok / prompt_ms : 0.0);
     return true;
 }
 

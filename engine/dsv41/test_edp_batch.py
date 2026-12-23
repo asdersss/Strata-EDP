@@ -64,6 +64,17 @@ class Ds41BatchPlanTest(unittest.TestCase):
             edp_router.plan(pre, dec, "127.0.0.1", 8090)
         self.assertIn("8", str(ctx.exception))
 
+    def test_prefill_group_take_respects_tokens_and_off(self):
+        short = [[1] * 8, [2] * 8, [3] * 8]
+        self.assertEqual(edp_router.prefill_group_take(short, 1), 1)
+        self.assertEqual(edp_router.prefill_group_take(short, 2), 2)
+        long = [[1] * 5000, [2] * 5000, [3] * 8]
+        self.assertEqual(edp_router.prefill_group_take(long, 16, 8192), 1)
+        mixed = [[1] * 40, [2] * 40, [3] * 40]
+        self.assertEqual(edp_router.prefill_group_take(mixed, 16, 100), 2)
+        alone = [[1] * 9000, [2] * 4]
+        self.assertEqual(edp_router.prefill_group_take(alone, 16, 8192), 1)
+
     def test_solo_plan_stays_batch_one(self):
         pre = "basalt --serve --edp-role prefill --model a.basalt --gpu 0"
         dec = "basalt --serve --edp-role decode --model a.basalt --gpu 1"

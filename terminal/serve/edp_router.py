@@ -1000,12 +1000,51 @@ def prefill_batch_n(argv) -> int:
     return n
 
 
+# Body tokens one DeepSeek packed prefill holds. Matches the engine home chunk.
+PREFILL_PACK_TOKENS = 8192
+
+
+def prefill_body_tokens(ids) -> int:
+    """Prompt tokens minus the last one, which the first-token window feeds."""
+    n = len(ids) if ids is not None else 0
+    return n - 1 if n > 0 else 0
+
+
 def prefill_group_size(n_waiting: int, worker_batch: int) -> int:
     """How many of the waiting prompts one prefill worker takes. 1 unless that worker opted in."""
     if n_waiting < 1:
         return 0
     cap = worker_batch if isinstance(worker_batch, int) and worker_batch > 1 else 1
     return min(int(n_waiting), cap)
+
+
+def prefill_group_take(prompts, worker_batch: int, token_budget: int = PREFILL_PACK_TOKENS) -> int:
+    """How many waiting prompts, in order, fit one packed pass.
+
+    `prompts` is a sequence of token-id lists. Cap <= 1 stays one prompt. A body
+    longer than the token budget still runs, alone. The walk stops before a
+    prompt that would pass the budget, so a later shorter prompt waits for the
+    next batch rather than jumping the queue.
+    """
+    if not prompts:
+        return 0
+    cap = worker_batch if isinstance(worker_batch, int) and worker_batch > 1 else 1
+    if cap <= 1:
+        return 1
+    budget = token_budget if token_budget and token_budget > 0 else PREFILL_PACK_TOKENS
+    taken = 0
+    tokens = 0
+    for ids in prompts:
+        if taken >= cap:
+            break
+        body = max(1, prefill_body_tokens(ids))
+        if taken > 0 and tokens + body > budget:
+            break
+        taken += 1
+        tokens += body
+        if body > budget:
+            break
+    return taken
 
 
 def decode_batch_n(argv) -> int:
@@ -1795,12 +1834,17 @@ class Router:
             cap = max(1, self.prefill_pool.max_prefill_batch())
             deadline = time.monotonic() + self.prefill_batch_wait
             with self._batch_lock:
-                while len(self._batch_q) < cap:
+                while True:
+                    waiting = [job.ids for job in self._batch_q]
+                    take = prefill_group_take(waiting, cap)
+                    # A full request count, or a token budget that already left someone waiting, starts now.
+                    if take < len(waiting) or len(self._batch_q) >= cap:
+                        break
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
                     self._batch_cv.wait(remaining)
-                n = prefill_group_size(len(self._batch_q), cap)
+                n = prefill_group_take([job.ids for job in self._batch_q], cap)
                 for _ in range(n):
                     item = self._batch_q.popleft()
                     item.claimed = True
@@ -1811,7 +1855,7 @@ class Router:
                 return
             hint = group[0].ids if group else None
             worker = self.prefill_pool.acquire(hint)
-            keep = prefill_group_size(len(group), worker.prefill_batch)
+            keep = prefill_group_take([job.ids for job in group], worker.prefill_batch)
             extra = group[keep:]
             group = group[:keep]
             if extra:

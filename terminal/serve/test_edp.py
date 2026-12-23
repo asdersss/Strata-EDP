@@ -765,6 +765,9 @@ class Router(unittest.TestCase):
         self.assertEqual(rt.prefill_group_size(3, 4), 3)
         self.assertEqual(rt.prefill_group_size(5, 2), 2)
         self.assertEqual(rt.prefill_group_size(2, 0), 1)
+        self.assertEqual(rt.prefill_group_take([[1, 2, 3], [4, 5, 6]], 1), 1)
+        self.assertEqual(rt.prefill_group_take([[1, 2, 3], [4, 5, 6]], 4), 2)
+        self.assertEqual(rt.prefill_group_take([[1] * 5000, [2] * 5000], 8, 8192), 1)
         refused = [
             ("strata-q4-lite --serve --edp-role prefill --model a.strata --edp-prefill-batch 4 --mtp m.strata",
              "strata-q4-lite --serve --edp-role decode --model a.strata --mtp m.strata"),

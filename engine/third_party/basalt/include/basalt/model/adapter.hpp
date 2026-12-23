@@ -199,6 +199,25 @@ public:
     virtual ~ModelSession() = default;
     virtual Result decode_window(const DecodeRequest& r) = 0;
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
+    /// Several sessions' prompt bodies in one pass through the layers. `tokens[i]` holds `n[i]` body
+    /// tokens of `sessions[i]` (this session first). Each session ends as after its own prefill_chunk
+    /// of those tokens from position 0. `token_budget` caps the packed rows (0: the model's default).
+    /// The default reads each body with prefill_chunk. A model that cannot pack returns that default.
+    /// Status Refused: there was no room to pack; the caller reads the bodies one at a time.
+    virtual Result prefill_bodies_batch(ModelSession* const* sessions, const int32_t* const* tokens, const int* n,
+                                        int nseq, int token_budget) {
+        (void) token_budget;
+        for (int i = 0; i < nseq; ++i) {
+            PrefillRequest r;
+            r.tokens = tokens[i];
+            r.n_tokens = n[i];
+            r.pos = 0;
+            r.rows_after = 0;
+            r.total_tokens = n[i] + 1;
+            if (Result got = sessions[i]->prefill_chunk(r); !got.ok()) return got;
+        }
+        return {};
+    }
     /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute
     /// positions) or at the read's end, each on a worker thread beside the other sessions' decode windows, so the model's
     /// prefill_chunk makes its card current itself and shares no scratch with decode windows; 0: reads stay exclusive.

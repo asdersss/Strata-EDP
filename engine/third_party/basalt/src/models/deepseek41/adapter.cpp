@@ -112,15 +112,15 @@ public:
             return 2;
         }
         if (o.edp_prefill_batch > 1) {
-            if (o.edp_role != 1) {
-                basalt::log::error("basalt deepseek41", "--edp-prefill-batch belongs on --serve --edp-role prefill");
+            if (o.edp_role == 2) {
+                basalt::log::error("basalt deepseek41", "--edp-prefill-batch does not belong on --edp-role decode");
                 return 2;
             }
             if (!o.serve) {
                 basalt::log::error("basalt deepseek41", "--edp-prefill-batch needs --serve");
                 return 2;
             }
-            // N sessions for the joint first-token decode_batch.
+            // N sessions: packed prompt bodies, then one first-token decode_batch.
             o.max_running = o.edp_prefill_batch;
             o.batch = o.edp_prefill_batch;
         }

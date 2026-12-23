@@ -43,11 +43,14 @@ The program prints the generated text. Token ids go to stderr.
 `--serve --edp-role prefill|decode` on the basalt binary hands KV/running state from a
 prefill process to a decode process over localhost TCP (DS41 snapshot). Prefill may add
 `--edp-prefill-batch N` (2–16) so one worker reads several prompts and samples their first
-tokens in one `decode_batch`. See [DEEPSEEK41_EDP.md](DEEPSEEK41_EDP.md). Off by default;
-Qwen4 EDP and `strata launch` stay as they are.
+tokens in one `decode_batch`. Decode may add `--edp-decode-batch N` (1–64) so one worker
+admits up to N imported snapshots. N>1 is a continuous pump: a free slot can join while
+others are still decoding. See
+[DEEPSEEK41_EDP.md](DEEPSEEK41_EDP.md). Off by default; Qwen4 EDP and `strata launch` stay
+as they are.
 
 ## What this tree does not do yet
 
 Multi-P multi-D beyond the existing router pool, nvfp4 KV, indexer changes and prefix cache are later work.
-Streaming output and CRC timing for the DeepSeek P/D path are in [DEEPSEEK41_EDP.md](DEEPSEEK41_EDP.md).
-The old GGUF engine from Strata 0.2.13 is not restored.
+Streaming, CRC timing, batch prefill, concurrent decode and the pro6000 v2 numbers are in
+[DEEPSEEK41_EDP.md](DEEPSEEK41_EDP.md). The old GGUF engine from Strata 0.2.13 is not restored.

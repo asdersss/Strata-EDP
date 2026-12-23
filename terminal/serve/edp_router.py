@@ -12,9 +12,13 @@ so the next prompt can be read during that check and while another answer is sti
 The workers are `strata-q4-lite --serve --edp-role prefill|decode`. This process does not load
 the model. Each worker is one sequence unless the prefill command sets `--edp-prefill-batch N`
 (2 to 16). That opt-in reads up to N queued prompts in one prefill and pushes one snapshot per
-prompt. Decode stays one sequence. The snapshot is the same bytes as a single pair, including
-MTP or DFlash2 when every worker was started with that drafter. The batch flag does not run with
-a drafter or with `--layer-split`. Temperature 0 is the path that can match a single engine.
+prompt. Decode stays one sequence on Qwen4. A DeepSeek/basalt decode command may set
+`--edp-decode-batch N` (1 to 64): N>1 is a continuous decode pump. That worker holds up to N
+imported snapshots; a new request joins a free slot while others are still decoding. Qwen4 stays
+one sequence unless that flag is on a DeepSeek/basalt decode cmd.
+The snapshot is the same bytes as a single pair, including MTP or DFlash2 when every worker
+was started with that drafter. The prefill batch flag does not run with a drafter or with
+`--layer-split`. Temperature 0 is the path that can match a single engine.
 A sampled decode worker starts its own random stream, so later tokens are not the single engine's sequence.
 
 A request with `"stream": true` is server-sent events. Each `T` line is written to the client when
@@ -163,6 +167,24 @@ def _numbers(line: str, n: int) -> list[int]:
         return [int(float(p)) if "." in p else int(p) for p in parts[1:1 + n]]
     except ValueError as e:
         raise RouterError(f"bad line from the worker: {line}") from e
+
+
+def _arm_fields(line: str) -> tuple[int | None, int, int]:
+    """NEED_ARM / EDP_OK: solo is `<pos> <token>`, batch is `<slot> <pos> <token>`."""
+    parts = line.split()
+    if len(parts) == 3:
+        pos, token = _numbers(line, 2)
+        return None, pos, token
+    if len(parts) >= 4:
+        slot, pos, token = _numbers(line, 3)
+        return slot, pos, token
+    raise RouterError(f"short line from the worker: {line}")
+
+
+def _bgen(slot: int, max_new: int, ids: list[int], sampling: dict) -> str:
+    """Start one armed decode slot. `ids` are the prompt plus the hand-off first token."""
+    gen = _gen(max_new, ids, sampling, None)
+    return f"BGEN {int(slot)} " + gen[4:]
 
 
 def _gen(max_new: int, ids: list[int], sampling: dict, push: str | None) -> str:
@@ -441,11 +463,8 @@ def prefill_batch_phase(prefill: LineEngine, requests: list[tuple[list[int], int
     return out
 
 
-def decode_phase(decode: LineEngine, token_ids: list[int], max_new: int, sampling: dict, timeout: float, pre: dict, on_token=None) -> dict:
-    """Install this request's blob on this decode worker and finish the answer. The blob is not shared."""
-    info = pre["info"]
-    blob = pre["blob"]
-    token = pre["token"]
+def _serve_and_pull(decode: LineEngine, blob: bytes, timeout: float) -> str:
+    """Hand this snapshot to the decode worker and return the NEED_ARM line."""
     out = listen_localhost()
     oport = out.getsockname()[1]
     caught: list = []
@@ -480,14 +499,32 @@ def decode_phase(decode: LineEngine, token_ids: list[int], max_new: int, samplin
         raise RouterError("the decode worker did not take the hand-off")
     if caught:
         raise RouterError(str(caught[0]))
-    need_pos, need_token = _numbers(need[-1], 2)
+    return need[-1]
+
+
+def _arm_handoff(decode: LineEngine, token_ids: list[int], timeout: float, info: dict, token: int,
+                 need_line: str) -> int | None:
+    """Check NEED_ARM, send EDP_ARM, check EDP_OK. Returns the slot when the worker named one."""
+    slot, need_pos, need_token = _arm_fields(need_line)
     if need_pos != info["pos"] or need_token != token:
         raise RouterError("the decode worker did not accept this hand-off")
     decode.send("EDP_ARM " + ",".join(str(int(i)) for i in token_ids))
     ok = decode.read_until(("EDP_OK ",), timeout)
-    ok_pos, ok_token = _numbers(ok[-1], 2)
+    ok_slot, ok_pos, ok_token = _arm_fields(ok[-1])
     if ok_pos != info["pos"] or ok_token != token:
         raise RouterError("the decode worker did not arm this hand-off")
+    if slot is not None and ok_slot is not None and slot != ok_slot:
+        raise RouterError("the decode worker armed a different slot")
+    return slot if slot is not None else ok_slot
+
+
+def decode_phase(decode: LineEngine, token_ids: list[int], max_new: int, sampling: dict, timeout: float, pre: dict, on_token=None) -> dict:
+    """Install this request's blob on this decode worker and finish the answer. The blob is not shared."""
+    info = pre["info"]
+    blob = pre["blob"]
+    token = pre["token"]
+    need_line = _serve_and_pull(decode, blob, timeout)
+    _arm_handoff(decode, token_ids, timeout, info, token, need_line)
     decode.send(_gen(max_new - 1, list(token_ids) + [token], sampling, None))
     sent = 0
 
@@ -513,6 +550,394 @@ def decode_phase(decode: LineEngine, token_ids: list[int], max_new: int, samplin
     answer.extend(_tokens_of(dlines))
     finish = "stop" if reason == "stop" else "length"
     return {"token_ids": answer, "finish": finish, "info": info, "bytes": len(blob)}
+
+
+def _decode_batch_item_lines(lines: list[str]) -> tuple[dict[int, dict], int | None]:
+    """Group a decode-batch reply by slot. BT tokens and the BDONE line stay with that slot."""
+    items: dict[int, dict] = {}
+    done_n = None
+    for line in lines:
+        if line.startswith("EBATCH_DONE "):
+            done_n = _numbers(line, 1)[0]
+            break
+        if line.startswith("BT "):
+            parts = line.split()
+            if len(parts) < 3:
+                raise RouterError(f"short line from the worker: {line}")
+            try:
+                slot = int(parts[1])
+                tokens = [int(float(p)) if "." in p else int(p) for p in parts[2:]]
+            except ValueError as exc:
+                raise RouterError(f"bad line from the worker: {line}") from exc
+            item = items.setdefault(slot, {"tokens": [], "made": None, "finish": None, "lines": []})
+            item["tokens"].extend(tokens)
+            item["lines"].append(line)
+            continue
+        if line.startswith("BDONE "):
+            parts = line.split()
+            if len(parts) < 4:
+                raise RouterError(f"short line from the worker: {line}")
+            try:
+                slot = int(parts[1])
+                made = int(parts[2])
+            except ValueError as exc:
+                raise RouterError(f"bad line from the worker: {line}") from exc
+            item = items.setdefault(slot, {"tokens": [], "made": None, "finish": None, "lines": []})
+            item["made"] = made
+            item["finish"] = parts[3]
+            item["lines"].append(line)
+    return items, done_n
+
+
+def _bt_tokens(line: str) -> tuple[int, list[int]]:
+    parts = line.split()
+    if len(parts) < 3:
+        raise RouterError(f"short line from the worker: {line}")
+    try:
+        slot = int(parts[1])
+        tokens = [int(float(p)) if "." in p else int(p) for p in parts[2:]]
+    except ValueError as exc:
+        raise RouterError(f"bad line from the worker: {line}") from exc
+    return slot, tokens
+
+
+class _SlotWait:
+    """One in-flight BGEN. The demux thread fills tokens and the BDONE fields."""
+
+    def __init__(self, on_token=None):
+        self.on_token = on_token
+        self.tokens: list[int] = []
+        self.made = None
+        self.finish = None
+        self.error = None
+        self.sent = 0
+        self.done = threading.Event()
+
+
+class DecodePump:
+    """Shared stdin lock and one stdout demux for a decode worker with --edp-decode-batch N>1.
+
+    `free_slots` starts at N. A request waits for a free slot, then PULL / ARM / BGEN, then
+    waits for that slot's BDONE. Other requests may admit into other free slots meanwhile.
+    """
+
+    def __init__(self, engine: LineEngine, capacity: int, timeout: float):
+        self.engine = engine
+        self.capacity = max(1, int(capacity))
+        self.timeout = timeout
+        self.free_slots = self.capacity
+        self._write_lock = threading.Lock()
+        self._admit_lock = threading.Lock()
+        self._cv = threading.Condition()
+        self._admit: queue.Queue = queue.Queue()
+        self._jobs: dict[int, _SlotWait] = {}
+        self._admit_waiting = False
+        self._closed = False
+        self._dead: BaseException | None = None
+        self._thread = threading.Thread(target=self._demux, name="edp-decode-demux", daemon=True)
+        self._thread.start()
+
+    def send(self, line: str) -> None:
+        with self._write_lock:
+            self.engine.send(line)
+
+    def stop(self) -> None:
+        with self._cv:
+            self._closed = True
+            self._cv.notify_all()
+        self._fail_all(RouterError("the worker closed its output"))
+        self._thread.join(1.0)
+
+    def _fail_all(self, exc: BaseException) -> None:
+        with self._cv:
+            if self._dead is None:
+                self._dead = exc if isinstance(exc, BaseException) else RouterError(str(exc))
+            jobs = list(self._jobs.values())
+            self._jobs.clear()
+            self.free_slots = 0
+            self._cv.notify_all()
+        self._admit.put(None)
+        err = self._dead
+        for job in jobs:
+            if job.error is None:
+                job.error = err
+            job.done.set()
+
+    def _read_line(self) -> str | None:
+        """One stdout line, empty string on a short wait, or None when the pump should stop."""
+        if self._closed:
+            return None
+        try:
+            return self.engine.readline(0.5)
+        except RouterError as exc:
+            if str(exc) == "the worker did not answer in time":
+                return ""
+            raise
+
+    def _demux(self) -> None:
+        try:
+            while not self._closed:
+                try:
+                    line = self._read_line()
+                except Exception as exc:  # noqa: BLE001 - worker gone; waiters must see it
+                    self._fail_all(exc if _is_down(exc) or isinstance(exc, RouterError) else RouterError(str(exc)))
+                    return
+                if line is None:
+                    self._fail_all(RouterError("the worker closed its output"))
+                    return
+                if line == "":
+                    continue
+                if line.startswith("BT "):
+                    slot, tokens = _bt_tokens(line)
+                    job = self._jobs.get(slot)
+                    if job is None:
+                        continue
+                    for tok in tokens:
+                        job.tokens.append(tok)
+                        job.sent += 1
+                        if job.on_token is not None:
+                            job.on_token(tok)
+                    continue
+                if line.startswith("BDONE "):
+                    parts = line.split()
+                    if len(parts) < 4:
+                        self._fail_all(RouterError(f"short line from the worker: {line}"))
+                        return
+                    try:
+                        slot = int(parts[1])
+                        made = int(parts[2])
+                    except ValueError:
+                        self._fail_all(RouterError(f"bad line from the worker: {line}"))
+                        return
+                    job = self._jobs.pop(slot, None)
+                    with self._cv:
+                        self.free_slots = min(self.capacity, self.free_slots + 1)
+                        self._cv.notify_all()
+                    if job is None:
+                        continue
+                    job.made = made
+                    job.finish = parts[3]
+                    job.done.set()
+                    continue
+                if line.startswith("ERR "):
+                    if self._admit_waiting:
+                        self._admit.put(line)
+                    else:
+                        self._fail_all(RouterError(line[4:]))
+                        return
+                    continue
+                if (line.startswith("EDP_NEED_ARM ") or line.startswith("EDP_OK ")
+                        or line.startswith("EDP_FULL")):
+                    self._admit.put(line)
+                    continue
+        except Exception as exc:  # noqa: BLE001
+            self._fail_all(exc if isinstance(exc, BaseException) else RouterError(str(exc)))
+
+    def _wait_admit(self, prefixes: tuple[str, ...], timeout: float) -> str:
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RouterError("the worker did not answer in time")
+            try:
+                line = self._admit.get(timeout=remaining)
+            except queue.Empty as exc:
+                raise RouterError("the worker did not answer in time") from exc
+            if line is None:
+                raise self._dead or RouterError("the worker closed its output")
+            if line.startswith("ERR "):
+                raise RouterError(line[4:])
+            if line.startswith("EDP_FULL"):
+                raise RouterError(line)
+            if line.startswith(prefixes):
+                return line
+
+    def wait_free(self, deadline: float) -> None:
+        with self._cv:
+            while self.free_slots <= 0 and self._dead is None and not self._closed:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RouterBusy("every decode slot is busy")
+                self._cv.wait(remaining)
+            if self._dead is not None:
+                raise self._dead
+            if self._closed:
+                raise RouterUnavailable("the router is stopping")
+            if self.free_slots <= 0:
+                raise RouterBusy("every decode slot is busy")
+
+    def _pull(self, blob: bytes, timeout: float) -> str:
+        out = listen_localhost()
+        oport = out.getsockname()[1]
+        caught: list = []
+
+        def serve_blob() -> None:
+            try:
+                out.settimeout(timeout)
+                conn, addr = out.accept()
+                try:
+                    if addr[0] != "127.0.0.1":
+                        raise EdpError(f"refusing a hand-off from {addr[0]}")
+                    conn.settimeout(timeout)
+                    send_blob(conn, blob)
+                finally:
+                    conn.close()
+            except Exception as exc:  # noqa: BLE001
+                caught.append(exc)
+            finally:
+                _close_socket(out)
+
+        server = threading.Thread(target=serve_blob, daemon=True)
+        server.start()
+        try:
+            self.send(f"EDP_PULL 127.0.0.1 {oport}")
+            need = self._wait_admit(("EDP_NEED_ARM ",), timeout)
+        except Exception:
+            _release_transfer(server, out)
+            raise
+        server.join(timeout)
+        _close_socket(out)
+        if server.is_alive():
+            raise RouterError("the decode worker did not take the hand-off")
+        if caught:
+            raise RouterError(str(caught[0]))
+        return need
+
+    def _arm(self, token_ids: list[int], timeout: float, info: dict, token: int, need_line: str) -> int:
+        slot, need_pos, need_token = _arm_fields(need_line)
+        if need_pos != info["pos"] or need_token != token:
+            raise RouterError("the decode worker did not accept this hand-off")
+        self.send("EDP_ARM " + ",".join(str(int(i)) for i in token_ids))
+        ok_line = self._wait_admit(("EDP_OK ",), timeout)
+        ok_slot, ok_pos, ok_token = _arm_fields(ok_line)
+        if ok_pos != info["pos"] or ok_token != token:
+            raise RouterError("the decode worker did not arm this hand-off")
+        if slot is not None and ok_slot is not None and slot != ok_slot:
+            raise RouterError("the decode worker armed a different slot")
+        named = slot if slot is not None else ok_slot
+        if named is None:
+            raise RouterError("the decode worker did not name a slot")
+        return named
+
+    def continue_one(self, token_ids: list[int], max_new: int, sampling: dict, timeout: float,
+                     pre: dict, on_token=None, queue_timeout: float | None = None) -> dict:
+        """Wait for a free slot, admit this hand-off, and return when that slot prints BDONE."""
+        if max_new < 1:
+            raise RouterError("max_new must be at least 1")
+        if not token_ids:
+            raise RouterError("empty prompt")
+        wait_limit = self.timeout if queue_timeout is None else queue_timeout
+        deadline = time.monotonic() + wait_limit
+        info = pre["info"]
+        token = pre["token"]
+        blob = pre["blob"]
+        while True:
+            self.wait_free(deadline)
+            reserved = False
+            job = None
+            slot = None
+            with self._admit_lock:
+                with self._cv:
+                    if self._dead is not None:
+                        raise self._dead
+                    if self.free_slots <= 0:
+                        continue
+                    self.free_slots -= 1
+                    reserved = True
+                    self._admit_waiting = True
+                try:
+                    need_line = self._pull(blob, timeout)
+                    slot = self._arm(token_ids, timeout, info, token, need_line)
+                    job = _SlotWait(on_token)
+                    self._jobs[slot] = job
+                    self.send(_bgen(slot, max_new - 1, list(token_ids) + [token], sampling))
+                except RouterError as exc:
+                    if reserved and slot is None and "EDP_FULL" in str(exc):
+                        with self._cv:
+                            self.free_slots = min(self.capacity, self.free_slots + 1)
+                            self._cv.notify_all()
+                        reserved = False
+                        self._admit_waiting = False
+                        continue
+                    if reserved and slot is None:
+                        with self._cv:
+                            self.free_slots = min(self.capacity, self.free_slots + 1)
+                            self._cv.notify_all()
+                    raise
+                finally:
+                    self._admit_waiting = False
+            break
+        assert job is not None
+        if not job.done.wait(timeout):
+            raise RouterError("the worker did not answer in time")
+        if job.error is not None:
+            if job.sent and _is_down(job.error):
+                raise RouterError(f"decode failed after {job.sent} token(s) were sent: {job.error}") from job.error
+            raise job.error
+        if job.finish == "nonfinite":
+            raise RouterError("decode worker reported non-finite logits")
+        if job.finish == "cancel":
+            raise RouterError("decode cancelled")
+        if job.made is not None and job.made != len(job.tokens):
+            raise RouterError("BDONE does not match the tokens for this prompt")
+        answer = [token]
+        answer.extend(job.tokens)
+        finish = "stop" if job.finish == "stop" else "length"
+        return {"token_ids": answer, "finish": finish, "info": info, "bytes": len(blob)}
+
+
+def decode_batch_phase(decode: LineEngine, requests: list[tuple], timeout: float) -> list:
+    """Continue one or more hand-offs. n==1 uses the solo GEN path. n>1 uses the continuous pump."""
+    n = len(requests)
+    if n < 1:
+        raise RouterError("an EDP decode batch needs at least one request")
+    if n == 1:
+        token_ids, max_new, sampling, pre, on_token = requests[0]
+        try:
+            return [decode_phase(decode, token_ids, max_new, sampling, timeout, pre, on_token)]
+        except RouterError as exc:
+            return [exc]
+    pump = DecodePump(decode, n, timeout)
+    out: list = [None] * n
+
+    def one(index: int, request: tuple) -> None:
+        token_ids, max_new, sampling, pre, on_token = request
+        try:
+            out[index] = pump.continue_one(token_ids, max_new, sampling, timeout, pre, on_token)
+        except RouterError as exc:
+            out[index] = exc
+
+    threads = [threading.Thread(target=one, args=(index, request), daemon=True)
+               for index, request in enumerate(requests)]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout + 1)
+        for index, item in enumerate(out):
+            if item is None:
+                out[index] = RouterError("the decode worker did not finish this prompt")
+        return out
+    finally:
+        pump.stop()
+
+
+def attach_decode_pump(worker: "Worker", timeout: float) -> DecodePump | None:
+    """Start the continuous pump on a decode worker that opted into N>1. Solo workers stay exclusive."""
+    if worker.role != "decode" or worker.decode_batch <= 1 or worker.engine is None:
+        return None
+    pump = getattr(worker, "pump", None)
+    if pump is None:
+        worker.pump = DecodePump(worker.engine, worker.decode_batch, timeout)
+    return worker.pump
+
+
+def stop_decode_pump(worker: "Worker") -> None:
+    pump = getattr(worker, "pump", None)
+    if pump is None:
+        return
+    worker.pump = None
+    pump.stop()
 
 
 def handoff(prefill: LineEngine, decode: LineEngine, token_ids: list[int], max_new: int, sampling: dict,
@@ -557,7 +982,8 @@ def _refuse_parallel(argv: list[str], role: str) -> None:
     if n != "1":
         raise RouterError(
             f"the {role} worker must not use --parallel "
-            "(one sequence per worker; --edp-prefill-batch reads several prompts on one prefill worker)"
+            "(one sequence per worker; --edp-prefill-batch reads several prompts on one prefill worker; "
+            "--edp-decode-batch holds several snapshots on one decode worker)"
         )
 
 
@@ -576,6 +1002,27 @@ def prefill_batch_n(argv) -> int:
 
 def prefill_group_size(n_waiting: int, worker_batch: int) -> int:
     """How many of the waiting prompts one prefill worker takes. 1 unless that worker opted in."""
+    if n_waiting < 1:
+        return 0
+    cap = worker_batch if isinstance(worker_batch, int) and worker_batch > 1 else 1
+    return min(int(n_waiting), cap)
+
+
+def decode_batch_n(argv) -> int:
+    """How many snapshots this decode command holds together. Absent or 1 is one sequence."""
+    if not argv or "--edp-decode-batch" not in argv:
+        return 1
+    raw = _flag(argv, "--edp-decode-batch")
+    if raw is None or not raw.isdigit():
+        raise RouterError("--edp-decode-batch must be 1 to 64")
+    n = int(raw)
+    if n < 1 or n > 64:
+        raise RouterError("--edp-decode-batch must be 1 to 64")
+    return n
+
+
+def decode_group_size(n_waiting: int, worker_batch: int) -> int:
+    """How many of the waiting answers one decode worker takes. 1 unless that worker opted in."""
     if n_waiting < 1:
         return 0
     cap = worker_batch if isinstance(worker_batch, int) and worker_batch > 1 else 1
@@ -601,6 +1048,15 @@ def _check_prefill_batch(argv: list[str], role: str) -> None:
         raise RouterError("--edp-prefill-batch does not run with the Loop file")
 
 
+def _check_decode_batch(argv: list[str], role: str) -> None:
+    present = "--edp-decode-batch" in argv
+    if role != "decode":
+        if present:
+            raise RouterError("the prefill worker must not use --edp-decode-batch")
+        return
+    decode_batch_n(argv)
+
+
 def check_commands(prefills: list[list[str]], decodes: list[list[str]]) -> None:
     if not prefills:
         raise RouterError("need at least one prefill command")
@@ -611,11 +1067,13 @@ def check_commands(prefills: list[list[str]], decodes: list[list[str]]) -> None:
             raise RouterError("the prefill command must include --serve and --edp-role prefill")
         _refuse_parallel(argv, "prefill")
         _check_prefill_batch(argv, "prefill")
+        _check_decode_batch(argv, "prefill")
     for argv in decodes:
         if "--serve" not in argv or command_role(argv) != "decode":
             raise RouterError("the decode command must include --serve and --edp-role decode")
         _refuse_parallel(argv, "decode")
         _check_prefill_batch(argv, "decode")
+        _check_decode_batch(argv, "decode")
 
 
 def _flag(argv: list[str], name: str) -> str | None:
@@ -713,7 +1171,7 @@ def gpu_warnings(prefills: list[list[str]], decodes: list[list[str]]) -> list[st
     return notes
 
 
-def _wired(drafter: str, n_prefill: int, n_decode: int, prefill_batch: int = 1) -> str:
+def _wired(drafter: str, n_prefill: int, n_decode: int, prefill_batch: int = 1, decode_batch: int = 1) -> str:
     head = "strata-q4-lite, Qwen4-35B-A3B"
     if drafter == "mtp":
         head += ", MTP"
@@ -722,10 +1180,13 @@ def _wired(drafter: str, n_prefill: int, n_decode: int, prefill_batch: int = 1) 
     text = f"{head}, {n_prefill} prefill, {n_decode} decode"
     if prefill_batch > 1:
         text += f", prefill batch {prefill_batch}"
+    if decode_batch > 1:
+        text += f", decode batch {decode_batch}"
     return text
 
 
-def plan(prefill_cmd, decode_cmd, host: str, port: int, queue_timeout: float = 600, prefill_batch_wait: float = 0.02) -> dict:
+def plan(prefill_cmd, decode_cmd, host: str, port: int, queue_timeout: float = 600, prefill_batch_wait: float = 0.02,
+         decode_batch_wait: float = 0.02) -> dict:
     prefill_argv = [command_argv(text) for text in command_strings(prefill_cmd)]
     decode_argv = [command_argv(text) for text in command_strings(decode_cmd)]
     check_commands(prefill_argv, decode_argv)
@@ -736,8 +1197,12 @@ def plan(prefill_cmd, decode_cmd, host: str, port: int, queue_timeout: float = 6
         raise RouterError("--queue-timeout must be zero or more")
     if prefill_batch_wait < 0:
         raise RouterError("--prefill-batch-wait must be zero or more")
+    if decode_batch_wait < 0:
+        raise RouterError("--decode-batch-wait must be zero or more")
     batches = [prefill_batch_n(argv) for argv in prefill_argv]
     batch_n = max(batches) if batches else 1
+    decode_batches = [decode_batch_n(argv) for argv in decode_argv]
+    decode_n = max(decode_batches) if decode_batches else 1
     described = {
         "edp": "qwen4-35b-a3b",
         "http": f"http://{host}:{port}/v1/completions",
@@ -751,15 +1216,22 @@ def plan(prefill_cmd, decode_cmd, host: str, port: int, queue_timeout: float = 6
         "prefill_batch": batch_n,
         "prefill_batches": batches,
         "prefill_batch_wait": prefill_batch_wait,
+        "decode_batch": decode_n,
+        "decode_batches": decode_batches,
+        "decode_batch_wait": decode_batch_wait,
         "kv_transport": "tcp-localhost",
         "pairing": "any prefill worker to any decode worker",
         "drafter": drafter,
-        "wired": _wired(drafter, len(prefill_argv), len(decode_argv), batch_n),
+        "wired": _wired(drafter, len(prefill_argv), len(decode_argv), batch_n, decode_n),
         "not_wired": "the strata qwen4exp GGUF binary, Metal, SYCL, Loop, pictures, --parallel, a separate vision role, the router splitting one worker across cards",
     }
     if len(set(batches)) > 1:
         described["prefill_batch_note"] = (
             "prefill workers do not all use the same --edp-prefill-batch; each worker reads up to its own count"
+        )
+    if len(set(decode_batches)) > 1:
+        described["decode_batch_note"] = (
+            "decode workers do not all use the same --edp-decode-batch; each worker holds up to its own count"
         )
     if release_schedule(prefill_argv, decode_argv):
         described["schedule"] = "release"
@@ -784,8 +1256,10 @@ class Worker:
         self.engine = engine
         self.argv = list(argv) if argv else None
         self.prefill_batch = prefill_batch_n(self.argv) if role == "prefill" else 1
+        self.decode_batch = decode_batch_n(self.argv) if role == "decode" else 1
         self.alive = True
         self.retired = False
+        self.pump = None
         self.prefix_ids: list[int] = []   # last prompt this prefill worker read; used for prefix-aware routing
 
 
@@ -810,6 +1284,12 @@ class WorkerPool:
         """Largest opt-in among prefill workers that are still up. 1 is one prompt at a time."""
         with self._cv:
             caps = [worker.prefill_batch for worker in self.workers if worker.alive and worker.role == "prefill"]
+        return max(caps) if caps else 1
+
+    def max_decode_batch(self) -> int:
+        """Largest opt-in among decode workers that are still up. 1 is one sequence at a time."""
+        with self._cv:
+            caps = [worker.decode_batch for worker in self.workers if worker.alive and worker.role == "decode"]
         return max(caps) if caps else 1
 
     def stats(self) -> dict:
@@ -1087,17 +1567,33 @@ class _PrefillJob:
         self.worker_index = None
 
 
+class _DecodeJob:
+    """One request waiting to be continued with whatever else is already queued."""
+
+    def __init__(self, ids: list[int], max_new: int, sampling: dict, pre: dict, on_token=None):
+        self.ids = ids
+        self.max_new = max_new
+        self.sampling = sampling
+        self.pre = pre
+        self.on_token = on_token
+        self.claimed = False
+        self.result = None
+        self.error = None
+        self.worker_index = None
+
+
 class Router:
     def __init__(self, prefill: LineEngine, decode: LineEngine, eos: set[int], timeout: float,
                  kv_format: int | None, api_key: str, queue_timeout: float | None = None,
                  prefills=None, decodes=None, restart=None, release: bool = False,
-                 prefill_batch_wait: float = 0.02):
+                 prefill_batch_wait: float = 0.02, decode_batch_wait: float = 0.02):
         self.eos = eos
         self.timeout = timeout
         self.kv_format = kv_format
         self.api_key = api_key
         self.queue_timeout = self.timeout if queue_timeout is None else queue_timeout
         self.prefill_batch_wait = max(0.0, float(prefill_batch_wait))
+        self.decode_batch_wait = max(0.0, float(decode_batch_wait))
         self._restart = restart
         self.release = release
         self._release_lock = threading.Lock()
@@ -1106,10 +1602,18 @@ class Router:
         self._batch_cv = threading.Condition(self._batch_lock)
         self._batch_sealer = False
         self._batch_token = 0
+        self._decode_q: deque = deque()
+        self._decode_lock = threading.Lock()
+        self._decode_cv = threading.Condition(self._decode_lock)
+        self._decode_sealer = False
+        self._decode_token = 0
         self.prefill_pool = WorkerPool("prefill", _workers_of("prefill", prefill, prefills), self.queue_timeout)
         self.decode_pool = WorkerPool("decode", _workers_of("decode", decode, decodes), self.queue_timeout)
         self.prefill = self.prefill_pool.workers[0].engine
         self.decode = self.decode_pool.workers[0].engine
+        self._decode_cap_cv = threading.Condition()
+        for worker in self.decode_pool.workers:
+            attach_decode_pump(worker, self.timeout)
 
     def health(self) -> dict:
         prefill = self.prefill_pool.stats()
@@ -1132,6 +1636,7 @@ class Router:
             "prefill_restarting": prefill["restarting"],
             "decode_restarting": decode["restarting"],
             "prefill_batch": self.prefill_pool.max_prefill_batch(),
+            "decode_batch": self.decode_pool.max_decode_batch(),
         }
         if self.release:
             out["schedule"] = "release"
@@ -1147,6 +1652,7 @@ class Router:
                 return None
             fresh.role = worker.role
             fresh.index = worker.index
+            attach_decode_pump(fresh, self.timeout)
             return fresh
         if not worker.argv:
             return None
@@ -1156,12 +1662,17 @@ class Router:
         except Exception:
             engine.close()
             raise
-        return Worker(worker.role, worker.index, engine, worker.argv)
+        fresh = Worker(worker.role, worker.index, engine, worker.argv)
+        attach_decode_pump(fresh, self.timeout)
+        return fresh
 
     def _down(self, pool: WorkerPool, worker: Worker) -> None:
         will = self._can_restart(worker)
         if not pool.drop(worker, restarting=will):
             return
+        stop_decode_pump(worker)
+        with self._decode_cap_cv:
+            self._decode_cap_cv.notify_all()
         if not will:
             return
         sys.stderr.write(f"edp: restarting {worker.role} worker {worker.index}\n")
@@ -1181,6 +1692,8 @@ class Router:
                 if fresh is not None:
                     sys.stderr.write(f"edp: {worker.role} worker {worker.index} is back\n")
             pool.finish_restart(fresh)
+            with self._decode_cap_cv:
+                self._decode_cap_cv.notify_all()
 
         threading.Thread(target=recover, name=f"edp-{worker.role}-{worker.index}", daemon=True).start()
 
@@ -1342,6 +1855,8 @@ class Router:
         A failure after decode tokens were already handed to `on_token` does not move: those tokens are already
         on the wire, and a second worker would sample a new continuation.
         """
+        if self.decode_pool.max_decode_batch() > 1:
+            return self._decode_continuous(ids, max_new, sampling, pre, on_token)
         tried: set[int] = set()
         last: BaseException | None = None
         attempts = 0
@@ -1363,6 +1878,53 @@ class Router:
                     break
         raise RouterError(str(last) if last else "the decode worker failed")
 
+    def _pick_decode_pump(self) -> tuple[Worker, DecodePump] | None:
+        for worker in self.decode_pool.snapshot():
+            if not worker.alive or worker.decode_batch <= 1:
+                continue
+            pump = attach_decode_pump(worker, self.timeout)
+            if pump is not None and pump.free_slots > 0 and pump._dead is None:
+                return worker, pump
+        return None
+
+    def _decode_continuous(self, ids: list[int], max_new: int, sampling: dict, pre: dict, on_token=None) -> dict:
+        """Admit this hand-off into a free slot on a batch decode worker. Other slots may already be decoding."""
+        deadline = time.monotonic() + self.queue_timeout
+        tried: set[int] = set()
+        last: BaseException | None = None
+        while True:
+            picked = self._pick_decode_pump()
+            if picked is None:
+                remaining = deadline - time.monotonic()
+                alive = any(worker.alive and worker.decode_batch > 1 for worker in self.decode_pool.snapshot())
+                if not alive:
+                    raise RouterUnavailable("no decode worker is running")
+                if remaining <= 0:
+                    raise RouterBusy("every decode worker is busy")
+                with self._decode_cap_cv:
+                    self._decode_cap_cv.wait(min(0.05, remaining))
+                continue
+            worker, pump = picked
+            try:
+                result = pump.continue_one(
+                    ids, max_new, sampling, self.timeout, pre, on_token, queue_timeout=self.queue_timeout)
+                result["prefill_worker"] = pre["prefill_worker"]
+                result["decode_worker"] = worker.index
+                with self._decode_cap_cv:
+                    self._decode_cap_cv.notify_all()
+                return result
+            except Exception as exc:
+                with self._decode_cap_cv:
+                    self._decode_cap_cv.notify_all()
+                if _is_down(exc) or _engine_dead(worker.engine) or pump._dead is not None:
+                    tried.add(worker.index)
+                    last = exc
+                    self._down(self.decode_pool, worker)
+                    if not self.decode_pool.has_untried(tried):
+                        raise RouterError(str(last) if last else "the decode worker failed")
+                    continue
+                raise
+
     def _stop_engine(self, engine) -> None:
         if engine is None:
             return
@@ -1377,6 +1939,7 @@ class Router:
 
     def _park(self, pool: WorkerPool) -> None:
         for worker in pool.take_running():
+            stop_decode_pump(worker)
             self._stop_engine(worker.engine)
 
     def _ensure(self, pool: WorkerPool) -> None:
@@ -1386,6 +1949,7 @@ class Router:
             fresh = self._spawn(worker)
             if fresh is None:
                 raise RouterUnavailable(f"no {pool.role} worker is running")
+            attach_decode_pump(fresh, self.timeout)
             pool.install(fresh)
 
     def _acquire_release(self) -> None:
@@ -1460,6 +2024,8 @@ class Router:
         }
 
     def close(self) -> None:
+        for worker in self.decode_pool.snapshot():
+            stop_decode_pump(worker)
         self.prefill_pool.close_all()
         self.decode_pool.close_all()
 
@@ -1705,8 +2271,9 @@ def main(args) -> int:
     """`args` is the CLI namespace, or an object with the same attributes."""
     queue_timeout = float(getattr(args, "queue_timeout", 600))
     batch_wait = float(getattr(args, "prefill_batch_wait", 0.02))
+    decode_wait = float(getattr(args, "decode_batch_wait", 0.02))
     try:
-        described = plan(args.prefill_cmd, args.decode_cmd, args.host, args.port, queue_timeout, batch_wait)
+        described = plan(args.prefill_cmd, args.decode_cmd, args.host, args.port, queue_timeout, batch_wait, decode_wait)
     except (RouterError, ValueError) as exc:
         sys.stderr.write(f"edp: {exc}\n")
         return 2
@@ -1752,7 +2319,7 @@ def main(args) -> int:
     router = Router(
         prefills[0].engine, decodes[0].engine, _eos(args.eos), timeout, kv, args.api_key or "",
         queue_timeout, prefills=prefills, decodes=decodes, release=release,
-        prefill_batch_wait=batch_wait,
+        prefill_batch_wait=batch_wait, decode_batch_wait=decode_wait,
     )
     serve_http(router, args.host, args.port)
     return 0
@@ -1772,6 +2339,8 @@ def _add_edp_arguments(item) -> None:
                       help="seconds to wait for a free worker (0 fails at once when all of that role are busy)")
     item.add_argument("--prefill-batch-wait", type=float, default=0.02,
                       help="seconds to wait for more prompts before a prefill worker with --edp-prefill-batch starts (0 starts with whatever is already queued)")
+    item.add_argument("--decode-batch-wait", type=float, default=0.02,
+                      help="kept for compatibility; continuous decode admission does not wait to form a closed batch")
     item.add_argument("--kv", default="")
     item.add_argument("--family", default="",
                       help="qwen4 (default) or deepseek41: DeepSeek uses DS41 snapshots and --kv fp8|fp16")

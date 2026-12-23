@@ -5,7 +5,8 @@ Wraps terminal/serve/edp_router.py with DeepSeek defaults (--family deepseek41,
 EOS id 1). Prefill and decode workers are basalt --serve --edp-role … processes.
 
 Example (4+4 on an 8-GPU host; peer mode is at most 5 cards per worker).
-Add `--edp-prefill-batch 2` on the prefill command for step-2 batch prefill:
+Add `--edp-prefill-batch 2` on the prefill command for batch prefill, and/or
+`--edp-decode-batch 2` on the decode command for concurrent decode:
 
   python3 engine/dsv41/edp_cli.py serve \\
     --prefill-cmd "./engine/third_party/basalt/bin/basalt --serve --edp-role prefill \\
@@ -13,8 +14,9 @@ Add `--edp-prefill-batch 2` on the prefill command for step-2 batch prefill:
       --gpu 0,1,2,3 --gpu-mode peer --ple-io direct --spec 0 --max-context 8192 \\
       --kv fp8 --stop-eos --diag-tier-ram 0" \\
     --decode-cmd "./engine/third_party/basalt/bin/basalt --serve --edp-role decode \\
-      --model .../DeepSeek-V4.1-Flash-1214-01.basalt --gpu 4,5,6,7 --gpu-mode peer \\
-      --ple-io direct --spec 0 --max-context 8192 --kv fp8 --stop-eos --diag-tier-ram 0" \\
+      --edp-decode-batch 2 --model .../DeepSeek-V4.1-Flash-1214-01.basalt \\
+      --gpu 4,5,6,7 --gpu-mode peer --ple-io direct --spec 0 --max-context 8192 \\
+      --kv fp8 --stop-eos --diag-tier-ram 0" \\
     --host 127.0.0.1 --port 8090 --kv fp8
 """
 from __future__ import annotations

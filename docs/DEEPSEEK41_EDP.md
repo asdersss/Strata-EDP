@@ -3,10 +3,10 @@
 Opt-in. A normal `basalt --serve` (or `strata_dsv41.py` without EDP) is unchanged.
 Qwen4 EDP and `strata launch` are unchanged.
 
-This page covers steps 1–2 of the DeepSeek feature list: hand KV/running state from a
-prefill worker to a decode worker, and optional batch prefill on the prefill role.
-Streaming CRC, multi-P multi-D pools beyond the router, nvfp4 KV, indexer work and
-prefix cache are later steps.
+This page covers steps 1–3 of the DeepSeek feature list: hand KV/running state from a
+prefill worker to a decode worker, optional batch prefill on the prefill role, and
+streaming output plus CRC timing on the hand-off. Multi-P multi-D pools beyond the
+router, nvfp4 KV, indexer work and prefix cache are later steps.
 
 ## Shape
 
@@ -55,6 +55,23 @@ For batch prefill, add `--edp-prefill-batch 2` (or up to 16) on the **prefill** 
 
 `POST /v1/completions` with `"prompt": [<token ids>]` as for Qwen4 EDP.
 Temperature 0 is the path that can match a single `basalt` process.
+
+`"stream": true` is server-sent events, same shape as Qwen4 EDP. On the default
+single-prompt prefill, the worker prints `T <id>` before it exports the snapshot, so
+the client can see the first token before export, transfer or import finish. Without
+`stream`, or with `"stream": false`, the answer is still one JSON object after decode
+finishes. A hand-off or decode failure after a token was already sent ends the stream
+with an `error` object and `data: [DONE]` (no `finish_reason` of `stop` or `length`).
+`--edp-prefill-batch` still prints each prompt's token after that prompt's push.
+
+### Snapshot CRC
+
+The DS41 trailer is IEEE CRC-32 (zlib polynomial). The engine already computes it with
+slicing-by-8 (same algorithm as Qwen4's `edp_crc32`). Import calls `open` once, so the
+trailer is not verified a second time inside the worker. The router still checks with
+`zlib.crc32` before it hands the blob to decode. On a ~2.9 MiB hand-off that CRC is a
+small share of export and transfer; the values are unchanged. Prefill and decode logs
+print export, crc, transfer and import times in milliseconds.
 
 ## GPU memory (pro6000, measured)
 
@@ -131,5 +148,6 @@ the non-batched ids are the same-day 4+4 P/D baseline.
 - `--spec` must be 0; `--gpu-mode split` is refused under `--edp-role`
 - Decode stays one sequence; `--edp-prefill-batch` is refused on the decode role
 - Prompt bodies still use each session’s `prefill_chunk` (same kernels as a solo GEN); the joint step is the first-token `decode_batch`
+- First token before the hand-off is the single-prompt path only; batch prints after that prompt’s push
 - Loopback TCP only; no RDMA
 - No prefix cache on the prefill worker in this version

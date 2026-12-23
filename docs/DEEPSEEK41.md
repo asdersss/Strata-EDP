@@ -48,5 +48,6 @@ Qwen4 EDP and `strata launch` stay as they are.
 
 ## What this tree does not do yet
 
-Streaming CRC, multi-P multi-D beyond the existing router pool, nvfp4 KV, indexer changes and prefix cache are later work.
+Multi-P multi-D beyond the existing router pool, nvfp4 KV, indexer changes and prefix cache are later work.
+Streaming output and CRC timing for the DeepSeek P/D path are in [DEEPSEEK41_EDP.md](DEEPSEEK41_EDP.md).
 The old GGUF engine from Strata 0.2.13 is not restored.

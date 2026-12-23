@@ -12,9 +12,12 @@ so the next prompt can be read during that check and while another answer is sti
 The workers are `strata-q4-lite --serve --edp-role prefill|decode`. This process does not load
 the model. Each worker is one sequence unless the prefill command sets `--edp-prefill-batch N`
 (2 to 16). That opt-in reads up to N queued prompts in one prefill and pushes one snapshot per
-prompt. Decode stays one sequence. The snapshot is the same bytes as a single pair, including
-MTP or DFlash2 when every worker was started with that drafter. The batch flag does not run with
-a drafter or with `--layer-split`. Temperature 0 is the path that can match a single engine.
+prompt. Decode stays one sequence on Qwen4. A DeepSeek/basalt decode command may set
+`--edp-decode-batch N` (2 to 16): that worker holds up to N imported snapshots and continues
+them together. Qwen4 stays one sequence unless that flag is on a DeepSeek/basalt decode cmd.
+The snapshot is the same bytes as a single pair, including MTP or DFlash2 when every worker
+was started with that drafter. The prefill batch flag does not run with a drafter or with
+`--layer-split`. Temperature 0 is the path that can match a single engine.
 A sampled decode worker starts its own random stream, so later tokens are not the single engine's sequence.
 
 A request with `"stream": true` is server-sent events. Each `T` line is written to the client when
@@ -163,6 +166,18 @@ def _numbers(line: str, n: int) -> list[int]:
         return [int(float(p)) if "." in p else int(p) for p in parts[1:1 + n]]
     except ValueError as e:
         raise RouterError(f"bad line from the worker: {line}") from e
+
+
+def _arm_fields(line: str) -> tuple[int | None, int, int]:
+    """NEED_ARM / EDP_OK: solo is `<pos> <token>`, batch is `<slot> <pos> <token>`."""
+    parts = line.split()
+    if len(parts) == 3:
+        pos, token = _numbers(line, 2)
+        return None, pos, token
+    if len(parts) >= 4:
+        slot, pos, token = _numbers(line, 3)
+        return slot, pos, token
+    raise RouterError(f"short line from the worker: {line}")
 
 
 def _gen(max_new: int, ids: list[int], sampling: dict, push: str | None) -> str:
@@ -441,11 +456,8 @@ def prefill_batch_phase(prefill: LineEngine, requests: list[tuple[list[int], int
     return out
 
 
-def decode_phase(decode: LineEngine, token_ids: list[int], max_new: int, sampling: dict, timeout: float, pre: dict, on_token=None) -> dict:
-    """Install this request's blob on this decode worker and finish the answer. The blob is not shared."""
-    info = pre["info"]
-    blob = pre["blob"]
-    token = pre["token"]
+def _serve_and_pull(decode: LineEngine, blob: bytes, timeout: float) -> str:
+    """Hand this snapshot to the decode worker and return the NEED_ARM line."""
     out = listen_localhost()
     oport = out.getsockname()[1]
     caught: list = []
@@ -480,14 +492,32 @@ def decode_phase(decode: LineEngine, token_ids: list[int], max_new: int, samplin
         raise RouterError("the decode worker did not take the hand-off")
     if caught:
         raise RouterError(str(caught[0]))
-    need_pos, need_token = _numbers(need[-1], 2)
+    return need[-1]
+
+
+def _arm_handoff(decode: LineEngine, token_ids: list[int], timeout: float, info: dict, token: int,
+                 need_line: str) -> int | None:
+    """Check NEED_ARM, send EDP_ARM, check EDP_OK. Returns the slot when the worker named one."""
+    slot, need_pos, need_token = _arm_fields(need_line)
     if need_pos != info["pos"] or need_token != token:
         raise RouterError("the decode worker did not accept this hand-off")
     decode.send("EDP_ARM " + ",".join(str(int(i)) for i in token_ids))
     ok = decode.read_until(("EDP_OK ",), timeout)
-    ok_pos, ok_token = _numbers(ok[-1], 2)
+    ok_slot, ok_pos, ok_token = _arm_fields(ok[-1])
     if ok_pos != info["pos"] or ok_token != token:
         raise RouterError("the decode worker did not arm this hand-off")
+    if slot is not None and ok_slot is not None and slot != ok_slot:
+        raise RouterError("the decode worker armed a different slot")
+    return slot if slot is not None else ok_slot
+
+
+def decode_phase(decode: LineEngine, token_ids: list[int], max_new: int, sampling: dict, timeout: float, pre: dict, on_token=None) -> dict:
+    """Install this request's blob on this decode worker and finish the answer. The blob is not shared."""
+    info = pre["info"]
+    blob = pre["blob"]
+    token = pre["token"]
+    need_line = _serve_and_pull(decode, blob, timeout)
+    _arm_handoff(decode, token_ids, timeout, info, token, need_line)
     decode.send(_gen(max_new - 1, list(token_ids) + [token], sampling, None))
     sent = 0
 
@@ -513,6 +543,134 @@ def decode_phase(decode: LineEngine, token_ids: list[int], max_new: int, samplin
     answer.extend(_tokens_of(dlines))
     finish = "stop" if reason == "stop" else "length"
     return {"token_ids": answer, "finish": finish, "info": info, "bytes": len(blob)}
+
+
+def _decode_batch_item_lines(lines: list[str]) -> tuple[dict[int, dict], int | None]:
+    """Group a decode-batch reply by slot. BT tokens and the BDONE line stay with that slot."""
+    items: dict[int, dict] = {}
+    done_n = None
+    for line in lines:
+        if line.startswith("EBATCH_DONE "):
+            done_n = _numbers(line, 1)[0]
+            break
+        if line.startswith("BT "):
+            parts = line.split()
+            if len(parts) < 3:
+                raise RouterError(f"short line from the worker: {line}")
+            try:
+                slot = int(parts[1])
+                tokens = [int(float(p)) if "." in p else int(p) for p in parts[2:]]
+            except ValueError as exc:
+                raise RouterError(f"bad line from the worker: {line}") from exc
+            item = items.setdefault(slot, {"tokens": [], "made": None, "finish": None, "lines": []})
+            item["tokens"].extend(tokens)
+            item["lines"].append(line)
+            continue
+        if line.startswith("BDONE "):
+            parts = line.split()
+            if len(parts) < 4:
+                raise RouterError(f"short line from the worker: {line}")
+            try:
+                slot = int(parts[1])
+                made = int(parts[2])
+            except ValueError as exc:
+                raise RouterError(f"bad line from the worker: {line}") from exc
+            item = items.setdefault(slot, {"tokens": [], "made": None, "finish": None, "lines": []})
+            item["made"] = made
+            item["finish"] = parts[3]
+            item["lines"].append(line)
+    return items, done_n
+
+
+def _bt_tokens(line: str) -> tuple[int, list[int]]:
+    parts = line.split()
+    if len(parts) < 3:
+        raise RouterError(f"short line from the worker: {line}")
+    try:
+        slot = int(parts[1])
+        tokens = [int(float(p)) if "." in p else int(p) for p in parts[2:]]
+    except ValueError as exc:
+        raise RouterError(f"bad line from the worker: {line}") from exc
+    return slot, tokens
+
+
+def decode_batch_phase(decode: LineEngine, requests: list[tuple], timeout: float) -> list:
+    """Arm several hand-offs on one decode worker, then continue them together.
+
+    Each request is `(token_ids, max_new, sampling, pre_dict, on_token)`. A bad item does not
+    drop the others once the batch has finished. n==1 uses the solo GEN path.
+    """
+    n = len(requests)
+    if n < 1:
+        raise RouterError("an EDP decode batch needs at least one request")
+    if n == 1:
+        token_ids, max_new, sampling, pre, on_token = requests[0]
+        try:
+            return [decode_phase(decode, token_ids, max_new, sampling, timeout, pre, on_token)]
+        except RouterError as exc:
+            return [exc]
+    slots: list[int] = []
+    used: set[int] = set()
+    for index, (token_ids, max_new, _sampling, pre, _on_token) in enumerate(requests):
+        if max_new < 1:
+            raise RouterError("max_new must be at least 1")
+        if not token_ids:
+            raise RouterError("empty prompt")
+        info = pre["info"]
+        token = pre["token"]
+        need_line = _serve_and_pull(decode, pre["blob"], timeout)
+        slot = _arm_handoff(decode, token_ids, timeout, info, token, need_line)
+        if slot is None:
+            slot = index
+        if slot in used:
+            raise RouterError("the decode worker reused a slot in this batch")
+        used.add(slot)
+        slots.append(slot)
+    decode.send(f"EBATCH_DECODE {n}")
+    for token_ids, max_new, sampling, pre, _on_token in requests:
+        decode.send(_gen(max_new - 1, list(token_ids) + [pre["token"]], sampling, None))
+    slot_to_index = {slot: index for index, slot in enumerate(slots)}
+    sent = [0] * n
+
+    def on_batch_line(line: str) -> None:
+        if not line.startswith("BT "):
+            return
+        slot, tokens = _bt_tokens(line)
+        index = slot_to_index.get(slot)
+        if index is None:
+            return
+        on_token = requests[index][4]
+        for tok in tokens:
+            sent[index] += 1
+            if on_token is not None:
+                on_token(tok)
+
+    try:
+        dlines = decode.read_until(("EBATCH_DONE ",), timeout, on_batch_line)
+    except RouterError as exc:
+        if any(sent) and _is_down(exc):
+            raise RouterError(f"decode failed after {sum(sent)} token(s) were sent: {exc}") from exc
+        raise
+    grouped, done_n = _decode_batch_item_lines(dlines)
+    if done_n != n:
+        raise RouterError("the decode worker did not finish every prompt in the batch")
+    out = []
+    for index, ((token_ids, _max_new, _sampling, pre, _on_token), slot) in enumerate(zip(requests, slots)):
+        try:
+            item = grouped.get(slot)
+            if item is None or item["finish"] is None:
+                raise RouterError("the decode worker did not finish this prompt")
+            if item["finish"] == "nonfinite":
+                raise RouterError("decode worker reported non-finite logits")
+            if item["made"] is not None and item["made"] != len(item["tokens"]):
+                raise RouterError("BDONE does not match the tokens for this prompt")
+            answer = [pre["token"]]
+            answer.extend(item["tokens"])
+            finish = "stop" if item["finish"] == "stop" else "length"
+            out.append({"token_ids": answer, "finish": finish, "info": pre["info"], "bytes": len(pre["blob"])})
+        except RouterError as exc:
+            out.append(exc)
+    return out
 
 
 def handoff(prefill: LineEngine, decode: LineEngine, token_ids: list[int], max_new: int, sampling: dict,
@@ -557,7 +715,8 @@ def _refuse_parallel(argv: list[str], role: str) -> None:
     if n != "1":
         raise RouterError(
             f"the {role} worker must not use --parallel "
-            "(one sequence per worker; --edp-prefill-batch reads several prompts on one prefill worker)"
+            "(one sequence per worker; --edp-prefill-batch reads several prompts on one prefill worker; "
+            "--edp-decode-batch holds several snapshots on one decode worker)"
         )
 
 
@@ -576,6 +735,27 @@ def prefill_batch_n(argv) -> int:
 
 def prefill_group_size(n_waiting: int, worker_batch: int) -> int:
     """How many of the waiting prompts one prefill worker takes. 1 unless that worker opted in."""
+    if n_waiting < 1:
+        return 0
+    cap = worker_batch if isinstance(worker_batch, int) and worker_batch > 1 else 1
+    return min(int(n_waiting), cap)
+
+
+def decode_batch_n(argv) -> int:
+    """How many snapshots this decode command holds together. Absent or 1 is one sequence."""
+    if not argv or "--edp-decode-batch" not in argv:
+        return 1
+    raw = _flag(argv, "--edp-decode-batch")
+    if raw is None or not raw.isdigit():
+        raise RouterError("--edp-decode-batch must be 1 to 16")
+    n = int(raw)
+    if n < 1 or n > 16:
+        raise RouterError("--edp-decode-batch must be 1 to 16")
+    return n
+
+
+def decode_group_size(n_waiting: int, worker_batch: int) -> int:
+    """How many of the waiting answers one decode worker takes. 1 unless that worker opted in."""
     if n_waiting < 1:
         return 0
     cap = worker_batch if isinstance(worker_batch, int) and worker_batch > 1 else 1
@@ -601,6 +781,15 @@ def _check_prefill_batch(argv: list[str], role: str) -> None:
         raise RouterError("--edp-prefill-batch does not run with the Loop file")
 
 
+def _check_decode_batch(argv: list[str], role: str) -> None:
+    present = "--edp-decode-batch" in argv
+    if role != "decode":
+        if present:
+            raise RouterError("the prefill worker must not use --edp-decode-batch")
+        return
+    decode_batch_n(argv)
+
+
 def check_commands(prefills: list[list[str]], decodes: list[list[str]]) -> None:
     if not prefills:
         raise RouterError("need at least one prefill command")
@@ -611,11 +800,13 @@ def check_commands(prefills: list[list[str]], decodes: list[list[str]]) -> None:
             raise RouterError("the prefill command must include --serve and --edp-role prefill")
         _refuse_parallel(argv, "prefill")
         _check_prefill_batch(argv, "prefill")
+        _check_decode_batch(argv, "prefill")
     for argv in decodes:
         if "--serve" not in argv or command_role(argv) != "decode":
             raise RouterError("the decode command must include --serve and --edp-role decode")
         _refuse_parallel(argv, "decode")
         _check_prefill_batch(argv, "decode")
+        _check_decode_batch(argv, "decode")
 
 
 def _flag(argv: list[str], name: str) -> str | None:
@@ -713,7 +904,7 @@ def gpu_warnings(prefills: list[list[str]], decodes: list[list[str]]) -> list[st
     return notes
 
 
-def _wired(drafter: str, n_prefill: int, n_decode: int, prefill_batch: int = 1) -> str:
+def _wired(drafter: str, n_prefill: int, n_decode: int, prefill_batch: int = 1, decode_batch: int = 1) -> str:
     head = "strata-q4-lite, Qwen4-35B-A3B"
     if drafter == "mtp":
         head += ", MTP"
@@ -722,10 +913,13 @@ def _wired(drafter: str, n_prefill: int, n_decode: int, prefill_batch: int = 1) 
     text = f"{head}, {n_prefill} prefill, {n_decode} decode"
     if prefill_batch > 1:
         text += f", prefill batch {prefill_batch}"
+    if decode_batch > 1:
+        text += f", decode batch {decode_batch}"
     return text
 
 
-def plan(prefill_cmd, decode_cmd, host: str, port: int, queue_timeout: float = 600, prefill_batch_wait: float = 0.02) -> dict:
+def plan(prefill_cmd, decode_cmd, host: str, port: int, queue_timeout: float = 600, prefill_batch_wait: float = 0.02,
+         decode_batch_wait: float = 0.02) -> dict:
     prefill_argv = [command_argv(text) for text in command_strings(prefill_cmd)]
     decode_argv = [command_argv(text) for text in command_strings(decode_cmd)]
     check_commands(prefill_argv, decode_argv)
@@ -736,8 +930,12 @@ def plan(prefill_cmd, decode_cmd, host: str, port: int, queue_timeout: float = 6
         raise RouterError("--queue-timeout must be zero or more")
     if prefill_batch_wait < 0:
         raise RouterError("--prefill-batch-wait must be zero or more")
+    if decode_batch_wait < 0:
+        raise RouterError("--decode-batch-wait must be zero or more")
     batches = [prefill_batch_n(argv) for argv in prefill_argv]
     batch_n = max(batches) if batches else 1
+    decode_batches = [decode_batch_n(argv) for argv in decode_argv]
+    decode_n = max(decode_batches) if decode_batches else 1
     described = {
         "edp": "qwen4-35b-a3b",
         "http": f"http://{host}:{port}/v1/completions",
@@ -751,15 +949,22 @@ def plan(prefill_cmd, decode_cmd, host: str, port: int, queue_timeout: float = 6
         "prefill_batch": batch_n,
         "prefill_batches": batches,
         "prefill_batch_wait": prefill_batch_wait,
+        "decode_batch": decode_n,
+        "decode_batches": decode_batches,
+        "decode_batch_wait": decode_batch_wait,
         "kv_transport": "tcp-localhost",
         "pairing": "any prefill worker to any decode worker",
         "drafter": drafter,
-        "wired": _wired(drafter, len(prefill_argv), len(decode_argv), batch_n),
+        "wired": _wired(drafter, len(prefill_argv), len(decode_argv), batch_n, decode_n),
         "not_wired": "the strata qwen4exp GGUF binary, Metal, SYCL, Loop, pictures, --parallel, a separate vision role, the router splitting one worker across cards",
     }
     if len(set(batches)) > 1:
         described["prefill_batch_note"] = (
             "prefill workers do not all use the same --edp-prefill-batch; each worker reads up to its own count"
+        )
+    if len(set(decode_batches)) > 1:
+        described["decode_batch_note"] = (
+            "decode workers do not all use the same --edp-decode-batch; each worker holds up to its own count"
         )
     if release_schedule(prefill_argv, decode_argv):
         described["schedule"] = "release"
@@ -784,6 +989,7 @@ class Worker:
         self.engine = engine
         self.argv = list(argv) if argv else None
         self.prefill_batch = prefill_batch_n(self.argv) if role == "prefill" else 1
+        self.decode_batch = decode_batch_n(self.argv) if role == "decode" else 1
         self.alive = True
         self.retired = False
         self.prefix_ids: list[int] = []   # last prompt this prefill worker read; used for prefix-aware routing
@@ -810,6 +1016,12 @@ class WorkerPool:
         """Largest opt-in among prefill workers that are still up. 1 is one prompt at a time."""
         with self._cv:
             caps = [worker.prefill_batch for worker in self.workers if worker.alive and worker.role == "prefill"]
+        return max(caps) if caps else 1
+
+    def max_decode_batch(self) -> int:
+        """Largest opt-in among decode workers that are still up. 1 is one sequence at a time."""
+        with self._cv:
+            caps = [worker.decode_batch for worker in self.workers if worker.alive and worker.role == "decode"]
         return max(caps) if caps else 1
 
     def stats(self) -> dict:
@@ -1087,17 +1299,33 @@ class _PrefillJob:
         self.worker_index = None
 
 
+class _DecodeJob:
+    """One request waiting to be continued with whatever else is already queued."""
+
+    def __init__(self, ids: list[int], max_new: int, sampling: dict, pre: dict, on_token=None):
+        self.ids = ids
+        self.max_new = max_new
+        self.sampling = sampling
+        self.pre = pre
+        self.on_token = on_token
+        self.claimed = False
+        self.result = None
+        self.error = None
+        self.worker_index = None
+
+
 class Router:
     def __init__(self, prefill: LineEngine, decode: LineEngine, eos: set[int], timeout: float,
                  kv_format: int | None, api_key: str, queue_timeout: float | None = None,
                  prefills=None, decodes=None, restart=None, release: bool = False,
-                 prefill_batch_wait: float = 0.02):
+                 prefill_batch_wait: float = 0.02, decode_batch_wait: float = 0.02):
         self.eos = eos
         self.timeout = timeout
         self.kv_format = kv_format
         self.api_key = api_key
         self.queue_timeout = self.timeout if queue_timeout is None else queue_timeout
         self.prefill_batch_wait = max(0.0, float(prefill_batch_wait))
+        self.decode_batch_wait = max(0.0, float(decode_batch_wait))
         self._restart = restart
         self.release = release
         self._release_lock = threading.Lock()
@@ -1106,6 +1334,11 @@ class Router:
         self._batch_cv = threading.Condition(self._batch_lock)
         self._batch_sealer = False
         self._batch_token = 0
+        self._decode_q: deque = deque()
+        self._decode_lock = threading.Lock()
+        self._decode_cv = threading.Condition(self._decode_lock)
+        self._decode_sealer = False
+        self._decode_token = 0
         self.prefill_pool = WorkerPool("prefill", _workers_of("prefill", prefill, prefills), self.queue_timeout)
         self.decode_pool = WorkerPool("decode", _workers_of("decode", decode, decodes), self.queue_timeout)
         self.prefill = self.prefill_pool.workers[0].engine
@@ -1132,6 +1365,7 @@ class Router:
             "prefill_restarting": prefill["restarting"],
             "decode_restarting": decode["restarting"],
             "prefill_batch": self.prefill_pool.max_prefill_batch(),
+            "decode_batch": self.decode_pool.max_decode_batch(),
         }
         if self.release:
             out["schedule"] = "release"
@@ -1342,6 +1576,8 @@ class Router:
         A failure after decode tokens were already handed to `on_token` does not move: those tokens are already
         on the wire, and a second worker would sample a new continuation.
         """
+        if self.decode_pool.max_decode_batch() > 1:
+            return self._decode_coalesced(ids, max_new, sampling, pre, on_token)
         tried: set[int] = set()
         last: BaseException | None = None
         attempts = 0
@@ -1362,6 +1598,117 @@ class Router:
                 if not self.decode_pool.has_untried(tried):
                     break
         raise RouterError(str(last) if last else "the decode worker failed")
+
+    def _clear_decode_sealer(self, token: int) -> None:
+        with self._decode_lock:
+            if self._decode_sealer and self._decode_token == token:
+                self._decode_sealer = False
+                self._decode_token += 1
+                self._decode_cv.notify_all()
+
+    def _decode_coalesced(self, ids: list[int], max_new: int, sampling: dict, pre: dict, on_token=None) -> dict:
+        """Wait briefly for other answers, then one decode worker continues that group together."""
+        job = _DecodeJob(ids, max_new, sampling, pre, on_token)
+        with self._decode_lock:
+            self._decode_q.append(job)
+            self._decode_cv.notify_all()
+        while job.result is None and job.error is None:
+            token = None
+            with self._decode_lock:
+                if job.result is not None or job.error is not None:
+                    break
+                if job.claimed or self._decode_sealer:
+                    self._decode_cv.wait()
+                    continue
+                self._decode_sealer = True
+                token = self._decode_token
+            try:
+                self._seal_decode_batch(token)
+            finally:
+                self._clear_decode_sealer(token)
+        if job.error is not None:
+            raise job.error
+        return job.result
+
+    def _seal_decode_batch(self, token: int) -> None:
+        group: list[_DecodeJob] = []
+        worker = None
+        try:
+            cap = max(1, self.decode_pool.max_decode_batch())
+            deadline = time.monotonic() + self.decode_batch_wait
+            with self._decode_lock:
+                while len(self._decode_q) < cap:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._decode_cv.wait(remaining)
+                n = decode_group_size(len(self._decode_q), cap)
+                for _ in range(n):
+                    item = self._decode_q.popleft()
+                    item.claimed = True
+                    group.append(item)
+            # Another decode worker can form its own group while this one runs.
+            self._clear_decode_sealer(token)
+            if not group:
+                return
+            worker = self.decode_pool.acquire()
+            keep = decode_group_size(len(group), worker.decode_batch)
+            extra = group[keep:]
+            group = group[:keep]
+            if extra:
+                with self._decode_lock:
+                    for item in reversed(extra):
+                        item.claimed = False
+                        self._decode_q.appendleft(item)
+                    self._decode_cv.notify_all()
+            if group:
+                self._run_decode_group(worker, group)
+        except Exception as exc:
+            err = exc if isinstance(exc, RouterError) else RouterError(str(exc))
+            for item in group:
+                if item.result is None and item.error is None:
+                    item.error = err
+            if worker is not None and (_is_down(exc) or _engine_dead(worker.engine)):
+                self._down(self.decode_pool, worker)
+        finally:
+            if worker is not None and not worker.retired:
+                self.decode_pool.release(worker)
+            with self._decode_lock:
+                for item in group:
+                    if item.result is None and item.error is None:
+                        item.error = RouterError("the decode batch did not finish")
+                self._decode_cv.notify_all()
+
+    def _run_decode_group(self, worker: Worker, group: list) -> None:
+        try:
+            if len(group) == 1:
+                job = group[0]
+                result = decode_phase(
+                    worker.engine, job.ids, job.max_new, job.sampling, self.timeout, job.pre, job.on_token)
+                result["prefill_worker"] = job.pre["prefill_worker"]
+                result["decode_worker"] = worker.index
+                job.result = result
+                job.worker_index = worker.index
+                return
+            results = decode_batch_phase(
+                worker.engine,
+                [(job.ids, job.max_new, job.sampling, job.pre, job.on_token) for job in group],
+                self.timeout)
+            for job, item in zip(group, results):
+                if isinstance(item, RouterError):
+                    job.error = item
+                else:
+                    item["prefill_worker"] = job.pre["prefill_worker"]
+                    item["decode_worker"] = worker.index
+                    job.result = item
+                    job.worker_index = worker.index
+        except Exception as exc:
+            err = exc if isinstance(exc, RouterError) else RouterError(str(exc))
+            for job in group:
+                if job.result is None and job.error is None:
+                    job.error = err
+            if _is_down(exc) or _engine_dead(worker.engine):
+                self._down(self.decode_pool, worker)
 
     def _stop_engine(self, engine) -> None:
         if engine is None:
@@ -1705,8 +2052,9 @@ def main(args) -> int:
     """`args` is the CLI namespace, or an object with the same attributes."""
     queue_timeout = float(getattr(args, "queue_timeout", 600))
     batch_wait = float(getattr(args, "prefill_batch_wait", 0.02))
+    decode_wait = float(getattr(args, "decode_batch_wait", 0.02))
     try:
-        described = plan(args.prefill_cmd, args.decode_cmd, args.host, args.port, queue_timeout, batch_wait)
+        described = plan(args.prefill_cmd, args.decode_cmd, args.host, args.port, queue_timeout, batch_wait, decode_wait)
     except (RouterError, ValueError) as exc:
         sys.stderr.write(f"edp: {exc}\n")
         return 2
@@ -1752,7 +2100,7 @@ def main(args) -> int:
     router = Router(
         prefills[0].engine, decodes[0].engine, _eos(args.eos), timeout, kv, args.api_key or "",
         queue_timeout, prefills=prefills, decodes=decodes, release=release,
-        prefill_batch_wait=batch_wait,
+        prefill_batch_wait=batch_wait, decode_batch_wait=decode_wait,
     )
     serve_http(router, args.host, args.port)
     return 0
@@ -1772,6 +2120,8 @@ def _add_edp_arguments(item) -> None:
                       help="seconds to wait for a free worker (0 fails at once when all of that role are busy)")
     item.add_argument("--prefill-batch-wait", type=float, default=0.02,
                       help="seconds to wait for more prompts before a prefill worker with --edp-prefill-batch starts (0 starts with whatever is already queued)")
+    item.add_argument("--decode-batch-wait", type=float, default=0.02,
+                      help="seconds to wait for more answers before a decode worker with --edp-decode-batch starts (0 starts with whatever is already queued)")
     item.add_argument("--kv", default="")
     item.add_argument("--family", default="",
                       help="qwen4 (default) or deepseek41: DeepSeek uses DS41 snapshots and --kv fp8|fp16")

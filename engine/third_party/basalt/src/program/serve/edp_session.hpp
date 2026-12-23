@@ -1,5 +1,6 @@
 // src/program/serve/edp_session.hpp - DeepSeek-V4.1 EDP serve loop (--edp-role prefill|decode).
 // Prefill may set --edp-prefill-batch N (2..16) for EBATCH of several prompts.
+// Decode may set --edp-decode-batch N (2..16) for several imported snapshots and EBATCH_DECODE.
 #pragma once
 
 #include "basalt/model/adapter.hpp"

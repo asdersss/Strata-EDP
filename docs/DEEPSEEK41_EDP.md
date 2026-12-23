@@ -4,9 +4,10 @@ Opt-in. A normal `basalt --serve` (or `strata_dsv41.py` without EDP) is unchange
 Qwen4 EDP and `strata launch` are unchanged.
 
 This page covers steps 1–3 of the DeepSeek feature list: hand KV/running state from a
-prefill worker to a decode worker, optional batch prefill on the prefill role, and
-streaming output plus CRC timing on the hand-off. Multi-P multi-D pools beyond the
-router, nvfp4 KV, indexer work and prefix cache are later steps.
+prefill worker to a decode worker, optional batch prefill on the prefill role, streaming
+output plus CRC timing on the hand-off, and optional concurrent decode on the decode
+role. Multi-P multi-D pools beyond the router, nvfp4 KV, indexer work and prefix cache
+are later steps.
 
 ## Shape
 
@@ -15,6 +16,7 @@ router, nvfp4 KV, indexer work and prefix cache are later steps.
 | Prefill | `--serve --edp-role prefill` | Reads the prompt, samples one answer token, pushes a DS41 snapshot on localhost TCP, stops |
 | Prefill batch | add `--edp-prefill-batch N` (2–16) | One prefill worker reads up to N waiting prompts; each body uses that session’s `prefill_chunk`, then the first answer tokens are sampled in one `decode_batch` across the N sessions. One snapshot per prompt |
 | Decode | `--serve --edp-role decode` | Pulls the snapshot, arms the prompt ids, continues generation |
+| Decode batch | add `--edp-decode-batch N` (2–16) | One decode worker admits up to N imported snapshots and continues them together with `decode_batch` windows (`BT` / `BDONE`). A further `EDP_PULL` while every slot is held is refused with `EDP_FULL`. 1 (default) is one sequence |
 | Off | omit `--edp-role` or `off` | Single-engine serve |
 
 The snapshot uses the same EDP1 envelope as Qwen4 EDP, with model tag `DS41`.
@@ -23,6 +25,9 @@ layers from `save_cells`. Drafter state is not included: both roles need `--spec
 
 Transport and control lines match Qwen4 EDP (`edp_push=`, `EDP_PULL`, `EDP_ARM`,
 `EDP_KV`, `EBATCH`, `EITEM`, `T`, `DONE`, `READY`), so `terminal/serve/edp_router.py` can own the workers.
+Decode batch adds `EBATCH_DECODE`, `BT`, `BDONE` and `EBATCH_DONE` on the decode role
+(same slot tags as basalt’s running-batch path). Qwen4 EDP still keeps decode one
+sequence per worker unless that decode command sets the DeepSeek flag.
 
 ## Start
 
@@ -52,6 +57,11 @@ python3 engine/dsv41/edp_cli.py serve \
 
 For batch prefill, add `--edp-prefill-batch 2` (or up to 16) on the **prefill** command only.
 `strata edp plan` / `edp_cli.py plan` then prints `prefill_batch`. A lone waiting request still uses the single-prompt path after `--prefill-batch-wait` (0.02 s unless you set it).
+
+For concurrent decode, add `--edp-decode-batch 2` (or up to 16) on the **decode** command only.
+The plan prints `decode_batch`. The router waits `--decode-batch-wait` (0.02 s unless you set it)
+for more ready hand-offs, then one decode worker pulls and arms each, runs `EBATCH_DECODE`,
+and streams `BT` / `BDONE` per slot. A lone ready request still uses the single-GEN path.
 
 `POST /v1/completions` with `"prompt": [<token ids>]` as for Qwen4 EDP.
 Temperature 0 is the path that can match a single `basalt` process.
@@ -146,8 +156,97 @@ the non-batched ids are the same-day 4+4 P/D baseline.
 ## Limits in this step
 
 - `--spec` must be 0; `--gpu-mode split` is refused under `--edp-role`
-- Decode stays one sequence; `--edp-prefill-batch` is refused on the decode role
-- Prompt bodies still use each session’s `prefill_chunk` (same kernels as a solo GEN); the joint step is the first-token `decode_batch`
-- First token before the hand-off is the single-prompt path only; batch prints after that prompt’s push
+- `--edp-prefill-batch` is refused on the decode role; `--edp-decode-batch` is refused on the prefill role
+- Without `--edp-decode-batch`, decode stays one sequence (same as Qwen4 EDP)
+- Prompt bodies still use each session’s `prefill_chunk` (same kernels as a solo GEN); the joint prefill step is the first-token `decode_batch`
+- First token before the hand-off is the single-prompt path only; prefill batch prints after that prompt’s push
 - Loopback TCP only; no RDMA
 - No prefix cache on the prefill worker in this version
+- Decode-batch GPU validation on pro6000 is not in this document yet
+
+## Benchmarks (pro6000, v2)
+
+Numbers below are **from the worker’s report** (`/tmp/dsv41-bench/results_v2.json` on
+pro6000); they were not re-checked against that file in this PR. Hardware: 8× RTX PRO
+6000 Blackwell, 97887 MiB each. Pack:
+`/mnt/disk1/model/DeepSeek-V4.1-Flash-1214-Basalt/DeepSeek-V4.1-Flash-1214-01.basalt`
+(+ part `02`). Harness: `/tmp/dsv41-bench/yang_bench.py`. Do not use the earlier
+`results.json` pass (client cursor reset made later runs re-read the first `DONE`).
+
+### Placement with `--peer-reserve-mib 2048,2048,2048`
+
+With `--diag-tier-ram 0` and `--peer-reserve-mib 2048,2048,2048`, expert homes were
+**main 9 / second 375 / RAM 0**. Sanity peaks (MiB): GPU0 19842, GPU1 81920, GPU2 95318,
+GPU3 95286. Full A plan (`--max-context 33792`) peaks: 27982 / 82172 / 95536 / 95270.
+
+### `--eos-ids`
+
+The bench used `--eos-ids 129279` (router `--eos 129279`) so runs could reach 256 tokens.
+Serve always also stops on pack EOS id **1**. Ready-prompt checks still stop after two
+tokens (`[3793, 1]`).
+
+### Commands
+
+Sanity (4-card peer, `--max-context 8192`):
+
+```sh
+basalt --serve --model /mnt/disk1/model/DeepSeek-V4.1-Flash-1214-Basalt/DeepSeek-V4.1-Flash-1214-01.basalt \
+  --max-context 8192 --gpu 0,1,2,3 --gpu-mode peer --max-running 1 \
+  --diag-tier-ram 0 --peer-reserve-mib 2048,2048,2048 \
+  --kv fp8 --spec 0 --ple-io direct --eos-ids 129279
+```
+
+**A** (single 4-card engine), long-prompt table used `--max-context 33792`:
+
+```sh
+basalt --serve --model …/DeepSeek-V4.1-Flash-1214-01.basalt \
+  --ple-io direct --spec 0 --kv fp8 --greedy --eos-ids 129279 \
+  --max-context 33792 --gpu 0,1,2,3 --gpu-mode peer --max-running 1 \
+  --diag-tier-ram 0 --peer-reserve-mib 2048,2048,2048
+```
+
+A concurrency (~1024 in / 256 out) used `--max-context 2048` and `--max-running N`.
+
+**B** (4+4 P/D): prefill GPUs `0–3`, decode `4–7`, same `--diag-tier-ram 0`,
+`--peer-reserve-mib 2048,2048,2048`, `--max-context 33792`, `--eos-ids 129279`. Router:
+`edp_cli.py serve --port 8093 --kv fp8 --eos 129279`. Decode was still one sequence per
+worker in that pass (no `--edp-decode-batch`).
+
+### A concurrency — single 4-card engine
+
+From the worker’s report; not re-checked against `results_v2.json` in this PR.
+
+| N | wall s | total out tok/s | TTFT ms med | decode tok/s per req med | e2e ms med |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 3.42 | 74.8 | 705 | 91.3 | 3339 |
+| 4 | 7.81 | 131.0 | 491 | 39.7 | 6879 |
+| 8 | 12.22 | 167.6 | 510 | 25.8 | 10324 |
+| 16 | 20.22 | 202.6 | 526 | 16.7 | 15731 |
+| 32 | 36.03 | 227.3 | 537 | 9.6 | 27147 |
+
+### B concurrency — 4+4 P/D (decode one sequence)
+
+From the worker’s report; not re-checked against `results_v2.json` in this PR.
+
+| N | wall s | total out tok/s | TTFT ms med [min–max] | e2e ms med [min–max] |
+| --- | --- | --- | --- | --- |
+| 1 | 3.31 | 77.3 | 556 | 3309 |
+| 4 | 11.61 | 88.2 | 4678 [526–8851] | 7424 [3241–11597] |
+| 8 | 22.77 | 89.9 | 10279 [517–20002] | 13025 [3191–22748] |
+| 16 | 44.95 | 91.1 | 21277 [589–42171] | 24033 [3275–44911] |
+| 32 | 89.74 | 91.3 | 43567 [577–86900] | 46333 [3251–89653] |
+
+Total output stays about 77–91 tok/s while TTFT and e2e grow with queue depth. That is
+the one-sequence decode limit this page’s `--edp-decode-batch` is meant to lift; GPU
+re-measure waits until pro6000 is free.
+
+### TTFT caveat (A concurrency)
+
+**A concurrency TTFT and e2e are not comparable with the P/D table until the client
+clocks from wave submit.**
+
+At N=32 the reported median TTFT is 537 ms and e2e 27147 ms while batch wall is 36.03 s.
+The harness timed each slot from its own `BGEN` (after waiting for earlier `BADM`
+admissions), so queueing before admission is left out. P/D HTTP timing already includes
+queueing (TTFT grows with N). Wall time and total output tok/s are the comparable
+concurrency metrics. A client fix and rerun wait for free GPUs.

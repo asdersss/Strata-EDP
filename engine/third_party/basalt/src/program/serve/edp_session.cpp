@@ -468,6 +468,149 @@ bool decode_continue(basalt::model::ModelSession& sess, const std::vector<int32_
     return true;
 }
 
+struct DecodeSlot {
+    basalt::model::ModelSession* sess = nullptr;
+    bool held = false;     // imported a snapshot (may still need ARM)
+    bool armed = false;    // history set; ready for GEN / EBATCH_DECODE
+    int64_t pos = 0;
+    int32_t token = -1;
+    std::vector<int32_t> ids;
+    // Active decode fields (EBATCH_DECODE):
+    bool active = false;
+    int limit = 0;
+    int made = 0;
+    int64_t dec_pos = 0;
+    int32_t cur = -1;
+    const char* finish = "length";
+    double decode_ms = 0;
+    basalt::kernels::SamplerParams sampling{};
+};
+
+void clear_decode_slot(DecodeSlot& s) {
+    if (s.sess) s.sess->kv_trim(0);
+    s.held = false;
+    s.armed = false;
+    s.pos = 0;
+    s.token = -1;
+    s.ids.clear();
+    s.active = false;
+    s.limit = 0;
+    s.made = 0;
+    s.dec_pos = 0;
+    s.cur = -1;
+    s.finish = "length";
+    s.decode_ms = 0;
+}
+
+/// Several armed decode slots: feed each hand-off first token without printing, then decode_batch
+/// windows with BT/BDONE framing (same slot tags as the normal running-batch path).
+bool decode_continue_batch(std::vector<DecodeSlot>& slots, const std::vector<int>& order,
+                           const std::vector<int64_t>& stop, std::string& err) {
+    const int n = static_cast<int>(order.size());
+    if (n < 1) {
+        err = "edp decode batch: empty";
+        return false;
+    }
+    const auto t0 = Clock::now();
+    std::vector<int> need_feed;
+    need_feed.reserve(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        DecodeSlot& sl = slots[static_cast<size_t>(order[static_cast<size_t>(i)])];
+        sl.made = 0;
+        sl.finish = "length";
+        sl.decode_ms = 0;
+        sl.dec_pos = sl.pos;
+        sl.cur = sl.token;
+        // Prefill already emitted the first answer token. GEN max_new is original-1 further tokens.
+        if (sl.limit < 1) {
+            sl.active = false;
+            basalt::protocol::emit("BDONE %d %d %s %.1f\n", order[static_cast<size_t>(i)], 0, sl.finish, 0.0);
+            continue;
+        }
+        sl.active = true;
+        need_feed.push_back(order[static_cast<size_t>(i)]);
+    }
+    if (!need_feed.empty()) {
+        std::vector<basalt::model::ModelSession*> peers(need_feed.size());
+        std::vector<basalt::model::DecodeRequest> reqs(need_feed.size());
+        std::vector<int32_t> outs(need_feed.size(), -1);
+        for (size_t j = 0; j < need_feed.size(); ++j) {
+            DecodeSlot& sl = slots[static_cast<size_t>(need_feed[j])];
+            peers[j] = sl.sess;
+            reqs[j].tokens = &sl.cur;
+            reqs[j].n_tokens = 1;
+            reqs[j].pos = sl.dec_pos;
+            reqs[j].next_token = &outs[j];
+            reqs[j].sampling = &sl.sampling;
+        }
+        const auto r = peers[0]->decode_batch(peers.data(), reqs.data(), static_cast<int>(need_feed.size()));
+        if (!r.ok()) {
+            err = r.message;
+            return false;
+        }
+        for (size_t j = 0; j < need_feed.size(); ++j) {
+            DecodeSlot& sl = slots[static_cast<size_t>(need_feed[j])];
+            ++sl.dec_pos;
+            sl.cur = outs[j];
+        }
+    }
+    while (true) {
+        std::vector<int> live;
+        live.reserve(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            DecodeSlot& sl = slots[static_cast<size_t>(order[static_cast<size_t>(i)])];
+            if (sl.active) live.push_back(order[static_cast<size_t>(i)]);
+        }
+        if (live.empty()) break;
+        // Emit this window's tokens, then advance with decode_batch for slots that still need more.
+        std::vector<int> advance;
+        advance.reserve(live.size());
+        for (int slot : live) {
+            DecodeSlot& sl = slots[static_cast<size_t>(slot)];
+            basalt::protocol::emit("BT %d %d\n", slot, sl.cur);
+            ++sl.made;
+            bool stop_here = false;
+            for (int64_t s : stop)
+                if (s == sl.cur) {
+                    stop_here = true;
+                    break;
+                }
+            if (stop_here || sl.made >= sl.limit) {
+                sl.finish = stop_here ? "stop" : "length";
+                sl.decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                basalt::protocol::emit("BDONE %d %d %s %.1f\n", slot, sl.made, sl.finish, sl.decode_ms);
+                sl.active = false;
+                continue;
+            }
+            advance.push_back(slot);
+        }
+        if (advance.empty()) break;
+        std::vector<basalt::model::ModelSession*> peers(advance.size());
+        std::vector<basalt::model::DecodeRequest> reqs(advance.size());
+        std::vector<int32_t> outs(advance.size(), -1);
+        for (size_t j = 0; j < advance.size(); ++j) {
+            DecodeSlot& sl = slots[static_cast<size_t>(advance[j])];
+            peers[j] = sl.sess;
+            reqs[j].tokens = &sl.cur;
+            reqs[j].n_tokens = 1;
+            reqs[j].pos = sl.dec_pos;
+            reqs[j].next_token = &outs[j];
+            reqs[j].sampling = &sl.sampling;
+        }
+        const auto r = peers[0]->decode_batch(peers.data(), reqs.data(), static_cast<int>(advance.size()));
+        if (!r.ok()) {
+            err = r.message;
+            return false;
+        }
+        for (size_t j = 0; j < advance.size(); ++j) {
+            DecodeSlot& sl = slots[static_cast<size_t>(advance[j])];
+            ++sl.dec_pos;
+            sl.cur = outs[j];
+        }
+    }
+    return true;
+}
+
 uint32_t kv_format_id(const std::string& kv) { return kv == "fp16" ? 0u : 1u; }
 
 }  // namespace
@@ -482,14 +625,15 @@ int run_edp_session(CommonOptions& o, basalt::model::Started& started) {
         return 1;
     }
     const int prefill_slots = o.edp_role == 1 ? std::max(1, o.edp_prefill_batch) : 1;
-    if (static_cast<int>(started.sessions.size()) < prefill_slots) {
-        basalt::log::error("basalt", "edp: need %d sessions for --edp-prefill-batch %d (have %zu)", prefill_slots,
-                           o.edp_prefill_batch, started.sessions.size());
+    const int decode_slots = o.edp_role == 2 ? std::max(1, o.edp_decode_batch) : 1;
+    const int need_sessions = o.edp_role == 1 ? prefill_slots : decode_slots;
+    if (static_cast<int>(started.sessions.size()) < need_sessions) {
+        basalt::log::error("basalt", "edp: need %d sessions (have %zu)", need_sessions, started.sessions.size());
         return 1;
     }
     std::vector<basalt::model::ModelSession*> slots;
-    slots.reserve(static_cast<size_t>(prefill_slots));
-    for (int i = 0; i < prefill_slots; ++i) {
+    slots.reserve(static_cast<size_t>(need_sessions));
+    for (int i = 0; i < need_sessions; ++i) {
         auto& sess = *started.sessions[static_cast<size_t>(i)];
         if (const auto r = sess.prepare(); !r.ok()) {
             basalt::log::error("basalt", "edp: %s", r.message.c_str());
@@ -498,6 +642,12 @@ int run_edp_session(CommonOptions& o, basalt::model::Started& started) {
         slots.push_back(&sess);
     }
     auto& sess = *slots.front();
+    std::vector<DecodeSlot> dec_slots;
+    if (o.edp_role == 2) {
+        dec_slots.resize(static_cast<size_t>(decode_slots));
+        for (int i = 0; i < decode_slots; ++i) dec_slots[static_cast<size_t>(i)].sess = slots[static_cast<size_t>(i)];
+    }
+    int pending_arm = -1;   // decode slot waiting for EDP_ARM after EDP_PULL
     const auto& desc = started.model->desc();
     const uint32_t n_layers = static_cast<uint32_t>(desc.n_layers);
     const uint32_t max_ctx = static_cast<uint32_t>(o.max_context > 0 ? o.max_context : started.model->context());
@@ -508,20 +658,19 @@ int run_edp_session(CommonOptions& o, basalt::model::Started& started) {
 
     if (o.edp_role == 1 && prefill_slots > 1)
         basalt::log::info("basalt", "EDP role prefill (DS41 hand-off, --spec 0, prefill batch %d)", prefill_slots);
+    else if (o.edp_role == 2 && decode_slots > 1)
+        basalt::log::info("basalt", "EDP role decode (DS41 hand-off, --spec 0, decode batch %d)", decode_slots);
     else
         basalt::log::info("basalt", "EDP role %s (DS41 hand-off, --spec 0)",
                           o.edp_role == 1 ? "prefill" : "decode");
     // edp_router.wait_ready requires INFO ... edp=<role> before READY.
     if (o.edp_role == 1 && prefill_slots > 1)
         basalt::protocol::emit("INFO edp=prefill engine=basalt-ds41 edp_prefill_batch=%d\n", prefill_slots);
+    else if (o.edp_role == 2 && decode_slots > 1)
+        basalt::protocol::emit("INFO edp=decode engine=basalt-ds41 edp_decode_batch=%d\n", decode_slots);
     else
         basalt::protocol::emit("INFO edp=%s engine=basalt-ds41\n", o.edp_role == 1 ? "prefill" : "decode");
     basalt::protocol::emit("READY %lld stop\n", (long long) max_ctx);
-
-    bool edp_armed = false;
-    int64_t edp_pos = 0;
-    int32_t edp_token = -1;
-    std::vector<int32_t> armed_ids;
 
     std::string line;
     while (read_line(line)) {
@@ -541,6 +690,20 @@ int run_edp_session(CommonOptions& o, basalt::model::Started& started) {
                 basalt::protocol::emit("ERR EDP_PULL needs host port\n");
                 continue;
             }
+            int free_slot = -1;
+            for (int i = 0; i < decode_slots; ++i) {
+                if (!dec_slots[static_cast<size_t>(i)].held && !dec_slots[static_cast<size_t>(i)].armed &&
+                    !dec_slots[static_cast<size_t>(i)].active) {
+                    free_slot = i;
+                    break;
+                }
+            }
+            if (free_slot < 0) {
+                basalt::protocol::emit("ERR EDP_FULL: every decode slot is held (%d); wait for DONE/BDONE or raise "
+                                      "--edp-decode-batch\n",
+                                      decode_slots);
+                continue;
+            }
             const std::string host = rest.substr(0, sp);
             std::vector<uint8_t> blob;
             std::string err;
@@ -548,19 +711,25 @@ int run_edp_session(CommonOptions& o, basalt::model::Started& started) {
                 basalt::protocol::emit("ERR EDP pull: %s\n", err.c_str());
                 continue;
             }
+            DecodeSlot& ds = dec_slots[static_cast<size_t>(free_slot)];
             int64_t got_pos = 0;
             int32_t got_token = -1;
-            if (!import_blob(sess, blob.data(), blob.size(), kv_fmt, n_layers, max_ctx, got_pos, got_token, err)) {
+            if (!import_blob(*ds.sess, blob.data(), blob.size(), kv_fmt, n_layers, max_ctx, got_pos, got_token, err)) {
                 basalt::protocol::emit("ERR EDP import: %s\n", err.c_str());
-                sess.kv_trim(0);
-                edp_armed = false;
+                clear_decode_slot(ds);
                 continue;
             }
-            edp_pos = got_pos;
-            edp_token = got_token;
-            edp_armed = false;
-            armed_ids.clear();
-            basalt::protocol::emit("EDP_NEED_ARM %lld %d\n", (long long) edp_pos, edp_token);
+            ds.held = true;
+            ds.armed = false;
+            ds.pos = got_pos;
+            ds.token = got_token;
+            ds.ids.clear();
+            pending_arm = free_slot;
+            // Solo keeps the two-field line the router already parses; batch adds the slot index.
+            if (decode_slots > 1)
+                basalt::protocol::emit("EDP_NEED_ARM %d %lld %d\n", free_slot, (long long) ds.pos, ds.token);
+            else
+                basalt::protocol::emit("EDP_NEED_ARM %lld %d\n", (long long) ds.pos, ds.token);
             continue;
         }
 
@@ -569,10 +738,11 @@ int run_edp_session(CommonOptions& o, basalt::model::Started& started) {
                 basalt::protocol::emit("ERR EDP_ARM: this engine was not started with --edp-role decode\n");
                 continue;
             }
-            if (edp_pos < 1) {
+            if (pending_arm < 0 || pending_arm >= decode_slots || !dec_slots[static_cast<size_t>(pending_arm)].held) {
                 basalt::protocol::emit("ERR EDP_ARM: pull a hand-off first\n");
                 continue;
             }
+            DecodeSlot& ds = dec_slots[static_cast<size_t>(pending_arm)];
             std::vector<int32_t> ids;
             const char* s = line.size() > 8 ? line.c_str() + 8 : "";
             while (*s) {
@@ -586,17 +756,22 @@ int run_edp_session(CommonOptions& o, basalt::model::Started& started) {
                 s = ee;
                 if (*s == ',') ++s;
             }
-            if (static_cast<int64_t>(ids.size()) != edp_pos) {
-                basalt::protocol::emit("ERR EDP_ARM: need %lld prompt ids for this hand-off\n", (long long) edp_pos);
+            if (static_cast<int64_t>(ids.size()) != ds.pos) {
+                basalt::protocol::emit("ERR EDP_ARM: need %lld prompt ids for this hand-off\n", (long long) ds.pos);
                 continue;
             }
-            if (const auto r = sess.set_history(ids.data(), static_cast<int64_t>(ids.size())); !r.ok()) {
+            if (const auto r = ds.sess->set_history(ids.data(), static_cast<int64_t>(ids.size())); !r.ok()) {
                 basalt::protocol::emit("ERR EDP_ARM: %s\n", r.message.c_str());
                 continue;
             }
-            armed_ids = std::move(ids);
-            edp_armed = true;
-            basalt::protocol::emit("EDP_OK %lld %d\n", (long long) edp_pos, edp_token);
+            ds.ids = std::move(ids);
+            ds.armed = true;
+            ds.held = true;
+            if (decode_slots > 1)
+                basalt::protocol::emit("EDP_OK %d %lld %d\n", pending_arm, (long long) ds.pos, ds.token);
+            else
+                basalt::protocol::emit("EDP_OK %lld %d\n", (long long) ds.pos, ds.token);
+            pending_arm = -1;
             continue;
         }
 
@@ -767,6 +942,118 @@ int run_edp_session(CommonOptions& o, basalt::model::Started& started) {
             continue;
         }
 
+        if (line.rfind("EBATCH_DECODE ", 0) == 0) {
+            if (o.edp_role != 2) {
+                basalt::protocol::emit("ERR EBATCH_DECODE: this engine was not started with --edp-role decode\n");
+                continue;
+            }
+            char* end = nullptr;
+            const long n = std::strtol(line.c_str() + 14, &end, 10);
+            if (end == line.c_str() + 14 || (end && *end) || n < 1) {
+                basalt::protocol::emit("ERR EBATCH_DECODE: need a count from 1 to %d\n", decode_slots);
+                continue;
+            }
+            if (n > decode_slots) {
+                basalt::protocol::emit(
+                    "ERR EBATCH_DECODE: need 1..%d prompts (this worker was started with --edp-decode-batch %d)\n",
+                    decode_slots, o.edp_decode_batch);
+                continue;
+            }
+            std::vector<std::string> texts;
+            bool eof = false;
+            for (long i = 0; i < n; ++i) {
+                if (!read_line(line)) {
+                    eof = true;
+                    break;
+                }
+                texts.push_back(std::move(line));
+            }
+            if (eof) return 0;
+            std::vector<GenReq> qs(static_cast<size_t>(n));
+            std::string why;
+            int bad = -1;
+            for (int i = 0; i < static_cast<int>(n); ++i) {
+                if (bad >= 0) continue;
+                if (!parse_gen(texts[static_cast<size_t>(i)], qs[static_cast<size_t>(i)], why) ||
+                    !check_prompt(qs[static_cast<size_t>(i)], why))
+                    bad = i;
+            }
+            if (bad >= 0) {
+                basalt::protocol::emit("ERR EBATCH_DECODE item %d: %s\n", bad, why.c_str());
+                continue;
+            }
+            // Match each GEN to one armed slot (prompt ids + handed-over first token).
+            std::vector<int> order(static_cast<size_t>(n), -1);
+            std::vector<char> used(static_cast<size_t>(decode_slots), 0);
+            bool match_ok = true;
+            for (int i = 0; i < static_cast<int>(n); ++i) {
+                const GenReq& q = qs[static_cast<size_t>(i)];
+                int found = -1;
+                for (int s = 0; s < decode_slots; ++s) {
+                    if (used[static_cast<size_t>(s)]) continue;
+                    DecodeSlot& ds = dec_slots[static_cast<size_t>(s)];
+                    if (!ds.armed || ds.pos < 1) continue;
+                    if (static_cast<int64_t>(q.ids.size()) != ds.pos + 1) continue;
+                    if (q.ids[static_cast<size_t>(ds.pos)] != ds.token) continue;
+                    if (static_cast<int64_t>(ds.ids.size()) != ds.pos) continue;
+                    bool same = true;
+                    for (int64_t j = 0; j < ds.pos; ++j) {
+                        if (q.ids[static_cast<size_t>(j)] != ds.ids[static_cast<size_t>(j)]) {
+                            same = false;
+                            break;
+                        }
+                    }
+                    if (!same) continue;
+                    found = s;
+                    break;
+                }
+                if (found < 0) {
+                    basalt::protocol::emit("ERR EBATCH_DECODE item %d: no armed hand-off matches this GEN\n", i);
+                    match_ok = false;
+                    break;
+                }
+                used[static_cast<size_t>(found)] = 1;
+                order[static_cast<size_t>(i)] = found;
+                DecodeSlot& ds = dec_slots[static_cast<size_t>(found)];
+                ds.sampling = make_sampling(q);
+                const int room = static_cast<int>(o.max_context - static_cast<int64_t>(q.ids.size()));
+                ds.limit = std::min(q.max_new, std::max(0, room));
+            }
+            if (!match_ok) continue;
+            if (n == 1) {
+                // One GEN still uses the solo T/DONE path so a batch-capable worker matches a single request.
+                DecodeSlot& ds = dec_slots[static_cast<size_t>(order[0])];
+                const GenReq& q = qs[0];
+                int made = 0;
+                const char* finish = "length";
+                double decode_ms = 0;
+                std::string err;
+                if (!decode_continue(*ds.sess, q.ids, static_cast<int>(ds.pos), ds.limit, stop, ds.sampling, made, finish,
+                                     decode_ms, err)) {
+                    basalt::protocol::emit("ERR decode: %s\n", err.c_str());
+                    clear_decode_slot(ds);
+                    continue;
+                }
+                basalt::protocol::emit("DONE %d %lld 0.0 %.1f %s 0 0 0 0 0\n", made, (long long) (q.ids.size() - 1),
+                                      decode_ms, finish);
+                clear_decode_slot(ds);
+                basalt::protocol::emit("EBATCH_DONE 1\n");
+                continue;
+            }
+            {
+                std::string err;
+                basalt::log::info("basalt", "EDP decode batch %d: joint decode_batch windows", static_cast<int>(n));
+                if (!decode_continue_batch(dec_slots, order, stop, err)) {
+                    basalt::protocol::emit("ERR decode: %s\n", err.c_str());
+                    for (int s : order) clear_decode_slot(dec_slots[static_cast<size_t>(s)]);
+                    continue;
+                }
+                for (int s : order) clear_decode_slot(dec_slots[static_cast<size_t>(s)]);
+                basalt::protocol::emit("EBATCH_DONE %d\n", static_cast<int>(n));
+            }
+            continue;
+        }
+
         GenReq q;
         std::string perr;
         if (!parse_gen(line, q, perr)) {
@@ -796,48 +1083,50 @@ int run_edp_session(CommonOptions& o, basalt::model::Started& started) {
                 continue;
             }
 
-            // decode role
-            if (!edp_armed || edp_pos < 1) {
-                basalt::protocol::emit("ERR EDP decode worker will not prefill; EDP_PULL and EDP_ARM a hand-off that is a "
-                      "prefix of this prompt\n");
-                continue;
-            }
-            // GEN must be prompt ids + first_token
-            if (static_cast<int64_t>(q.ids.size()) != edp_pos + 1 || q.ids[static_cast<size_t>(edp_pos)] != edp_token) {
-                basalt::protocol::emit("ERR EDP: GEN must be the armed prompt plus the handed-over first token\n");
-                continue;
-            }
-            if (static_cast<int64_t>(armed_ids.size()) != edp_pos) {
-                basalt::protocol::emit("ERR EDP: arm the hand-off first\n");
-                continue;
-            }
-            for (int64_t i = 0; i < edp_pos; ++i) {
-                if (q.ids[static_cast<size_t>(i)] != armed_ids[static_cast<size_t>(i)]) {
-                    basalt::protocol::emit("ERR EDP: GEN prompt does not match the armed hand-off\n");
+            // decode role (solo GEN): one armed slot whose hand-off matches this prompt.
+            int slot = -1;
+            for (int i = 0; i < decode_slots; ++i) {
+                DecodeSlot& ds = dec_slots[static_cast<size_t>(i)];
+                if (!ds.armed || ds.pos < 1) continue;
+                if (static_cast<int64_t>(q.ids.size()) != ds.pos + 1) continue;
+                if (q.ids[static_cast<size_t>(ds.pos)] != ds.token) continue;
+                if (static_cast<int64_t>(ds.ids.size()) != ds.pos) continue;
+                bool same = true;
+                for (int64_t j = 0; j < ds.pos; ++j) {
+                    if (q.ids[static_cast<size_t>(j)] != ds.ids[static_cast<size_t>(j)]) {
+                        same = false;
+                        break;
+                    }
+                }
+                if (!same) continue;
+                if (slot >= 0) {
+                    basalt::protocol::emit("ERR EDP: several armed hand-offs match this GEN; use EBATCH_DECODE\n");
                     goto next_line;
                 }
+                slot = i;
+            }
+            if (slot < 0) {
+                basalt::protocol::emit("ERR EDP decode worker will not prefill; EDP_PULL and EDP_ARM a hand-off that is a "
+                                      "prefix of this prompt\n");
+                continue;
             }
             {
+                DecodeSlot& ds = dec_slots[static_cast<size_t>(slot)];
                 const int room = static_cast<int>(o.max_context - static_cast<int64_t>(q.ids.size()));
                 const int limit = std::min(q.max_new, std::max(0, room));
                 int made = 0;
                 const char* finish = "length";
                 double decode_ms = 0;
                 std::string err;
-                if (!decode_continue(sess, q.ids, static_cast<int>(edp_pos), limit, stop, sampling, made, finish,
+                if (!decode_continue(*ds.sess, q.ids, static_cast<int>(ds.pos), limit, stop, sampling, made, finish,
                                      decode_ms, err)) {
                     basalt::protocol::emit("ERR decode: %s\n", err.c_str());
-                    sess.kv_trim(0);
-                    edp_armed = false;
+                    clear_decode_slot(ds);
                     continue;
                 }
-                sess.kv_trim(0);
-                edp_armed = false;
-                armed_ids.clear();
-                edp_pos = 0;
-                edp_token = -1;
-                basalt::protocol::emit("DONE %d %lld 0.0 %.1f %s 0 0 0 0 0\n", made, (long long) (q.ids.size() - 1), decode_ms,
-                      finish);
+                clear_decode_slot(ds);
+                basalt::protocol::emit("DONE %d %lld 0.0 %.1f %s 0 0 0 0 0\n", made, (long long) (q.ids.size() - 1),
+                                      decode_ms, finish);
             }
         }
     next_line:;

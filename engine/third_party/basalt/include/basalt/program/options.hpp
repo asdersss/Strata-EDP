@@ -172,6 +172,9 @@ struct CommonOptions {
     /// --edp-prefill-batch N (DeepSeek-V4.1 prefill role only): prompts one prefill worker reads together (2..16).
     /// 1 (default) is one prompt at a time. Sets --max-running to N so the start makes N sessions.
     int edp_prefill_batch = 1;
+    /// --edp-decode-batch N (DeepSeek-V4.1 decode role only): imported snapshots one decode worker holds together (2..16).
+    /// 1 (default) is one sequence. Sets --max-running to N so the start makes N sessions.
+    int edp_decode_batch = 1;
     bool generates = true;             ///< false: this run produces no tokens (a model flag says so)
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests (--vision and
     /// --vision-external).

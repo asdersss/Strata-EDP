@@ -211,6 +211,9 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::edp_prefill_batch:
         o.edp_prefill_batch = (int) v.number;
         break;
+    case Flag::edp_decode_batch:
+        o.edp_decode_batch = (int) v.number;
+        break;
     case Flag::reproducible: o.reproducible = true; break;
     case Flag::vision: o.vision = true; o.vision_in_engine = true; break;
     case Flag::vision_external: o.vision = true; break;

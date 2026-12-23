@@ -106,6 +106,10 @@ public:
             basalt::log::error("basalt deepseek41", "--edp-prefill-batch must be 1 to 16");
             return 2;
         }
+        if (o.edp_decode_batch < 1 || o.edp_decode_batch > 16) {
+            basalt::log::error("basalt deepseek41", "--edp-decode-batch must be 1 to 16");
+            return 2;
+        }
         if (o.edp_prefill_batch > 1) {
             if (o.edp_role != 1) {
                 basalt::log::error("basalt deepseek41", "--edp-prefill-batch belongs on --serve --edp-role prefill");
@@ -115,9 +119,22 @@ public:
                 basalt::log::error("basalt deepseek41", "--edp-prefill-batch needs --serve");
                 return 2;
             }
-            // N sessions for the joint first-token decode_batch; decode stays one sequence.
+            // N sessions for the joint first-token decode_batch.
             o.max_running = o.edp_prefill_batch;
             o.batch = o.edp_prefill_batch;
+        }
+        if (o.edp_decode_batch > 1) {
+            if (o.edp_role != 2) {
+                basalt::log::error("basalt deepseek41", "--edp-decode-batch belongs on --serve --edp-role decode");
+                return 2;
+            }
+            if (!o.serve) {
+                basalt::log::error("basalt deepseek41", "--edp-decode-batch needs --serve");
+                return 2;
+            }
+            // N sessions for concurrent imported snapshots.
+            o.max_running = o.edp_decode_batch;
+            o.batch = o.edp_decode_batch;
         }
         if (o.edp_role != 0) {
             if (!o.serve) {
@@ -128,11 +145,12 @@ public:
                 basalt::log::error("basalt deepseek41", "--edp-role: refuse --gpu-mode split in this version");
                 return 2;
             }
-            if (o.edp_role == 2 && (o.batch > 1 || o.max_running > 1 || o.edp_prefill_batch > 1)) {
-                basalt::log::error("basalt deepseek41", "--edp-role decode: one sequence per worker");
+            if (o.edp_role == 2 && o.edp_decode_batch <= 1 && (o.batch > 1 || o.max_running > 1 || o.edp_prefill_batch > 1)) {
+                basalt::log::error("basalt deepseek41",
+                                   "--edp-role decode: one sequence unless --edp-decode-batch N (2..16)");
                 return 2;
             }
-            if (o.edp_role == 1 && o.edp_prefill_batch <= 1 && (o.batch > 1 || o.max_running > 1)) {
+            if (o.edp_role == 1 && o.edp_prefill_batch <= 1 && (o.batch > 1 || o.max_running > 1 || o.edp_decode_batch > 1)) {
                 basalt::log::error("basalt deepseek41",
                                    "--edp-role prefill: one sequence unless --edp-prefill-batch N (2..16)");
                 return 2;

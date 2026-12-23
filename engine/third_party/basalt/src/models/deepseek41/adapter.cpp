@@ -102,6 +102,23 @@ public:
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt deepseek41")) return code;
         if (o.kv.empty()) o.kv = model::kv_default(kv_formats());
         (void) ctxp::cache_format(o.kv, fmt);   // the list took the name
+        if (o.edp_prefill_batch < 1 || o.edp_prefill_batch > 16) {
+            basalt::log::error("basalt deepseek41", "--edp-prefill-batch must be 1 to 16");
+            return 2;
+        }
+        if (o.edp_prefill_batch > 1) {
+            if (o.edp_role != 1) {
+                basalt::log::error("basalt deepseek41", "--edp-prefill-batch belongs on --serve --edp-role prefill");
+                return 2;
+            }
+            if (!o.serve) {
+                basalt::log::error("basalt deepseek41", "--edp-prefill-batch needs --serve");
+                return 2;
+            }
+            // N sessions for the joint first-token decode_batch; decode stays one sequence.
+            o.max_running = o.edp_prefill_batch;
+            o.batch = o.edp_prefill_batch;
+        }
         if (o.edp_role != 0) {
             if (!o.serve) {
                 basalt::log::error("basalt deepseek41", "--edp-role needs --serve");
@@ -111,8 +128,13 @@ public:
                 basalt::log::error("basalt deepseek41", "--edp-role: refuse --gpu-mode split in this version");
                 return 2;
             }
-            if (o.batch > 1 || o.max_running > 1) {
-                basalt::log::error("basalt deepseek41", "--edp-role: one sequence per worker in this version");
+            if (o.edp_role == 2 && (o.batch > 1 || o.max_running > 1 || o.edp_prefill_batch > 1)) {
+                basalt::log::error("basalt deepseek41", "--edp-role decode: one sequence per worker");
+                return 2;
+            }
+            if (o.edp_role == 1 && o.edp_prefill_batch <= 1 && (o.batch > 1 || o.max_running > 1)) {
+                basalt::log::error("basalt deepseek41",
+                                   "--edp-role prefill: one sequence unless --edp-prefill-batch N (2..16)");
                 return 2;
             }
             // Drafter state is not in the DS41 snapshot.

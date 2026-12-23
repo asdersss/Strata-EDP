@@ -61,6 +61,7 @@ BASALT_FLAG(dump_final_r, "--dump-final-r", String, false, false, 0x1, 0x0, 0, "
 BASALT_FLAG(dump_mixed, "--dump-mixed", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(dump_residual, "--dump-residual", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(dump_routing, "--dump-routing", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(edp_prefill_batch, "--edp-prefill-batch", Int, false, false, 0x2, 0x0, 0, "", "--edp-prefill-batch must be 1 to 16", "basalt")
 BASALT_FLAG(edp_role, "--edp-role", Choice, false, false, 0x2, 0x0, 0, "off|prefill|decode", "--edp-role: off, prefill or decode", "basalt")
 BASALT_FLAG(eos_ids, "--eos-ids", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(exp, "--exp", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")

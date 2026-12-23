@@ -38,6 +38,13 @@ KIND_DF2_KV = 15
 KIND_DF2_META = 16
 # Optional, one per attention layer, only when kv_format is nvfp4. Version stays 1.
 KIND_NVFP4_GS = 17
+# DeepSeek DS41 optional DSpark sections (after KV). Version stays 1.
+DS41_KIND_DSPARK_META = 3
+DS41_KIND_DSPARK_RING = 4
+DS41_DSPARK_STAGES = 3
+DS41_DSPARK_WINDOW_SLOTS = 136
+DS41_DSPARK_LATENT = 512
+DS41_DSPARK_META_HEAD = 20
 NVFP4_GS_BYTES = 8
 MTP_LAYER = -2
 MTP_PRIME_BYTES = 72
@@ -70,6 +77,39 @@ def pack_mtp_prime(k: int, live: int, drafts: list[int], conf: list[float] | Non
     ids = (list(drafts) + [0] * 8)[:8]
     probs = (list(conf) + [1.0] * 8)[:8] if conf is not None else [1.0] * 8
     return struct.pack("<HH i 8i 8f", int(k), 0, int(live), *[int(x) for x in ids], *[float(x) for x in probs])
+
+
+def pack_ds41_dspark_meta(spec: int, ring_pos: list[int], window: int = 0) -> bytes:
+    """DS41 DSpark meta: spec, geometry, window id, then ring_pos[window_slots]."""
+    slots = DS41_DSPARK_WINDOW_SLOTS
+    if len(ring_pos) != slots:
+        raise EdpError("DSpark ring_pos length does not match the window")
+    head = struct.pack(
+        "<HHHHHH i I",
+        int(spec),
+        0,
+        DS41_DSPARK_STAGES,
+        slots,
+        DS41_DSPARK_LATENT,
+        0,
+        int(window),
+        slots,
+    )
+    return head + struct.pack("<" + "q" * slots, *[int(x) for x in ring_pos])
+
+
+def unpack_ds41_dspark_meta(payload: bytes) -> dict:
+    if len(payload) < DS41_DSPARK_META_HEAD:
+        raise EdpError("DSpark meta is too short")
+    spec, flags, stages, slots, latent, pad, window, n_pos = struct.unpack_from("<HHHHHH i I", payload, 0)
+    if flags != 0 or pad != 0:
+        raise EdpError("DSpark meta flags are not zero")
+    if stages != DS41_DSPARK_STAGES or slots != DS41_DSPARK_WINDOW_SLOTS or latent != DS41_DSPARK_LATENT:
+        raise EdpError("DSpark meta geometry does not match")
+    if n_pos != slots or len(payload) != DS41_DSPARK_META_HEAD + slots * 8:
+        raise EdpError("DSpark meta size does not match its geometry")
+    ring_pos = list(struct.unpack_from("<" + "q" * slots, payload, DS41_DSPARK_META_HEAD))
+    return {"spec": spec, "stages": stages, "window_slots": slots, "latent": latent, "window": window, "ring_pos": ring_pos}
 
 
 def unpack_mtp_prime(payload: bytes) -> dict:

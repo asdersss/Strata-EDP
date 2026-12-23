@@ -15,6 +15,7 @@
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark.hpp"
+#include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/meta.hpp"
 #include "models/deepseek41/model.hpp"
 
@@ -155,13 +156,19 @@ public:
                                    "--edp-role prefill: one sequence unless --edp-prefill-batch N (2..16)");
                 return 2;
             }
-            // Drafter state is not in the DS41 snapshot.
-            if (o.spec_given && o.spec != 0) {
-                basalt::log::error("basalt deepseek41", "--edp-role needs --spec 0 (drafter state is not handed over)");
+            // Default under EDP stays --spec 0 until GPU validation. Passing --spec N (>=2) on both
+            // workers ships DSpark rings in the snapshot. --spec 1 is plain decode with a one-row window.
+            if (!o.spec_given) {
+                o.spec = 0;
+                o.spec_given = true;
+            }
+            if (o.spec == 1) o.spec = 0;
+            if (o.spec >= 2 && o.edp_decode_batch > kDsparkMaxBatchSlots) {
+                basalt::log::error("basalt deepseek41",
+                                   "--edp-decode-batch %d with --spec %d: drafting takes at most %d slots",
+                                   o.edp_decode_batch, o.spec, kDsparkMaxBatchSlots);
                 return 2;
             }
-            o.spec = 0;
-            o.spec_given = true;
             o.prompt_cache = 0;
         }
         if (o.ple_io != "direct" && o.ple_io != "ram") {
@@ -188,6 +195,15 @@ public:
                 basalt::log::info("basalt deepseek41", "no dspark/gguf section: %s", o.spec >= 2 ? "prompt lookup" : "plain decode");
         }
         if (o.spec >= 2 && o.spec_oracle.empty() && !drafter && o.suffix_draft <= 0) {
+            if (o.edp_role != 0) {
+                if (!opened)
+                    basalt::log::error("basalt deepseek41",
+                                       "--edp-role --spec %d cannot read the pack to check for dspark/gguf", o.spec);
+                else
+                    basalt::log::error("basalt deepseek41",
+                                       "--edp-role --spec %d needs the pack's dspark/gguf section", o.spec);
+                return 2;
+            }
             basalt::log::warn("basalt deepseek41", "--spec %d off: the pack has no dspark/gguf section", o.spec);
             o.spec = 0;
         }

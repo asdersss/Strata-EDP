@@ -86,6 +86,41 @@ int main() {
     check(open(torn.data(), torn.size(), info, sections, err, false), "open can skip a crc the caller already checked");
     check(sections.size() == 1 && info.pos == 4, "skipped crc still reads the section");
 
+    {
+        std::vector<uint8_t> rings;
+        begin(rings);
+        const uint8_t running[4] = {'r', 'u', 'n', 'n'};
+        check(add(rings, kRunning, kRunningLayer, 0, running, 4, err), "add running");
+        std::vector<uint8_t> meta(dspark_meta_bytes(kDsparkWindowSlots), 0);
+        store_u16(meta.data(), 3);
+        store_u16(meta.data() + 4, kDsparkStages);
+        store_u16(meta.data() + 6, kDsparkWindowSlots);
+        store_u16(meta.data() + 8, kDsparkLatent);
+        store_u32(meta.data() + 16, kDsparkWindowSlots);
+        check(add(rings, kDsparkMeta, kDsparkMetaLayer, 0, meta.data(), static_cast<uint32_t>(meta.size()), err),
+              "add dspark meta");
+        std::vector<uint8_t> ring(kDsparkRingBytes, 7);
+        for (uint16_t stage = 0; stage < kDsparkStages; ++stage) {
+            check(add(rings, kDsparkRing, static_cast<int16_t>(stage), 0, ring.data(), kDsparkRingBytes, err),
+                  "add dspark ring");
+        }
+        Info rinfo;
+        rinfo.kv_format = 1;
+        rinfo.n_layers = 40;
+        rinfo.pos = 4;
+        rinfo.max_ctx = 8192;
+        rinfo.first_token = 7;
+        rinfo.n_sections = 5;
+        rinfo.running_bytes = 4;
+        rinfo.kv_layers = 0;
+        check(finish(rings, rinfo, err), "finish dspark blob");
+        Info opened;
+        std::vector<Section> got;
+        check(open(rings.data(), rings.size(), opened, got, err), "open dspark blob");
+        check(got.size() == 5 && got[1].kind == kDsparkMeta && got[2].kind == kDsparkRing, "dspark kinds survive open");
+        check(got[2].nbytes == kDsparkRingBytes && got[4].layer == 2, "dspark ring sizes");
+    }
+
     // Microbench on this CPU: show the fast path is already slicing-by-8, not a bit loop.
     std::vector<uint8_t> big(4u << 20);  // 4 MiB
     for (size_t i = 0; i < big.size(); ++i) big[i] = static_cast<uint8_t>(i & 255);

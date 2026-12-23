@@ -42,6 +42,28 @@ class Ds41BatchPlanTest(unittest.TestCase):
             edp_router.plan(pre, dec, "127.0.0.1", 8090)
         self.assertIn("decode worker must not use --edp-prefill-batch", str(ctx.exception))
 
+    def test_plan_refuses_mismatched_spec(self):
+        pre = "basalt --serve --edp-role prefill --model a.basalt --gpu 0 --spec 3"
+        dec = "basalt --serve --edp-role decode --model a.basalt --gpu 1 --spec 0"
+        with self.assertRaises(edp_router.RouterError) as ctx:
+            edp_router.plan(pre, dec, "127.0.0.1", 8090)
+        self.assertIn("--spec", str(ctx.exception))
+
+    def test_plan_reports_dspark_when_spec_3_on_both(self):
+        pre = "basalt --serve --edp-role prefill --model a.basalt --gpu 0 --spec 3"
+        dec = "basalt --serve --edp-role decode --model a.basalt --gpu 1 --spec 3"
+        plan = edp_router.plan(pre, dec, "127.0.0.1", 8090)
+        self.assertEqual(plan["drafter"], "dspark")
+        self.assertEqual(plan["spec"], 3)
+        self.assertIn("DSpark", plan["wired"])
+
+    def test_plan_refuses_decode_batch_above_8_with_spec(self):
+        pre = "basalt --serve --edp-role prefill --model a.basalt --gpu 0 --spec 3"
+        dec = "basalt --serve --edp-role decode --edp-decode-batch 9 --model a.basalt --gpu 1 --spec 3"
+        with self.assertRaises(edp_router.RouterError) as ctx:
+            edp_router.plan(pre, dec, "127.0.0.1", 8090)
+        self.assertIn("8", str(ctx.exception))
+
     def test_solo_plan_stays_batch_one(self):
         pre = "basalt --serve --edp-role prefill --model a.basalt --gpu 0"
         dec = "basalt --serve --edp-role decode --model a.basalt --gpu 1"

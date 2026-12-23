@@ -1,6 +1,10 @@
 // src/models/deepseek41/session_state.cpp - Session state: running state, memory limits, expert counts and map, cell save and restore, KV trim and room.
 #include "models/deepseek41/session_internal.hpp"
 
+#include "basalt/program/edp_format.hpp"
+
+#include <cstring>
+
 namespace basalt::models::deepseek41 {
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
@@ -29,6 +33,84 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     staged_ = false;
     last_drawn_.drawn = false;
     if (drafter_) drafter_->forget_from(dwin_, pos);
+    return {};
+}
+
+model::Result Session::edp_flush_drafter(int64_t pos) {
+    if (!drafter_ || max_window() <= 1) return {};
+    std::string err;
+    if (!flush_features(pos, err)) return {model::Status::Error, err.empty() ? "deepseek41: flushing drafter features failed" : err};
+    return {};
+}
+
+model::Result Session::edp_export_drafter(int64_t pos, std::vector<uint8_t>& meta, std::vector<std::vector<uint8_t>>& rings) {
+    meta.clear();
+    rings.clear();
+    if (!edp_has_drafter()) return {};
+    if (const auto r = edp_flush_drafter(pos); !r.ok()) return r;
+    std::vector<int64_t> ring_pos;
+    std::vector<std::vector<uint16_t>> host_rings;
+    std::string err;
+    if (!drafter_->save_window(dwin_, ring_pos, host_rings, err))
+        return {model::Status::Error, err.empty() ? "deepseek41: saving drafter rings failed" : err};
+    if ((int) ring_pos.size() != drafter_->window_slots() || (int) host_rings.size() != drafter_->stages())
+        return {model::Status::Error, "deepseek41: drafter ring geometry does not match the snapshot format"};
+    meta.clear();
+    basalt::program::edp::put_u16(meta, static_cast<uint16_t>(max_window()));
+    basalt::program::edp::put_u16(meta, 0);
+    basalt::program::edp::put_u16(meta, static_cast<uint16_t>(drafter_->stages()));
+    basalt::program::edp::put_u16(meta, static_cast<uint16_t>(drafter_->window_slots()));
+    basalt::program::edp::put_u16(meta, static_cast<uint16_t>(drafter_->latent()));
+    basalt::program::edp::put_u16(meta, 0);
+    basalt::program::edp::put_i32(meta, dwin_);
+    basalt::program::edp::put_u32(meta, static_cast<uint32_t>(ring_pos.size()));
+    for (int64_t p : ring_pos) basalt::program::edp::put_i64(meta, p);
+    rings.resize(host_rings.size());
+    for (size_t l = 0; l < host_rings.size(); ++l) {
+        const auto* bytes = reinterpret_cast<const uint8_t*>(host_rings[l].data());
+        rings[l].assign(bytes, bytes + host_rings[l].size() * sizeof(uint16_t));
+    }
+    return {};
+}
+
+model::Result Session::edp_import_drafter(int64_t pos, const uint8_t* meta, uint32_t meta_n, const uint8_t* const* rings,
+                                         const uint32_t* ring_n, int n_rings) {
+    (void) pos;
+    if (!edp_has_drafter()) return {model::Status::Error, "deepseek41: this worker has no DSpark drafter for the hand-off"};
+    if (meta == nullptr || meta_n < basalt::program::edp::kDsparkMetaHeadBytes)
+        return {model::Status::Error, "edp: DSpark meta is too short"};
+    const uint16_t spec = basalt::program::edp::load_u16(meta);
+    const uint16_t flags = basalt::program::edp::load_u16(meta + 2);
+    const uint16_t stages = basalt::program::edp::load_u16(meta + 4);
+    const uint16_t slots = basalt::program::edp::load_u16(meta + 6);
+    const uint16_t latent = basalt::program::edp::load_u16(meta + 8);
+    const uint16_t pad = basalt::program::edp::load_u16(meta + 10);
+    const uint32_t n_pos = basalt::program::edp::load_u32(meta + 16);
+    if (flags != 0 || pad != 0) return {model::Status::Error, "edp: DSpark meta flags are not zero"};
+    if (spec != static_cast<uint16_t>(max_window()))
+        return {model::Status::Error, "edp: --spec does not match this hand-off"};
+    if (stages != static_cast<uint16_t>(drafter_->stages()) || slots != static_cast<uint16_t>(drafter_->window_slots()) ||
+        latent != static_cast<uint16_t>(drafter_->latent()))
+        return {model::Status::Error, "edp: DSpark ring geometry does not match this worker"};
+    if (n_pos != slots || meta_n != basalt::program::edp::dspark_meta_bytes(slots))
+        return {model::Status::Error, "edp: DSpark meta size does not match its geometry"};
+    if (n_rings != stages || rings == nullptr || ring_n == nullptr)
+        return {model::Status::Error, "edp: DSpark hand-off is missing a stage ring"};
+    const uint32_t want = static_cast<uint32_t>(slots) * static_cast<uint32_t>(latent) * 2u;
+    std::vector<int64_t> ring_pos((size_t) slots);
+    for (uint16_t i = 0; i < slots; ++i) ring_pos[i] = basalt::program::edp::load_i64(meta + basalt::program::edp::kDsparkMetaHeadBytes + i * 8);
+    std::vector<std::vector<uint16_t>> host_rings((size_t) stages);
+    for (int l = 0; l < n_rings; ++l) {
+        if (rings[l] == nullptr || ring_n[l] != want)
+            return {model::Status::Error, "edp: DSpark ring size does not match its geometry"};
+        host_rings[(size_t) l].resize((size_t) slots * (size_t) latent);
+        std::memcpy(host_rings[(size_t) l].data(), rings[l], want);
+    }
+    std::string err;
+    if (!drafter_->restore_window(dwin_, ring_pos, host_rings, err))
+        return {model::Status::Error, err.empty() ? "deepseek41: restoring drafter rings failed" : err};
+    feat_n_ = 0;
+    staged_ = false;
     return {};
 }
 

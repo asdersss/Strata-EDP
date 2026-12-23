@@ -13,6 +13,10 @@
 //   kind 1 layer -1: running state (head + device regions packed by running_copy_out)
 //   kind 2 layer i:  one ConversationKv layer; payload =
 //        i32 format, i64 cells, i64 page_size, u64 k_bytes, u64 v_bytes, then k bytes, then v bytes
+// Optional, after the KV layers, and only when both workers were started with --spec >= 2
+// (a blob without them is unchanged; version stays 1). Token ids cannot rebuild these rings:
+//   kind 3 layer -1: DSpark meta (spec, geometry, this session's window, ring_pos)
+//   kind 4 layer s:  DSpark stage s ring, fp16 [window_slots][latent]
 #pragma once
 
 #include <chrono>
@@ -33,6 +37,20 @@ inline constexpr uint16_t kHeaderBytes = 64;
 inline constexpr uint16_t kRunning = 1;
 inline constexpr uint16_t kKvLayer = 2;
 inline constexpr int16_t kRunningLayer = -1;
+// Optional DSpark drafter state. Geometry matches deepseek41 (kDsparkStages, kWindowSlots, kLatent).
+inline constexpr uint16_t kDsparkMeta = 3;
+inline constexpr uint16_t kDsparkRing = 4;
+inline constexpr int16_t kDsparkMetaLayer = -1;
+inline constexpr uint16_t kDsparkStages = 3;
+inline constexpr uint16_t kDsparkWindowSlots = 136;
+inline constexpr uint16_t kDsparkLatent = 512;
+inline constexpr uint32_t kDsparkRingBytes =
+    static_cast<uint32_t>(kDsparkWindowSlots) * static_cast<uint32_t>(kDsparkLatent) * 2u;
+inline constexpr uint32_t kDsparkMetaHeadBytes = 20;
+
+inline uint32_t dspark_meta_bytes(uint16_t window_slots) {
+    return kDsparkMetaHeadBytes + static_cast<uint32_t>(window_slots) * 8u;
+}
 
 struct Info {
     uint32_t flags = 0;

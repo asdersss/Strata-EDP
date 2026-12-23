@@ -38,7 +38,13 @@ The program prints the generated text. Token ids go to stderr.
 
 `--raw` tokenizes the prompt as written. Without it, the DeepSeek chat encoder wraps the text as one user turn in chat mode.
 
+## Prefill/decode (opt-in)
+
+`--serve --edp-role prefill|decode` on the basalt binary hands KV/running state from a
+prefill process to a decode process over localhost TCP (DS41 snapshot). See
+[DEEPSEEK41_EDP.md](DEEPSEEK41_EDP.md). Off by default; Qwen4 EDP and `strata launch` stay as they are.
+
 ## What this step does not do
 
-Prefill/decode disaggregation, batch prefill, streaming, multi-P multi-D, nvfp4 KV, indexer changes and prefix cache are later work.
+Batch prefill, streaming CRC, multi-P multi-D beyond the existing router pool, nvfp4 KV, indexer changes and prefix cache are later work.
 The old GGUF engine from Strata 0.2.13 is not restored.

@@ -81,6 +81,8 @@ kv-disk.help = "disk-backed INT8 KV streaming: store committed K/V blocks in DIR
 kv-disk.doc = {type = "directory", default = "none (off)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Back streamed INT8 K/V blocks on disk in `DIR` (unbuffered `DirectFile` I/O), keeping only VRAM resident slots, compact scales, and a small staging ring in RAM. Requires `--kv int8`, an explicit positive `--kv-resident N` (min 20,480; from 10 verify rows, 2,056 cells a row), and a single active conversation."}
 serve.flag = {by_hand = true}
 serve.help = "stay resident and take requests on stdin (the server's mode)"
+edp-role.flag = {value = "ROLE", type = "choice", choices = ["off", "prefill", "decode"], default = "off", error = "--edp-role: off, prefill or decode", models = ["deepseek41"], by_hand = true}
+edp-role.help = "--serve: DeepSeek-V4.1-Flash prefill/decode split. prefill reads the prompt,\nsamples the first answer token and pushes a DS41 snapshot on localhost TCP;\ndecode pulls that snapshot and continues generation. off (default) is the\nsingle engine. Needs --serve. Speculative decode stays off (--spec 0)"
 exp.flag = {value = "NAME=VALUE[,...]", type = "custom", models = ["qwen4exp"], by_hand = true}
 exp.help = "diagnostics; concur9_logit_hash=1 prints a hash of each accepted row's\nlogits on stderr; beside_loan=1 makes a prompt read beside decoding slots\nlend cache slots even when the card has room for its buffers"
 gpu.flag = {value = "A,B,..|all", type = "string"}

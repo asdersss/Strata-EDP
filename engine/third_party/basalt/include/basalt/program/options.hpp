@@ -166,6 +166,9 @@ struct CommonOptions {
     int64_t video_pad_id = -1;             ///< the token that stands for a video group's rows: the pack's own, -1 for none
     /// Stay resident and take requests on stdin (see the --serve block in main).
     bool serve = false;
+    /// --edp-role off|prefill|decode (DeepSeek-V4.1 only): prefill/decode disaggregation. 0 off, 1 prefill, 2 decode.
+    /// Needs --serve. Speculative decode stays off. The default path is unchanged when this is off.
+    int edp_role = 0;
     bool generates = true;             ///< false: this run produces no tokens (a model flag says so)
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests (--vision and
     /// --vision-external).

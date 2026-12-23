@@ -87,14 +87,14 @@ def parser() -> argparse.ArgumentParser:
     serve.add_argument("--json", action="store_true", help="alias for --plan --output json")
     serve.add_argument("--quiet", action="store_true", help="suppress human informational output")
 
-    edp = sp.add_parser("edp", help="Qwen4-35B-A3B prefill-decode split (opt-in; docs/EDP.md)")
+    edp = sp.add_parser("edp", help="Prefill-decode split (Qwen4 or DeepSeek; opt-in; docs/EDP.md, docs/DEEPSEEK41_EDP.md)")
     edp_sp = edp.add_subparsers(dest="edp_command", required=True)
     for _edp_name, _edp_help in (("plan", "print the router settings and stop"), ("serve", "run the router in the foreground")):
         edp_item = edp_sp.add_parser(_edp_name, help=_edp_help)
         edp_item.add_argument("--prefill-cmd", action="append", required=True,
-                              help="strata-q4-lite command, including --serve --edp-role prefill. Repeat once per prefill worker")
+                              help="worker command with --serve --edp-role prefill. Repeat once per prefill worker")
         edp_item.add_argument("--decode-cmd", action="append", required=True,
-                              help="strata-q4-lite command, including --serve --edp-role decode. Repeat once per decode worker")
+                              help="worker command with --serve --edp-role decode. Repeat once per decode worker")
         edp_item.add_argument("--host", default="127.0.0.1", help="HTTP listen address (localhost only)")
         edp_item.add_argument("--port", type=int, default=8090)
         edp_item.add_argument("--api-key", default="", help="optional bearer token for the HTTP API")
@@ -104,7 +104,8 @@ def parser() -> argparse.ArgumentParser:
                               help="seconds to wait for a free worker of the role a request needs (0 fails at once when all are busy)")
         edp_item.add_argument("--prefill-batch-wait", type=float, default=0.02,
                               help="seconds to wait for more prompts before a prefill worker with --edp-prefill-batch starts (0 starts with whatever is already queued)")
-        edp_item.add_argument("--kv", default="", help="optional check: fp16, int8, fp8, k8v4, q4_0, seal4, seal2 or nvfp4, must match the hand-off")
+        edp_item.add_argument("--kv", default="", help="optional check: Qwen4 formats, or with --family deepseek41: fp8|fp16")
+        edp_item.add_argument("--family", default="", help="empty/qwen4 (default) or deepseek41 for DS41 snapshots")
 
     profile = sp.add_parser("profile", help="edit saved serving overrides outside setup's run config")
     profile_sp = profile.add_subparsers(dest="profile_command", required=True)

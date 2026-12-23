@@ -205,6 +205,9 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::trace_dir: diag.trace_dir = text; break;
     case Flag::stop_eos: o.stop_eos = true; break;
     case Flag::serve: o.serve = true; break;
+    case Flag::edp_role:
+        o.edp_role = text == "prefill" ? 1 : text == "decode" ? 2 : 0;
+        break;
     case Flag::reproducible: o.reproducible = true; break;
     case Flag::vision: o.vision = true; o.vision_in_engine = true; break;
     case Flag::vision_external: o.vision = true; break;

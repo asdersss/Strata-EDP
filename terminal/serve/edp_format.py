@@ -11,9 +11,13 @@ import zlib
 
 MAGIC = b"EDP1"
 MODEL = b"Q4A3"
+MODEL_DS41 = b"DS41"
 VERSION = 1
 HEADER_BYTES = 64
 FLAG_ELASTIC = 1
+# DeepSeek-V4.1 cell_format: fp16=0, fp8=1 (not the Qwen AttnKvFormat numbering).
+DS41_KV_ID = {"fp16": 0, "fp8": 1}
+DS41_KV_NAME = {num: name for name, num in DS41_KV_ID.items()}
 
 KIND_GDN_S = 1
 KIND_GDN_HIST = 2
@@ -149,8 +153,9 @@ def _snapshot(blob, copy_sections: bool) -> tuple[dict, list[tuple]]:
         raise EdpError("unsupported version")
     if header_bytes != HEADER_BYTES:
         raise EdpError("bad header size")
-    if blob[8:12] != MODEL:
-        raise EdpError("blob is not Qwen4-35B-A3B")
+    model_tag = blob[8:12]
+    if model_tag not in (MODEL, MODEL_DS41):
+        raise EdpError("blob is not Qwen4-35B-A3B or DeepSeek-V4.1 (DS41)")
     fields = struct.unpack_from("<IIIII iii I III I", blob, 12)
     (flags, kv_format, n_layers, pos, max_ctx, first_token, ple0, ple1, n_sections,
      gdn_s, gdn_hist, ple_hist, reserved) = fields
@@ -187,6 +192,7 @@ def _snapshot(blob, copy_sections: bool) -> tuple[dict, list[tuple]]:
         "flags": flags, "kv_format": kv_format, "n_layers": n_layers, "pos": pos, "max_ctx": max_ctx,
         "first_token": first_token, "ple0": ple0, "ple1": ple1, "n_sections": n_sections,
         "gdn_s_bytes": gdn_s, "gdn_hist_bytes": gdn_hist, "ple_hist_bytes": ple_hist,
+        "model": model_tag.decode("ascii", "replace"),
     }
     return info, sections
 

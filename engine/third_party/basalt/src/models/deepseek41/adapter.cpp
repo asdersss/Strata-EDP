@@ -102,6 +102,28 @@ public:
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt deepseek41")) return code;
         if (o.kv.empty()) o.kv = model::kv_default(kv_formats());
         (void) ctxp::cache_format(o.kv, fmt);   // the list took the name
+        if (o.edp_role != 0) {
+            if (!o.serve) {
+                basalt::log::error("basalt deepseek41", "--edp-role needs --serve");
+                return 2;
+            }
+            if (o.gpu_mode == "split") {
+                basalt::log::error("basalt deepseek41", "--edp-role: refuse --gpu-mode split in this version");
+                return 2;
+            }
+            if (o.batch > 1 || o.max_running > 1) {
+                basalt::log::error("basalt deepseek41", "--edp-role: one sequence per worker in this version");
+                return 2;
+            }
+            // Drafter state is not in the DS41 snapshot.
+            if (o.spec_given && o.spec != 0) {
+                basalt::log::error("basalt deepseek41", "--edp-role needs --spec 0 (drafter state is not handed over)");
+                return 2;
+            }
+            o.spec = 0;
+            o.spec_given = true;
+            o.prompt_cache = 0;
+        }
         if (o.ple_io != "direct" && o.ple_io != "ram") {
             basalt::log::error("basalt deepseek41", "--ple-io %s: direct (the default) or ram", o.ple_io.c_str());
             return 2;

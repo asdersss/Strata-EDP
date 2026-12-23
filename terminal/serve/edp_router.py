@@ -50,7 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from strata_control.childenv import quiet_crash_env
 
-from serve.edp_format import KV_ID, EdpError, snapshot_info
+from serve.edp_format import DS41_KV_ID, KV_ID, EdpError, snapshot_info
 from serve.edp_wire import accept_blob, listen_localhost, send_blob
 
 
@@ -1716,11 +1716,16 @@ def main(args) -> int:
     for note in described.get("gpu_warnings", []):
         sys.stderr.write(f"edp: {note}\n")
     kv = None
+    family = getattr(args, "family", "") or ""
+    kv_names = DS41_KV_ID if family in ("deepseek41", "ds41") else KV_ID
     if getattr(args, "kv", ""):
-        if args.kv not in KV_ID:
-            sys.stderr.write("edp: --kv must be fp16, int8, fp8, k8v4, q4_0, seal4, seal2 or nvfp4\n")
+        if args.kv not in kv_names:
+            if family in ("deepseek41", "ds41"):
+                sys.stderr.write("edp: --family deepseek41 --kv must be fp8 or fp16\n")
+            else:
+                sys.stderr.write("edp: --kv must be fp16, int8, fp8, k8v4, q4_0, seal4, seal2 or nvfp4\n")
             return 2
-        kv = KV_ID[args.kv]
+        kv = kv_names[args.kv]
     timeout = float(args.ready_timeout)
     release = described["schedule"] == "release"
     prefills: list[Worker] = []
@@ -1755,9 +1760,9 @@ def main(args) -> int:
 
 def _add_edp_arguments(item) -> None:
     item.add_argument("--prefill-cmd", action="append", required=True,
-                      help="strata-q4-lite command, including --serve --edp-role prefill. Repeat once per prefill worker")
+                      help="worker command with --serve --edp-role prefill (strata-q4-lite or basalt). Repeat once per prefill worker")
     item.add_argument("--decode-cmd", action="append", required=True,
-                      help="strata-q4-lite command, including --serve --edp-role decode. Repeat once per decode worker")
+                      help="worker command with --serve --edp-role decode. Repeat once per decode worker")
     item.add_argument("--host", default="127.0.0.1")
     item.add_argument("--port", type=int, default=8090)
     item.add_argument("--api-key", default="")
@@ -1768,6 +1773,8 @@ def _add_edp_arguments(item) -> None:
     item.add_argument("--prefill-batch-wait", type=float, default=0.02,
                       help="seconds to wait for more prompts before a prefill worker with --edp-prefill-batch starts (0 starts with whatever is already queued)")
     item.add_argument("--kv", default="")
+    item.add_argument("--family", default="",
+                      help="qwen4 (default) or deepseek41: DeepSeek uses DS41 snapshots and --kv fp8|fp16")
 
 
 if __name__ == "__main__":

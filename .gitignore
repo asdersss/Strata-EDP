@@ -74,6 +74,9 @@ build-vision-cuda12.bat
 /dist/
 *.done
 /engine/third_party/*.zip
+/engine/third_party/basalt/bin/
+/engine/third_party/basalt/build*/
+/build-dsv41/
 /terminal/third_party/*.zip
 
 # IDEs

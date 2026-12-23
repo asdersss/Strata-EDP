@@ -1,0 +1,9 @@
+The DeepSeek-V4.1-Flash engine in engine/third_party/basalt is a source copy of
+jesdga95/basalt (https://github.com/jesdga95/basalt), MIT License,
+Copyright (c) 2026 Jesús Gulfo.
+
+The wrapper in engine/dsv41 and tools/dsv41 calls that engine. It reads the
+pack tokenizer with Basalt's tools/model_file.py and tools/tokenizer.py, and
+it renders a chat prompt with Basalt's serve/models/deepseek41_encoding.py
+(that encoder is itself from DeepSeek, MIT; the text is in
+engine/third_party/basalt/THIRD_PARTY_LICENSES).

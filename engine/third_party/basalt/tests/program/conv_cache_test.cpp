@@ -1,0 +1,185 @@
+// tests/program/conv_cache_test.cpp - the conversation cache's retention policy: the shared root survives,
+// the leaves rotate by least recent use.
+//
+// The scenarios, in the serve loop's terms (src/program/serve): checkpoints are a prefix chain - stamps[0] is
+// the root, the deepest point every request so far has shared (the end of the system prompt, in practice).
+// A stamp advances on creation, when a new checkpoint lands on an existing length, and when a request
+// mounts through the checkpoint.
+//
+//   1. one conversation over its budget: the oldest leaf leaves - with fresh stamps in creation order this
+//      is exactly the previous first-in-first-out behaviour;
+//   2. the root survives arbitrarily many newer checkpoints however old its stamp is;
+//   3. a mount advances a checkpoint's stamp and the rotation then takes a different leaf;
+//   4. a one-slot budget has no room for root and leaf, so the pin is off and the oldest leaves (the
+//      newest point stays, as before);
+//   5. the policy is pure: the same stamps, the same victim;
+//   6. a pool shared by every chain: sized by its bytes, never past what the chains can hold, and its victim the least
+//      recently used checkpoint across the chains, a chain's root only when nothing else is left.
+#include "basalt/core/conversation_memory.hpp"
+#include "basalt/program/conv_cache.hpp"
+#include "program/serve/park_checkpoints.hpp"
+#include "program/serve/prompt_parts.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+
+using basalt::program::conv_cache::eviction_victim;
+using basalt::program::conv_cache::pool_checkpoints;
+using basalt::program::conv_cache::pool_most;
+using basalt::program::conv_cache::pool_victim;
+using basalt::program::conv_cache::pool_only_fits_roots;
+
+namespace {
+int g_fail = 0;
+void check(bool ok, const char* what) {
+    std::printf("  %-66s %s\n", what, ok ? "ok" : "FAIL");
+    if (!ok) ++g_fail;
+}
+}  // namespace
+
+int run_conv_cache_test() {
+    std::printf("conv_cache_test\n");
+    {
+        using namespace basalt::core;
+        using basalt::program::serve::can_handoff_checkpoints;
+        using basalt::program::serve::handoff_checkpoints;
+        using basalt::program::serve::park_checkpoint_bytes;
+        using basalt::program::serve::put_ram_image;
+        std::vector<ConversationCheckpoint> checks(2);
+        checks.reserve(8);
+        checks[0].source = ConversationCheckpoint::kRoot;
+        checks[0].ids = {7};
+        checks[0].state_a.assign(1024, 1);
+        checks[1].ids = {7, 8};
+        checks[1].state_a.assign(1024, 2);
+        checks[1].used = 42;
+        checks[1].anchor = true;
+        check(can_handoff_checkpoints(checks, 0) && !can_handoff_checkpoints(checks, 1),
+              "only a full switch may hand off the chain");
+        const auto* root = checks[0].state_a.data();
+        const auto* turn = checks[1].state_a.data();
+        SavedConversation copied;
+        copied.checkpoints = checks;
+        const auto moved = park_checkpoint_bytes(checks, true);
+        const auto copy = park_checkpoint_bytes(checks, false);
+        const size_t entries = checks.size() * sizeof(ConversationCheckpoint);
+        const size_t payload = checks[0].bytes() + checks[1].bytes();
+        check(moved.image == copied.bytes() && moved.allocation == entries,
+              "handoff charges the full image but allocates only the checkpoint entries");
+        check(copy.image == payload && copy.allocation == payload, "copy keeps its payload estimate");
+        constexpr size_t floor = 4096, capture = 1024;
+        const size_t free_ram = floor + capture + entries;
+        check(conversation_memory_admit(free_ram, capture + moved.allocation, floor) &&
+              !conversation_memory_admit(free_ram - 1, capture + moved.allocation, floor) &&
+              !conversation_memory_admit(free_ram, capture + copy.allocation, floor),
+              "an exact RAM fit admits a handoff without another copy of the payload");
+        {
+            auto with_stride = checks;
+            with_stride[1].source = ConversationCheckpoint::kPeriodic;
+            basalt::program::serve::StridesAside<ConversationCheckpoint> aside(with_stride);
+            const auto root_only = park_checkpoint_bytes(with_stride, true);
+            const auto stride = park_checkpoint_bytes(aside.strides, true);
+            check(root_only.image + stride.image == moved.image && root_only.allocation + stride.allocation == entries &&
+                  root_only.allocation == sizeof(ConversationCheckpoint),
+                  "optional strides add their payload to the image and only their entries to fresh RAM");
+        }
+        ConversationCache cache(copied.bytes(), 1);
+        size_t bytes = 0;
+        check(!put_ram_image(cache, {}, 1, &checks, bytes) && cache.size() == 0 && checks.size() == 2 &&
+              checks[0].state_a.data() == root && checks[1].state_a.data() == turn,
+              "a held byte over budget returns both buffers to the live chain");
+        check(put_ram_image(cache, {}, 0, &checks, bytes) && checks.empty() &&
+              bytes == copied.bytes() && bytes == cache.bytes(),
+              "the park fits the copy budget despite spare live chain capacity");
+        const auto match = cache.best(std::vector<int32_t>{7, 8, 9}, {}, true);
+        check(!match.live && match.tokens == 2, "a parked turn still matches its continuation");
+        if (cache.size()) {
+            auto image = cache.take(0);
+            checks = std::move(image.checkpoints);
+            check(checks.size() == 2 && checks[0].source == ConversationCheckpoint::kRoot &&
+                  checks[0].state_a.data() == root && checks[1].state_a.data() == turn &&
+                  checks[1].state_a == copied.checkpoints[1].state_a && checks[1].used == 42 && checks[1].anchor,
+                  "restore keeps both allocations in order with their stamps and anchor");
+            ConversationCache untiered(0, 0);
+            SavedConversation slot;
+            handoff_checkpoints(checks, slot.checkpoints);
+            untiered.put_slot(std::move(slot), 1);
+            const auto saved = untiered.take(0);
+            check(checks.empty() && saved.checkpoints.size() == 2 && saved.checkpoints[1].state_a.data() == turn,
+                  "the single untiered park takes the same buffers");
+        }
+        auto& chain = copied.checkpoints;
+        chain[1].stage_parts.emplace_back();
+        check(!can_handoff_checkpoints(chain, 0), "a split state stays on the copy path");
+        chain.resize(1);
+        chain[0].ids.reserve(32);
+        check(!can_handoff_checkpoints(chain, 0), "a buffer with spare capacity stays on the copy path");
+    }
+    {
+        const std::vector<uint64_t> stamps = {1, 2, 3, 4, 5, 6, 7};   // chat A: root + six turns, one over
+        check(eviction_victim(stamps.data(), stamps.size(), 6) == 1,
+              "over budget with fresh stamps: the oldest leaf leaves (the FIFO it was)");
+    }
+    {
+        // chat B mounts through the root long after it was created; its stamp stays ancient
+        const std::vector<uint64_t> stamps = {1, 100, 101, 102, 103, 104, 105};
+        const size_t v = eviction_victim(stamps.data(), stamps.size(), 6);
+        check(v == 1, "the root's stale stamp never makes it the victim");
+        check(v != 0, "the root - the shared prefix - is never the victim");
+    }
+    {
+        // the same chain after mounting checkpoint 1: its stamp jumps, the rotation moves to the next leaf
+        const std::vector<uint64_t> stamped = {1, 8, 3, 4, 5, 6, 7};
+        check(eviction_victim(stamped.data(), stamped.size(), 6) == 2,
+              "after a mount, the rotation takes the next least recently used leaf");
+    }
+    {
+        const std::vector<uint64_t> stamps = {1, 90, 91, 92};
+        check(eviction_victim(stamps.data(), stamps.size(), 2) == 1,
+              "a two-slot budget keeps root + newest and drops the leaf in between");
+        check(eviction_victim(stamps.data(), stamps.size(), 1) == 0,
+              "a one-slot budget has no pin: the oldest leaves, the newest point stays");
+    }
+    {
+        const std::vector<uint64_t> stamps = {7, 3, 3, 5};
+        const size_t a = eviction_victim(stamps.data(), stamps.size(), 4);
+        const size_t b = eviction_victim(stamps.data(), stamps.size(), 4);
+        check(a == 1 && b == 1, "ties among equally stale leaves: the earlier index, deterministically");
+    }
+    {
+        const uint64_t mib = 1ull << 20;
+        check(pool_checkpoints(4096 * mib, 128 * mib, 6, 64) == 31, "a 4 GiB pool of 128 MiB checkpoints: 32 fit, one for the save");
+        check(pool_checkpoints(4096 * mib, 128 * mib, 6, 0) == 6, "one chain: never past --prompt-cache");
+        check(pool_checkpoints(4096 * mib, 128 * mib, 6, 1) == 9, "one slot: the solo chain and slot 0's three, no chain set aside");
+        check(pool_checkpoints(4096 * mib, 128 * mib, 6, 2) == 18, "two slots: two chains of --prompt-cache, three per slot");
+        check(pool_most(6, 0) == 6 && pool_most(6, 1) == 9 && pool_most(6, 2) == 18 && pool_most(0, 1) == 0,
+              "the chains' limit: more slots never hold fewer");
+        check(pool_checkpoints(200 * mib, 128 * mib, 6, 8) == 0, "a pool of fewer than two checkpoints: 0");
+        check(pool_checkpoints(0, 0, 6, 4) == 24, "checkpoints of no bytes: the chains' own limit");
+        check(pool_checkpoints(4096 * mib, 128 * mib, 0, 4) == 0, "--prompt-cache 0: none");
+    }
+    {
+        const std::vector<std::vector<uint64_t>> chains = {{1, 9, 12}, {}, {2, 5}, {3}};
+        const auto v = pool_victim(chains);
+        check(v.first == 2 && v.second == 1, "across chains: the least recently used checkpoint that is no root");
+        const std::vector<std::vector<uint64_t>> roots = {{4}, {}, {2}, {3}};
+        const auto r = pool_victim(roots);
+        check(r.first == 2 && r.second == 0, "only roots left: the least recently used root");
+        const auto e = pool_victim({{}, {}});
+        check(e.first == 2, "every chain empty: none");
+    }
+    {
+        const uint64_t mib = 1ull << 20;
+        const size_t pool = pool_checkpoints(4096 * mib, 800 * mib, 6, 4);
+        check(pool == 4 && pool_only_fits_roots(pool, 4), "one root per slot can fill the reserved pool");
+        const auto v = pool_victim({{1}, {2}, {3}, {4, 5}});
+        check(v.first == 3 && v.second == 1, "four roots leave the newest turn as the only victim");
+        const size_t room = pool_checkpoints(4800 * mib, 800 * mib, 6, 4);
+        check(room == 5 && !pool_only_fits_roots(room, 4), "one turn fits past the roots and the save block");
+        check(pool_only_fits_roots(3, 4) && !pool_only_fits_roots(2, 1) && !pool_only_fits_roots(0, 4),
+              "a smaller active pool can fill with roots; solo and disabled pools stay quiet");
+    }
+    std::printf(g_fail ? "FAIL\n" : "PASS\n");
+    return g_fail ? 1 : 0;
+}

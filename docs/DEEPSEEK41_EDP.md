@@ -35,10 +35,10 @@ Check the plan (no processes started):
 python3 engine/dsv41/edp_cli.py plan \
   --prefill-cmd "./engine/third_party/basalt/bin/basalt --serve --edp-role prefill \
     --model /path/to/DeepSeek-V4.1-Flash-1214-01.basalt --gpu 0,1,2,3 --gpu-mode peer \
-    --ple-io direct --spec 0 --max-context 8192 --kv fp8 --stop-eos" \
+    --ple-io direct --spec 0 --max-context 8192 --kv fp8 --stop-eos --diag-tier-ram 0" \
   --decode-cmd "./engine/third_party/basalt/bin/basalt --serve --edp-role decode \
     --model /path/to/DeepSeek-V4.1-Flash-1214-01.basalt --gpu 4,5,6,7 --gpu-mode peer \
-    --ple-io direct --spec 0 --max-context 8192 --kv fp8 --stop-eos"
+    --ple-io direct --spec 0 --max-context 8192 --kv fp8 --stop-eos --diag-tier-ram 0"
 ```
 
 Then serve. The helper sets `--family deepseek41`, `--kv fp8` and EOS id `1`:
@@ -67,17 +67,28 @@ Single-engine peer (no EDP), prompt `"Reply with the word ready."`, `--max-new 8
 | Layout | nvidia-smi peak (MiB) | VRAM experts | RAM experts |
 | --- | --- | --- | --- |
 | 5-card `0,1,2,3,4` | 0: 96498, 1: 8030, 2–4: 90650 each | 84.75 GiB, 121/384 (32%) | **0.0 GiB (0/384)** |
-| 4-card `0,1,2,3` | 0: 96250, 1: 83122, 2–3: 96658 | 84.75 GiB, 121/384 (32%) | **2.1 GiB (3/384)** |
+| 4-card `0,1,2,3` default | 0: 96250, 1: 83122, 2–3: 96658 | 84.75 GiB, 121/384 (32%) | **2.1 GiB (3/384)** |
+| 4-card `0,1,2,3` `--diag-tier-ram 0` | 0: 11616, 1: 83118, 2–3: 96654 | 2.10 GiB, 3/384 (1%) | **0.0 GiB (0/384)** |
 
-4-card expert cards sit near the device limit (~94 GiB of 95.6 GiB). The spill is
-only three experts per layer. A 3-card decode would spill more, so the smoke used
-**4+4** (desired), not 5+3.
+4-card expert cards sit near the device limit (~94 GiB of 95.6 GiB) on the
+**default** placement. The 2.1 GiB RAM spill is placement, not a hard VRAM
+limit. Basalt `plan_homes()` prefers RAM when host RAM is roomy: peers take
+homes first, main-card homes stay 0, and leftovers go to RAM. The main card
+then holds copies of experts homed on the peers (121 of 384).
 
-EDP 4+4 (`--edp-role` prefill on `0–3`, decode on `4–7`, `--kv fp8 --spec 0`):
-each role matched the 4-card single-engine footprint (VRAM experts 84.75 GiB /
-121 of 384; RAM experts 2.1 GiB). Loaded: 0/4 ≈96466 MiB, 1/5 ≈83122, 2/3/6/7
-≈96658. After one completion: GPU0 96516, GPU4 96488. Weights are **not** fully
-in VRAM on a 4-card worker; the 2.1 GiB RAM expert tier remains.
+`--diag-tier-ram 0` (same 4-card peer, same ready prompt) moved those leftovers
+onto the main card. Homes: `main card 3, second card 381, RAM 0, file 0; main
+card copies 0`. VRAM expert tier `2.10 GiB, 3 of 384`. RAM expert tier
+**0.0 GiB (0/384)**. nvidia-smi peaks: GPU0 **11616** MiB, GPU1 83118, GPU2/3
+96654. Default on the same run: homes `main card 0, second card 381, RAM 3,
+file 0; main card copies 121`; VRAM `84.75 GiB, 121/384`; RAM `2.1 GiB`;
+peaks GPU0 96246, GPU1 83120, GPU2/3 96656. Token ids `[3793, 1]` matched.
+That prompt stops after 2 tokens, so those runs are not a 256-token decode
+benchmark.
+
+EDP 4+4 with `--diag-tier-ram 0` on both roles (prefill `0–3`, decode `4–7`):
+each worker homes `main 3, second 381, RAM 0`; snapshot 2 911 936 bytes;
+`token_ids: [3793, 1]`.
 
 ## Validation (pro6000)
 
@@ -99,6 +110,21 @@ Prefill command adds `--edp-prefill-batch 2`. Send two completions at once (temp
 same prompt ids as above, or a second prompt). Each answer should match the non-batched
 4+4 P/D path for that prompt. The prefill worker log should show a joint
 `decode_batch` of the first tokens and `EBATCH_DONE 2`.
+
+Measured on pro6000, commit `804eb3bea`, unpatched router, default 4+4 placement
+(no `--diag-tier-ram 0`), `--prefill-batch-wait 0.5`, temperature 0, `max_tokens` 32:
+
+| Request | HTTP | `token_ids` | Same-day non-batched P/D |
+| --- | --- | --- | --- |
+| Concurrent ready | 200 | `[3793, 1]` | match |
+| Concurrent ok | 200 | `[633, 1]` | match |
+| Solo ready, flag still on | 200 | `[3793, 1]` | match |
+
+The pair finished in 0.78 s. Prefill stderr: `EDP prefill batch 2: joint first-token decode_batch`,
+then snapshots at position 10 (slot 0, 2 911 936 bytes) and position 9 (slot 1, 2 910 464 bytes).
+nvidia-smi after those requests, MiB: GPU0 96556, GPU1 83122, GPU2–3 96658, GPU4 96488,
+GPU5 83122, GPU6–7 96658. No OOM. This retest did not start a second flag-off serve;
+the non-batched ids are the same-day 4+4 P/D baseline.
 
 ## Limits in this step
 

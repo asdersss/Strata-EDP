@@ -169,6 +169,9 @@ struct CommonOptions {
     /// --edp-role off|prefill|decode (DeepSeek-V4.1 only): prefill/decode disaggregation. 0 off, 1 prefill, 2 decode.
     /// Needs --serve. Speculative decode stays off. The default path is unchanged when this is off.
     int edp_role = 0;
+    /// --edp-prefill-batch N (DeepSeek-V4.1 prefill role only): prompts one prefill worker reads together (2..16).
+    /// 1 (default) is one prompt at a time. Sets --max-running to N so the start makes N sessions.
+    int edp_prefill_batch = 1;
     bool generates = true;             ///< false: this run produces no tokens (a model flag says so)
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests (--vision and
     /// --vision-external).

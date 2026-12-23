@@ -9,6 +9,7 @@
 #include "basalt/program/edp_xfer.hpp"
 #include "basalt/protocol.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -295,6 +296,47 @@ bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
     return true;
 }
 
+bool prefill_body(basalt::model::ModelSession& sess, const std::vector<int32_t>& ids, int64_t& pos,
+                  std::string& err) {
+    if (ids.empty()) {
+        err = "empty prompt";
+        return false;
+    }
+    pos = 0;
+    const size_t n_pre = ids.size() - 1;
+    if (n_pre == 0) return true;
+    basalt::model::PrefillRequest pr;
+    pr.tokens = ids.data();
+    pr.n_tokens = static_cast<int>(n_pre);
+    pr.pos = 0;
+    pr.rows_after = 0;
+    pr.total_tokens = static_cast<int>(ids.size());
+    const auto r = sess.prefill_chunk(pr);
+    if (!r.ok()) {
+        err = r.message;
+        return false;
+    }
+    pos = static_cast<int64_t>(n_pre);
+    return true;
+}
+
+bool sample_last(basalt::model::ModelSession& sess, const std::vector<int32_t>& ids, int64_t pos,
+                 const basalt::kernels::SamplerParams* sampling, int32_t& first_token, std::string& err) {
+    const size_t n_pre = ids.size() - 1;
+    basalt::model::DecodeRequest dr;
+    dr.tokens = ids.data() + n_pre;
+    dr.n_tokens = 1;
+    dr.pos = pos;
+    dr.next_token = &first_token;
+    dr.sampling = sampling;
+    const auto r = sess.decode_window(dr);
+    if (!r.ok()) {
+        err = r.message;
+        return false;
+    }
+    return true;
+}
+
 bool prefill_prompt(basalt::model::ModelSession& sess, const std::vector<int32_t>& ids,
                     const basalt::kernels::SamplerParams* sampling, int32_t& first_token, int64_t& pos,
                     double& prompt_ms, std::string& err) {
@@ -303,39 +345,60 @@ bool prefill_prompt(basalt::model::ModelSession& sess, const std::vector<int32_t
         return false;
     }
     const auto t0 = Clock::now();
-    pos = 0;
-    const size_t n_pre = ids.size() - 1;
-    basalt::model::Result r;
-    if (n_pre > 0) {
-        basalt::model::PrefillRequest pr;
-        pr.tokens = ids.data();
-        pr.n_tokens = static_cast<int>(n_pre);
-        pr.pos = 0;
-        pr.rows_after = 0;
-        r = sess.prefill_chunk(pr);
-        if (!r.ok()) {
-            err = r.message;
-            return false;
-        }
-        pos = static_cast<int64_t>(n_pre);
+    if (!prefill_body(sess, ids, pos, err)) return false;
+    if (pos > 0) {
         basalt::protocol::emit("PP %lld %lld %.0f %.1f\n", (long long) pos, (long long) ids.size(),
                                std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), 0.0);
     }
-    basalt::model::DecodeRequest dr;
-    dr.tokens = ids.data() + n_pre;
-    dr.n_tokens = 1;
-    dr.pos = pos;
-    dr.next_token = &first_token;
-    dr.sampling = sampling;
-    r = sess.decode_window(dr);
-    if (!r.ok()) {
-        err = r.message;
-        return false;
-    }
+    if (!sample_last(sess, ids, pos, sampling, first_token, err)) return false;
     ++pos;
     prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     basalt::protocol::emit("PP %lld %lld %.0f %.1f\n", (long long) pos, (long long) ids.size(), prompt_ms,
                            prompt_ms > 0 ? 1000.0 * (double) ids.size() / prompt_ms : 0.0);
+    return true;
+}
+
+/// Several prompts: each body on its own session (same kernels as a solo GEN), then one decode_batch for the
+/// first answer tokens. That is the DeepSeek form of Qwen4's joint EDP prefill.
+bool prefill_prompts_batch(std::vector<basalt::model::ModelSession*>& sessions, const std::vector<GenReq>& qs,
+                           const std::vector<basalt::kernels::SamplerParams>& sampling, std::vector<int32_t>& first,
+                           std::vector<int64_t>& pos, double& prompt_ms, std::string& err) {
+    const int n = static_cast<int>(qs.size());
+    if (n < 1 || static_cast<int>(sessions.size()) < n || static_cast<int>(sampling.size()) < n) {
+        err = "edp batch: session count does not match the prompts";
+        return false;
+    }
+    first.assign(static_cast<size_t>(n), -1);
+    pos.assign(static_cast<size_t>(n), 0);
+    const auto t0 = Clock::now();
+    for (int i = 0; i < n; ++i) {
+        sessions[static_cast<size_t>(i)]->kv_trim(0);
+        if (!prefill_body(*sessions[static_cast<size_t>(i)], qs[static_cast<size_t>(i)].ids, pos[static_cast<size_t>(i)],
+                          err))
+            return false;
+    }
+    std::vector<basalt::model::DecodeRequest> reqs(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        const auto& ids = qs[static_cast<size_t>(i)].ids;
+        reqs[static_cast<size_t>(i)].tokens = ids.data() + (ids.size() - 1);
+        reqs[static_cast<size_t>(i)].n_tokens = 1;
+        reqs[static_cast<size_t>(i)].pos = pos[static_cast<size_t>(i)];
+        reqs[static_cast<size_t>(i)].next_token = &first[static_cast<size_t>(i)];
+        reqs[static_cast<size_t>(i)].sampling = &sampling[static_cast<size_t>(i)];
+    }
+    const auto r = sessions[0]->decode_batch(sessions.data(), reqs.data(), n);
+    if (!r.ok()) {
+        err = r.message;
+        return false;
+    }
+    for (int i = 0; i < n; ++i) ++pos[static_cast<size_t>(i)];
+    prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    size_t tok = 0;
+    for (const GenReq& q : qs) tok += q.ids.size();
+    // Do not emit PP on the protocol pipe: edp_router groups a batch reply by EITEM, and a
+    // leading PP line is counted as an extra prompt. Solo GEN still prints PP as before.
+    basalt::log::info("basalt", "EDP prefill batch %d: %zu tokens in %.0f ms (%.1f tok/s)", n, tok, prompt_ms,
+                      prompt_ms > 0 ? 1000.0 * (double) tok / prompt_ms : 0.0);
     return true;
 }
 
@@ -411,11 +474,23 @@ int run_edp_session(CommonOptions& o, basalt::model::Started& started) {
         basalt::log::error("basalt", "edp: no session");
         return 1;
     }
-    auto& sess = *started.sessions.front();
-    if (const auto r = sess.prepare(); !r.ok()) {
-        basalt::log::error("basalt", "edp: %s", r.message.c_str());
+    const int prefill_slots = o.edp_role == 1 ? std::max(1, o.edp_prefill_batch) : 1;
+    if (static_cast<int>(started.sessions.size()) < prefill_slots) {
+        basalt::log::error("basalt", "edp: need %d sessions for --edp-prefill-batch %d (have %zu)", prefill_slots,
+                           o.edp_prefill_batch, started.sessions.size());
         return 1;
     }
+    std::vector<basalt::model::ModelSession*> slots;
+    slots.reserve(static_cast<size_t>(prefill_slots));
+    for (int i = 0; i < prefill_slots; ++i) {
+        auto& sess = *started.sessions[static_cast<size_t>(i)];
+        if (const auto r = sess.prepare(); !r.ok()) {
+            basalt::log::error("basalt", "edp: %s", r.message.c_str());
+            return 1;
+        }
+        slots.push_back(&sess);
+    }
+    auto& sess = *slots.front();
     const auto& desc = started.model->desc();
     const uint32_t n_layers = static_cast<uint32_t>(desc.n_layers);
     const uint32_t max_ctx = static_cast<uint32_t>(o.max_context > 0 ? o.max_context : started.model->context());
@@ -424,10 +499,16 @@ int run_edp_session(CommonOptions& o, basalt::model::Started& started) {
     // startup.cpp fills eos_ids from the pack when --stop-eos is set and the list was empty.
     const std::vector<int64_t> stop = o.stop_eos ? o.eos_ids : std::vector<int64_t>{};
 
-    basalt::log::info("basalt", "EDP role %s (DS41 hand-off, --spec 0)",
-                      o.edp_role == 1 ? "prefill" : "decode");
+    if (o.edp_role == 1 && prefill_slots > 1)
+        basalt::log::info("basalt", "EDP role prefill (DS41 hand-off, --spec 0, prefill batch %d)", prefill_slots);
+    else
+        basalt::log::info("basalt", "EDP role %s (DS41 hand-off, --spec 0)",
+                          o.edp_role == 1 ? "prefill" : "decode");
     // edp_router.wait_ready requires INFO ... edp=<role> before READY.
-    basalt::protocol::emit("INFO edp=%s engine=basalt-ds41\n", o.edp_role == 1 ? "prefill" : "decode");
+    if (o.edp_role == 1 && prefill_slots > 1)
+        basalt::protocol::emit("INFO edp=prefill engine=basalt-ds41 edp_prefill_batch=%d\n", prefill_slots);
+    else
+        basalt::protocol::emit("INFO edp=%s engine=basalt-ds41\n", o.edp_role == 1 ? "prefill" : "decode");
     basalt::protocol::emit("READY %lld stop\n", (long long) max_ctx);
 
     bool edp_armed = false;
@@ -514,32 +595,7 @@ int run_edp_session(CommonOptions& o, basalt::model::Started& started) {
             continue;
         }
 
-        GenReq q;
-        std::string perr;
-        if (!parse_gen(line, q, perr)) {
-            basalt::protocol::emit("ERR %s\n", perr.c_str());
-            continue;
-        }
-        if (q.has_edp_push && o.edp_role != 1) {
-            basalt::protocol::emit("ERR edp_push: start this engine with --edp-role prefill\n");
-            continue;
-        }
-        if (o.edp_role == 1 && !q.has_edp_push) {
-            basalt::protocol::emit("ERR EDP prefill needs edp_push=host:port on the GEN line\n");
-            continue;
-        }
-        for (int32_t t : q.ids) {
-            if (t < 0 || t >= V) {
-                basalt::protocol::emit("ERR token id out of range (vocab %lld)\n", (long long) V);
-                goto next_line;
-            }
-        }
-        if (static_cast<int64_t>(q.ids.size()) >= o.max_context) {
-            basalt::protocol::emit("ERR prompt exceeds context\n");
-            continue;
-        }
-
-        {
+        auto make_sampling = [](const GenReq& q) {
             basalt::kernels::SamplerParams sampling;
             sampling.greedy = q.temperature <= 0.0f;
             sampling.temperature = sampling.greedy ? 0.0f : q.temperature;
@@ -547,6 +603,161 @@ int run_edp_session(CommonOptions& o, basalt::model::Started& started) {
             sampling.top_p = q.top_p;
             sampling.seed = q.seed;
             sampling.draw_drafts = false;
+            return sampling;
+        };
+        auto check_prompt = [&](const GenReq& q, std::string& why) -> bool {
+            if (o.edp_role == 1 && !q.has_edp_push) {
+                why = "EDP prefill needs edp_push=host:port on the GEN line";
+                return false;
+            }
+            if (q.has_edp_push && o.edp_role != 1) {
+                why = "edp_push: start this engine with --edp-role prefill";
+                return false;
+            }
+            if (q.ids.empty()) {
+                why = "empty prompt";
+                return false;
+            }
+            if (static_cast<int64_t>(q.ids.size()) >= o.max_context) {
+                why = "prompt exceeds context";
+                return false;
+            }
+            for (int32_t t : q.ids) {
+                if (t < 0 || t >= V) {
+                    why = "token id out of range";
+                    return false;
+                }
+            }
+            return true;
+        };
+        auto push_one = [&](basalt::model::ModelSession& s, const GenReq& q, int32_t first, double prompt_ms,
+                            bool framed, int slot_i) -> bool {
+            const char* finish = "length";
+            int made = 0;
+            if (q.max_new >= 1 && first >= 0) {
+                made = 1;
+                for (int64_t sid : stop)
+                    if (sid == first) finish = "stop";
+            }
+            std::vector<uint8_t> blob;
+            std::string err;
+            if (!export_blob(s, first, n_layers, max_ctx, kv_fmt, static_cast<int64_t>(q.ids.size()), blob, err) ||
+                !edp::tcp_send(q.edp_host, q.edp_port, blob, err)) {
+                basalt::protocol::emit("ERR EDP push: %s\n", err.c_str());
+                s.kv_trim(0);
+                return false;
+            }
+            if (framed)
+                basalt::log::info("basalt", "EDP pushed %zu bytes at position %zu (prefill slot %d)", blob.size(),
+                                  q.ids.size(), slot_i);
+            else
+                basalt::log::info("basalt", "EDP pushed %zu bytes at position %zu", blob.size(), q.ids.size());
+            if (framed) basalt::protocol::emit("EITEM %d\n", slot_i);
+            if (made) basalt::protocol::emit("T %d\n", first);
+            basalt::protocol::emit("EDP_KV %zu %zu %d\n", blob.size(), q.ids.size(), first);
+            basalt::protocol::emit("DONE %d %zu %.1f 0.0 %s 0 0 0 0 0\n", made, q.ids.size(), prompt_ms, finish);
+            s.kv_trim(0);
+            return true;
+        };
+
+        if (line.rfind("EBATCH ", 0) == 0) {
+            if (o.edp_role != 1) {
+                basalt::protocol::emit("ERR EBATCH: this engine was not started with --edp-role prefill\n");
+                continue;
+            }
+            char* end = nullptr;
+            const long n = std::strtol(line.c_str() + 7, &end, 10);
+            if (end == line.c_str() + 7 || (end && *end) || n < 1) {
+                basalt::protocol::emit("ERR EBATCH: need a count from 1 to %d\n", prefill_slots);
+                continue;
+            }
+            std::vector<std::string> texts;
+            bool eof = false;
+            for (long i = 0; i < n; ++i) {
+                if (!read_line(line)) {
+                    eof = true;
+                    break;
+                }
+                texts.push_back(std::move(line));
+            }
+            if (eof) return 0;
+            if (n > prefill_slots) {
+                basalt::protocol::emit(
+                    "ERR EBATCH: need 1..%d prompts (this worker was started with --edp-prefill-batch %d)\n",
+                    prefill_slots, o.edp_prefill_batch);
+                continue;
+            }
+            std::vector<GenReq> qs(static_cast<size_t>(n));
+            std::string why;
+            int bad = -1;
+            for (int i = 0; i < static_cast<int>(n); ++i) {
+                if (bad >= 0) continue;
+                if (!parse_gen(texts[static_cast<size_t>(i)], qs[static_cast<size_t>(i)], why) ||
+                    !check_prompt(qs[static_cast<size_t>(i)], why))
+                    bad = i;
+            }
+            if (bad >= 0) {
+                basalt::protocol::emit("ERR EBATCH item %d: %s\n", bad, why.c_str());
+                continue;
+            }
+            if (n == 1) {
+                const GenReq& q = qs[0];
+                auto sampling = make_sampling(q);
+                sess.kv_trim(0);
+                int32_t first = -1;
+                int64_t pos = 0;
+                double prompt_ms = 0;
+                std::string err;
+                if (!prefill_prompt(sess, q.ids, &sampling, first, pos, prompt_ms, err)) {
+                    basalt::protocol::emit("ERR forward: %s\n", err.c_str());
+                    sess.kv_trim(0);
+                    continue;
+                }
+                if (push_one(sess, q, first, prompt_ms, false, 0))
+                    basalt::protocol::emit("EBATCH_DONE 1\n");
+                continue;
+            }
+            {
+                std::vector<basalt::kernels::SamplerParams> sampling(static_cast<size_t>(n));
+                for (int i = 0; i < static_cast<int>(n); ++i) sampling[static_cast<size_t>(i)] = make_sampling(qs[static_cast<size_t>(i)]);
+                std::vector<basalt::model::ModelSession*> used(slots.begin(), slots.begin() + n);
+                std::vector<int32_t> first;
+                std::vector<int64_t> pos;
+                double prompt_ms = 0;
+                std::string err;
+                if (!prefill_prompts_batch(used, qs, sampling, first, pos, prompt_ms, err)) {
+                    basalt::protocol::emit("ERR forward: %s\n", err.c_str());
+                    for (auto* s : used) s->kv_trim(0);
+                    continue;
+                }
+                basalt::log::info("basalt", "EDP prefill batch %d: joint first-token decode_batch", static_cast<int>(n));
+                bool ok = true;
+                for (int i = 0; i < static_cast<int>(n); ++i) {
+                    if (!push_one(*used[static_cast<size_t>(i)], qs[static_cast<size_t>(i)], first[static_cast<size_t>(i)],
+                                  prompt_ms, true, i)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) basalt::protocol::emit("EBATCH_DONE %d\n", static_cast<int>(n));
+                for (auto* s : used) s->kv_trim(0);
+            }
+            continue;
+        }
+
+        GenReq q;
+        std::string perr;
+        if (!parse_gen(line, q, perr)) {
+            basalt::protocol::emit("ERR %s\n", perr.c_str());
+            continue;
+        }
+        if (!check_prompt(q, perr)) {
+            basalt::protocol::emit("ERR %s\n", perr.c_str());
+            continue;
+        }
+
+        {
+            auto sampling = make_sampling(q);
 
             if (o.edp_role == 1) {
                 sess.kv_trim(0);
@@ -559,27 +770,7 @@ int run_edp_session(CommonOptions& o, basalt::model::Started& started) {
                     sess.kv_trim(0);
                     continue;
                 }
-                const char* finish = "length";
-                int made = 0;
-                if (q.max_new >= 1 && first >= 0) {
-                    made = 1;
-                    basalt::protocol::emit("T %d\n", first);
-                    for (int64_t s : stop)
-                        if (s == first) finish = "stop";
-                }
-                std::vector<uint8_t> blob;
-                // Export at the prompt length (pos after last prompt token was fed). first_token not yet fed as answer.
-                if (!export_blob(sess, first, n_layers, max_ctx, kv_fmt, static_cast<int64_t>(q.ids.size()), blob,
-                                 err) ||
-                    !edp::tcp_send(q.edp_host, q.edp_port, blob, err)) {
-                    basalt::protocol::emit("ERR EDP push: %s\n", err.c_str());
-                    sess.kv_trim(0);
-                    continue;
-                }
-                basalt::log::info("basalt", "EDP pushed %zu bytes at position %zu", blob.size(), q.ids.size());
-                basalt::protocol::emit("EDP_KV %zu %zu %d\n", blob.size(), q.ids.size(), first);
-                sess.kv_trim(0);
-                basalt::protocol::emit("DONE %d %zu %.1f 0.0 %s 0 0 0 0 0\n", made, q.ids.size(), prompt_ms, finish);
+                push_one(sess, q, first, prompt_ms, false, 0);
                 continue;
             }
 

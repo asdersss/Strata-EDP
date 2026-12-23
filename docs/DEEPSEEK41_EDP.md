@@ -3,15 +3,17 @@
 Opt-in. A normal `basalt --serve` (or `strata_dsv41.py` without EDP) is unchanged.
 Qwen4 EDP and `strata launch` are unchanged.
 
-This page is step 1 of the DeepSeek feature list: hand KV/running state from a
-prefill worker to a decode worker. Batch prefill, streaming CRC, multi-P multi-D
-pools beyond the router, nvfp4 KV, indexer work and prefix cache are later steps.
+This page covers steps 1–2 of the DeepSeek feature list: hand KV/running state from a
+prefill worker to a decode worker, and optional batch prefill on the prefill role.
+Streaming CRC, multi-P multi-D pools beyond the router, nvfp4 KV, indexer work and
+prefix cache are later steps.
 
 ## Shape
 
 | Role | Flag | Behaviour |
 | --- | --- | --- |
 | Prefill | `--serve --edp-role prefill` | Reads the prompt, samples one answer token, pushes a DS41 snapshot on localhost TCP, stops |
+| Prefill batch | add `--edp-prefill-batch N` (2–16) | One prefill worker reads up to N waiting prompts; each body uses that session’s `prefill_chunk`, then the first answer tokens are sampled in one `decode_batch` across the N sessions. One snapshot per prompt |
 | Decode | `--serve --edp-role decode` | Pulls the snapshot, arms the prompt ids, continues generation |
 | Off | omit `--edp-role` or `off` | Single-engine serve |
 
@@ -20,7 +22,7 @@ Payload: DeepSeek running state (window rings + compressor) and compressed K/V
 layers from `save_cells`. Drafter state is not included: both roles need `--spec 0`.
 
 Transport and control lines match Qwen4 EDP (`edp_push=`, `EDP_PULL`, `EDP_ARM`,
-`EDP_KV`, `T`, `DONE`, `READY`), so `terminal/serve/edp_router.py` can own the workers.
+`EDP_KV`, `EBATCH`, `EITEM`, `T`, `DONE`, `READY`), so `terminal/serve/edp_router.py` can own the workers.
 
 ## Start
 
@@ -47,6 +49,9 @@ python3 engine/dsv41/edp_cli.py serve \
   --decode-cmd "…" \
   --host 127.0.0.1 --port 8090 --kv fp8
 ```
+
+For batch prefill, add `--edp-prefill-batch 2` (or up to 16) on the **prefill** command only.
+`strata edp plan` / `edp_cli.py plan` then prints `prefill_batch`. A lone waiting request still uses the single-prompt path after `--prefill-batch-wait` (0.02 s unless you set it).
 
 `POST /v1/completions` with `"prompt": [<token ids>]` as for Qwen4 EDP.
 Temperature 0 is the path that can match a single `basalt` process.
@@ -99,9 +104,32 @@ Returned `token_ids: [3793, 1]` (text `ready`), matching a single-engine
 `basalt --serve` on four cards with the same ids and greedy settings. Snapshot
 size was 2 911 936 bytes.
 
+### Batch prefill (step 2)
+
+Prefill command adds `--edp-prefill-batch 2`. Send two completions at once (temperature 0,
+same prompt ids as above, or a second prompt). Each answer should match the non-batched
+4+4 P/D path for that prompt. The prefill worker log should show a joint
+`decode_batch` of the first tokens and `EBATCH_DONE 2`.
+
+Measured on pro6000, commit `804eb3bea`, unpatched router, default 4+4 placement
+(no `--diag-tier-ram 0`), `--prefill-batch-wait 0.5`, temperature 0, `max_tokens` 32:
+
+| Request | HTTP | `token_ids` | Same-day non-batched P/D |
+| --- | --- | --- | --- |
+| Concurrent ready | 200 | `[3793, 1]` | match |
+| Concurrent ok | 200 | `[633, 1]` | match |
+| Solo ready, flag still on | 200 | `[3793, 1]` | match |
+
+The pair finished in 0.78 s. Prefill stderr: `EDP prefill batch 2: joint first-token decode_batch`,
+then snapshots at position 10 (slot 0, 2 911 936 bytes) and position 9 (slot 1, 2 910 464 bytes).
+nvidia-smi after those requests, MiB: GPU0 96556, GPU1 83122, GPU2–3 96658, GPU4 96488,
+GPU5 83122, GPU6–7 96658. No OOM. This retest did not start a second flag-off serve;
+the non-batched ids are the same-day 4+4 P/D baseline.
+
 ## Limits in this step
 
 - `--spec` must be 0; `--gpu-mode split` is refused under `--edp-role`
-- One sequence per worker (no `--edp-prefill-batch`, no multi-slot batch)
+- Decode stays one sequence; `--edp-prefill-batch` is refused on the decode role
+- Prompt bodies still use each session’s `prefill_chunk` (same kernels as a solo GEN); the joint step is the first-token `decode_batch`
 - Loopback TCP only; no RDMA
 - No prefix cache on the prefill worker in this version

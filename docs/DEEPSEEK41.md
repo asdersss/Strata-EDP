@@ -10,6 +10,7 @@ Open part 1 of the pack. The other parts stay in the same folder.
 
 - An NVIDIA Blackwell GPU (sm_120). DeepSeek peer mode takes at most five cards.
 - CUDA 13, GCC 13 or newer, CMake 3.24 or newer.
+- A GNU assembler that accepts `vpdpbssd`. Ubuntu 22.04's binutils 2.38 does not.
 - The pack `DeepSeek-V4.1-Flash-1214-01.basalt` and `DeepSeek-V4.1-Flash-1214-02.basalt` together.
 - Python 3 with the `regex` package, for the tokenizer.
 

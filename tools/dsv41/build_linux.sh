@@ -12,6 +12,19 @@ if [ ! -f "$SRC/CMakeLists.txt" ]; then
   exit 1
 fi
 
+# Basalt builds src/kernels/cpu/nvfp4_avx2_vnni.cpp with -mavxvnniint8.
+# Ubuntu 22.04 binutils 2.38 rejects vpdpbssd; fail before the long CUDA compile.
+if command -v as >/dev/null 2>&1; then
+  _as_tmp=$(mktemp)
+  if ! printf '.text\nvpdpbssd %%ymm0, %%ymm1, %%ymm2\n' | as -o "$_as_tmp" >/dev/null 2>&1; then
+    rm -f "$_as_tmp"
+    echo "assembler cannot build vpdpbssd: $(command -v as) ($(as --version | head -1))" >&2
+    echo "Put a newer as first on PATH. Ubuntu 22.04 binutils 2.38 is too old." >&2
+    exit 1
+  fi
+  rm -f "$_as_tmp"
+fi
+
 GEN=""
 if command -v ninja >/dev/null 2>&1; then
   GEN="-G Ninja"

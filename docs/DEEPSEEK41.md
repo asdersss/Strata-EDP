@@ -51,12 +51,24 @@ others are still decoding. `--spec` stays 0 unless both workers pass the same `-
 [DEEPSEEK41_EDP.md](DEEPSEEK41_EDP.md). Off by default; Qwen4 EDP and `strata launch` stay
 as they are.
 
+## KV formats
+
+DeepSeek accepts only `--kv fp8` (default) and `--kv fp16`. `basalt deepseek41`
+and `edp_cli.py serve` refuse every other name, including Qwen's `--kv nvfp4`.
+Default `fp8` already stores the compressed latent and index-key rows as E2M1
+with E4M3 scales (`kv=fp8+fp4` in the load line). That is not the same layout as
+Qwen full-attention `--kv nvfp4`. Porting Qwen's nvfp4 path onto DeepSeek's
+compressed MQA caches is not a flag flip. On 8× RTX PRO 6000, both `fp8` and
+`fp16` loaded `--max-context 1048576` with experts in VRAM; keep `fp8`. See
+[DEEPSEEK41_EDP.md](DEEPSEEK41_EDP.md).
+
 ## What this tree does not do yet
 
-nvfp4 KV, indexer changes and prefix cache are later work. Multi-P multi-D uses the same
-router pool as Qwen4 EDP: repeat `--prefill-cmd` and `--decode-cmd`. On eight 96 GiB cards
-a 2-card or 3-card peer leaves experts on file, so the measured layout that keeps experts
-in VRAM is still one 4-card prefill and one 4-card decode; see
-[DEEPSEEK41_EDP.md](DEEPSEEK41_EDP.md). Streaming, CRC timing, batch prefill, concurrent
-decode and the pro6000 numbers are on that page. The old GGUF engine from Strata 0.2.13
-is not restored.
+Qwen-style `--kv nvfp4` for DeepSeek, indexer changes and prefix cache are later
+work. Multi-P multi-D uses the same router pool as Qwen4 EDP: repeat
+`--prefill-cmd` and `--decode-cmd`. On eight 96 GiB cards a 2-card or 3-card peer
+leaves experts on file, so the measured layout that keeps experts in VRAM is
+still one 4-card prefill and one 4-card decode; see
+[DEEPSEEK41_EDP.md](DEEPSEEK41_EDP.md). Streaming, CRC timing, batch prefill,
+concurrent decode and the pro6000 numbers are on that page. The old GGUF engine
+from Strata 0.2.13 is not restored.

@@ -1320,6 +1320,13 @@ class Pool(unittest.TestCase):
             "127.0.0.1", 8090)
         self.assertNotIn("gpu_warnings", clear)
         self.assertEqual(clear["schedule"], "resident")
+        peer = rt.plan(
+            ["basalt --serve --edp-role prefill --model a.basalt --gpu 0,1,2,3 --gpu-mode peer"],
+            ["basalt --serve --edp-role decode --model a.basalt --gpu 3,4,5,6 --gpu-mode peer"],
+            "127.0.0.1", 8090)
+        self.assertTrue(peer["gpu_warnings"])
+        self.assertTrue(any("gpu 3 is on more than one worker" in note for note in peer["gpu_warnings"]))
+        self.assertEqual(rt._gpu_ids(["basalt", "--gpu", "0,1,2,3"]), ["0", "1", "2", "3"])
 
     def test_a_shared_card_quits_prefill_before_decode_starts(self):
         order = []

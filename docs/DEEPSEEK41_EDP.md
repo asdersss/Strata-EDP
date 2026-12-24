@@ -3,11 +3,11 @@
 Opt-in. A normal `basalt --serve` (or `strata_dsv41.py` without EDP) is unchanged.
 Qwen4 EDP and `strata launch` are unchanged.
 
-This page covers steps 1–3 of the DeepSeek feature list: hand KV/running state from a
+This page covers steps 1–4 of the DeepSeek feature list: hand KV/running state from a
 prefill worker to a decode worker, optional batch prefill on the prefill role, streaming
-output plus CRC timing on the hand-off, and optional concurrent decode on the decode
-role. Multi-P multi-D pools beyond the router, nvfp4 KV, indexer work and prefix cache
-are later steps.
+output plus CRC timing on the hand-off, optional concurrent decode on the decode role,
+and multi-P multi-D through the same router pool as Qwen4 EDP. nvfp4 KV, indexer work and
+prefix cache are later steps.
 
 ## Shape
 
@@ -51,7 +51,15 @@ decode command sets the DeepSeek flag.
 ## Start
 
 Build the engine as in [DEEPSEEK41_PRO6000.md](DEEPSEEK41_PRO6000.md). Peer mode
-is still at most five cards per process. Each role loads its own copy of the pack.
+is still at most five cards per process. Each worker loads its own copy of the pack.
+Repeat `--prefill-cmd` and `--decode-cmd` for a pool. Any free prefill can hand off to
+any free decode. The cards of every worker must be disjoint: `--gpu 0,1,2,3` names four
+cards, so `plan` warns when another worker also names one of them.
+
+On an 8-card host the layout that keeps experts in VRAM with `--diag-tier-ram 0` is one
+4-card prefill and one 4-card decode (1P1D). Two 4-card peers need 16 cards. A 2P2D of
+2-card peers is only usable when a 2-card peer keeps experts in VRAM; measure that before
+claiming it fits.
 
 Check the plan (no processes started):
 
@@ -63,6 +71,16 @@ python3 engine/dsv41/edp_cli.py plan \
   --decode-cmd "./engine/third_party/basalt/bin/basalt --serve --edp-role decode \
     --model /path/to/DeepSeek-V4.1-Flash-1214-01.basalt --gpu 4,5,6,7 --gpu-mode peer \
     --ple-io direct --spec 0 --max-context 8192 --kv fp8 --stop-eos --diag-tier-ram 0"
+```
+
+A 2P2D plan (needs 16 cards for 4-card peers, or a measured 2-card peer that fits):
+
+```sh
+python3 engine/dsv41/edp_cli.py plan \
+  --prefill-cmd "… --gpu 0,1,2,3 …" \
+  --prefill-cmd "… --gpu 4,5,6,7 …" \
+  --decode-cmd  "… --gpu 8,9,10,11 …" \
+  --decode-cmd  "… --gpu 12,13,14,15 …"
 ```
 
 Then serve. The helper sets `--family deepseek41`, `--kv fp8` and EOS id `1`:

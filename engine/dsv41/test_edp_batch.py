@@ -65,6 +65,37 @@ class Ds41BatchPlanTest(unittest.TestCase):
         self.assertEqual(plan["drafter"], "dspark")
         self.assertEqual(plan["spec"], 3)
 
+    def test_plan_counts_two_prefill_and_two_decode(self):
+        prefills = [
+            "basalt --serve --edp-role prefill --model a.basalt --gpu 0,1,2,3 --gpu-mode peer --spec 3",
+            "basalt --serve --edp-role prefill --model a.basalt --gpu 4,5,6,7 --gpu-mode peer --spec 3",
+        ]
+        decodes = [
+            "basalt --serve --edp-role decode --edp-decode-batch 32 --model a.basalt --gpu 8,9,10,11 --gpu-mode peer --spec 3",
+            "basalt --serve --edp-role decode --edp-decode-batch 32 --model a.basalt --gpu 12,13,14,15 --gpu-mode peer --spec 3",
+        ]
+        plan = edp_router.plan(prefills, decodes, "127.0.0.1", 8090)
+        self.assertEqual(plan["prefill_workers"], 2)
+        self.assertEqual(plan["decode_workers"], 2)
+        self.assertEqual(plan["decode_batch"], 32)
+        self.assertEqual(plan["drafter"], "dspark")
+        self.assertEqual(plan["spec"], 3)
+        self.assertEqual(plan["pairing"], "any prefill worker to any decode worker")
+        self.assertNotIn("gpu_warnings", plan)
+        self.assertIn("2 prefill, 2 decode", plan["wired"])
+
+    def test_plan_warns_when_peer_gpu_lists_overlap(self):
+        prefills = [
+            "basalt --serve --edp-role prefill --model a.basalt --gpu 0,1,2,3 --gpu-mode peer --spec 0",
+        ]
+        decodes = [
+            "basalt --serve --edp-role decode --model a.basalt --gpu 3,4,5,6 --gpu-mode peer --spec 0",
+        ]
+        plan = edp_router.plan(prefills, decodes, "127.0.0.1", 8090)
+        self.assertTrue(plan["gpu_warnings"])
+        self.assertTrue(any("gpu 3 is on more than one worker" in note for note in plan["gpu_warnings"]))
+        self.assertEqual(edp_router._gpu_ids(["basalt", "--gpu", "0,1,2,3"]), ["0", "1", "2", "3"])
+
     def test_prefill_group_take_respects_tokens_and_off(self):
         short = [[1] * 8, [2] * 8, [3] * 8]
         self.assertEqual(edp_router.prefill_group_take(short, 1), 1)

@@ -1192,11 +1192,18 @@ def check_drafter(prefills: list[list[str]], decodes: list[list[str]]) -> str:
 
 
 def _gpu_ids(argv: list[str]) -> list[str]:
-    """Cards this worker names. `--gpu` is one card. `--layer-split 0,1` or `0,1:20` is both cards of one prefill."""
+    """Cards this worker names.
+
+    `--gpu 0` is one card. `--gpu 0,1,2,3` (DeepSeek peer) is every card in that list.
+    `--layer-split 0,1` or `0,1:20` is both cards of one prefill.
+    """
     found: list[str] = []
     gpu = _flag(argv, "--gpu")
     if gpu is not None:
-        found.append(gpu)
+        for part in str(gpu).split(","):
+            part = part.strip()
+            if part and part not in found:
+                found.append(part)
     split = _flag(argv, "--layer-split")
     if split:
         for part in split.split(":", 1)[0].split(","):
@@ -1247,7 +1254,7 @@ def gpu_warnings(prefills: list[list[str]], decodes: list[list[str]]) -> list[st
         if len(names) > 1:
             notes.append(
                 f"gpu {gpu} is on more than one worker ({', '.join(names)}). "
-                "Each worker needs its own card, and --layer-split already uses every card it names"
+                "Each worker needs its own card(s); --gpu 0,1,2,3 and --layer-split name every card they use"
             )
     return notes
 

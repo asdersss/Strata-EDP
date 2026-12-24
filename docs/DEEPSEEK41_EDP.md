@@ -3,11 +3,11 @@
 Opt-in. A normal `basalt --serve` (or `strata_dsv41.py` without EDP) is unchanged.
 Qwen4 EDP and `strata launch` are unchanged.
 
-This page covers steps 1–3 of the DeepSeek feature list: hand KV/running state from a
+This page covers steps 1–4 of the DeepSeek feature list: hand KV/running state from a
 prefill worker to a decode worker, optional batch prefill on the prefill role, streaming
-output plus CRC timing on the hand-off, and optional concurrent decode on the decode
-role. Multi-P multi-D pools beyond the router, nvfp4 KV, indexer work and prefix cache
-are later steps.
+output plus CRC timing on the hand-off, optional concurrent decode on the decode role,
+and multi-P multi-D through the same router pool as Qwen4 EDP. nvfp4 KV, indexer work and
+prefix cache are later steps.
 
 ## Shape
 
@@ -51,7 +51,16 @@ decode command sets the DeepSeek flag.
 ## Start
 
 Build the engine as in [DEEPSEEK41_PRO6000.md](DEEPSEEK41_PRO6000.md). Peer mode
-is still at most five cards per process. Each role loads its own copy of the pack.
+is still at most five cards per process. Each worker loads its own copy of the pack.
+Repeat `--prefill-cmd` and `--decode-cmd` for a pool. Any free prefill can hand off to
+any free decode. The cards of every worker must be disjoint: `--gpu 0,1,2,3` names four
+cards, so `plan` warns when another worker also names one of them.
+
+On an 8-card host the layout that keeps experts in VRAM with `--diag-tier-ram 0` is one
+4-card prefill and one 4-card decode (1P1D). Two 4-card peers need 16 cards. A 2-card
+or 3-card peer starts and generates, but leftover experts go to file/SSD, so 2P2D,
+1P2D and 2P1D do not keep experts in VRAM on this host. See the fit table below.
+Multi-P multi-D stays off unless the host has disjoint 4-card sets for every worker.
 
 Check the plan (no processes started):
 
@@ -63,6 +72,16 @@ python3 engine/dsv41/edp_cli.py plan \
   --decode-cmd "./engine/third_party/basalt/bin/basalt --serve --edp-role decode \
     --model /path/to/DeepSeek-V4.1-Flash-1214-01.basalt --gpu 4,5,6,7 --gpu-mode peer \
     --ple-io direct --spec 0 --max-context 8192 --kv fp8 --stop-eos --diag-tier-ram 0"
+```
+
+A 2P2D plan (needs 16 cards, one 4-card peer per worker):
+
+```sh
+python3 engine/dsv41/edp_cli.py plan \
+  --prefill-cmd "… --gpu 0,1,2,3 …" \
+  --prefill-cmd "… --gpu 4,5,6,7 …" \
+  --decode-cmd  "… --gpu 8,9,10,11 …" \
+  --decode-cmd  "… --gpu 12,13,14,15 …"
 ```
 
 Then serve. The helper sets `--family deepseek41`, `--kv fp8` and EOS id `1`:
@@ -138,6 +157,41 @@ benchmark.
 EDP 4+4 with `--diag-tier-ram 0` on both roles (prefill `0–3`, decode `4–7`):
 each worker homes `main 3, second 381, RAM 0`; snapshot 2 911 936 bytes;
 `token_ids: [3793, 1]`.
+
+Peer width with `--diag-tier-ram 0` (single engine, `--kv fp8`, `--max-context 4096`,
+`--spec 3`, `--greedy`; short 32-in / 8-out). A width fits only when RAM experts and
+file experts are both 0. Peaks are `nvidia-smi` MiB after that generation:
+
+| Width | GPUs | peak MiB | homes (main / second / RAM / file) | fits |
+| --- | --- | --- | --- | --- |
+| 2-card | `0,1` | 87576, 96548 | 102 / 133 / 0 / **149** | no |
+| 3-card | `0,1,2` | 87588, 96544, 96542 | 102 / 266 / 0 / **16** | no |
+| 4-card | `0,1,2,3` | 16580, 83128, 96664, 96662 | 3 / 381 / 0 / 0 | yes |
+
+2-card: warning `5960 experts on SSD (104.4 GiB)`. 3-card: warning
+`640 experts on SSD (11.2 GiB)`. `--diag-tier-ram 0` kept RAM experts at 0 on every
+width; the leftover went to file. Two 4-card peers already use all 8 GPUs, so no
+multi-P multi-D layout on this host keeps experts in VRAM.
+
+### 1P1D 4+4 baseline, `--spec 3`, decode batch 32
+
+Prefill GPUs `0–3`, decode `4–7`, packed prefill off, distinct prompts about
+1024 in / 256 out. Each cell is the median of 3 measured waves after one warmup.
+Binary `v0.11.0 (063cd8fdb4)`. Failures 0 at every concurrency.
+
+| conc | output tok/s | TTFT med ms | TTFT p95 ms | failures |
+| --- | --- | --- | --- | --- |
+| 1 | 133.22 | 545.23 | 545.23 | 0 |
+| 4 | 219.73 | 1249.21 | 1837.30 | 0 |
+| 8 | 266.70 | 2012.65 | 3370.74 | 0 |
+| 16 | 331.33 | 3820.79 | 6842.38 | 0 |
+| 32 | 375.70 | 7426.10 | 13488.48 | 0 |
+| 64 | 398.17 | 14612.04 | 28872.69 | 0 |
+
+Greedy `--spec 3`, 4 prompts of 256 tokens, 8 new tokens: decode batch 32 matched
+serial. First tokens `19000, 19697, 20394, 271`. Sweep peaks at concurrency 64,
+GPUs 0–7: 20884, 81858, 95242, 95236, 21056, 81844, 95202, 95202. After the run
+all 8 GPUs were idle at 2 MiB and 0% util.
 
 ## Validation (pro6000)
 

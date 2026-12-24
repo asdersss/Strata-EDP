@@ -46,13 +46,17 @@ prefill process to a decode process over localhost TCP (DS41 snapshot). Prefill 
 layers together and samples their first tokens in one `decode_batch`. Decode may add `--edp-decode-batch N` (1–64) so one worker
 admits up to N imported snapshots. N>1 is a continuous pump: a free slot can join while
 others are still decoding. `--spec` stays 0 unless both workers pass the same `--spec N`
-(`N >= 2`); drafting then needs the pack's `dspark/gguf` section and a decode batch of at
-most 8. See
+(`N >= 2`); drafting then needs the pack's `dspark/gguf` section. Decode batch may be up to
+64; drafting still runs in groups of 8. See
 [DEEPSEEK41_EDP.md](DEEPSEEK41_EDP.md). Off by default; Qwen4 EDP and `strata launch` stay
 as they are.
 
 ## What this tree does not do yet
 
-Multi-P multi-D beyond the existing router pool, nvfp4 KV, indexer changes and prefix cache are later work.
-Streaming, CRC timing, batch prefill, concurrent decode and the pro6000 v2 numbers are in
-[DEEPSEEK41_EDP.md](DEEPSEEK41_EDP.md). The old GGUF engine from Strata 0.2.13 is not restored.
+nvfp4 KV, indexer changes and prefix cache are later work. Multi-P multi-D uses the same
+router pool as Qwen4 EDP: repeat `--prefill-cmd` and `--decode-cmd`. On eight 96 GiB cards
+a 2-card or 3-card peer leaves experts on file, so the measured layout that keeps experts
+in VRAM is still one 4-card prefill and one 4-card decode; see
+[DEEPSEEK41_EDP.md](DEEPSEEK41_EDP.md). Streaming, CRC timing, batch prefill, concurrent
+decode and the pro6000 numbers are on that page. The old GGUF engine from Strata 0.2.13
+is not restored.

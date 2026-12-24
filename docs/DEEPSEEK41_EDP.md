@@ -395,6 +395,34 @@ fill stays near the slow path. The tree now keeps skip on and saves only the
 body end so a miss matches a cold read. Exact repeats still hit. A 6144-of-8192
 cross-suffix hit misses and refills.
 
+#### End-only fill remeasure
+
+On pro6000, commit `ed2f4ea3f185638b2b62277e5aebd45e04418bdb`, binary
+`v0.11.0 (ed2f4ea3f1)`. Same 1P1D layout, `--kv fp8`, `--spec 3`, decode batch
+32, packed prefill off, `--max-context 16384`, greedy. Artifacts:
+`/tmp/dsv41-bench/pr27-fill-fixix/` on pro6000. GPUs were idle before the
+rebuild and after cleanup. The pack was not changed.
+
+Greedy 4×256 first tokens `19000, 19697, 20394, 271`. Cache on matched cache
+off for all 8 tokens of each prompt. Failures 0.
+
+| cell | TTFT ms |
+| --- | --- |
+| shared 8192, cache off, 4 measured median | 1886.18 |
+| shared 8192, cache on, first fill | 1956.80 |
+| shared 8192, cache on, exact-repeat hit median | 190.79 |
+| 6144-of-8192 cross-suffix, cache on | miss, refill 1812.64 |
+| unique 2048, cache off / on, c1 median | 903.74 / 894.50 |
+
+The fill (1956.80 ms) is near the same-day cold median (1886.18 ms), not the
+old 2863.62 ms. Hits landed at 205.01, 188.83 and 190.79 ms. After the fill
+the worker held one snapshot of 3,352,656 checkpoint bytes. The 6144
+cross-suffix missed (no resume at 6144); sending that prompt again hit.
+Unique 2048 was not slowed. Unique 1024 in / 256 out at concurrency 8, cache
+off: 273.88 tok/s, TTFT median 2104.16 ms.
+
+Keep `--edp-prefix-cache` off by default.
+
 #### Unique-prompt queue (no cheap win on this host)
 
 Unique-prompt high-concurrency TTFT is still one 4-card prefill worker in line.

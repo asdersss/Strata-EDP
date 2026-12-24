@@ -96,6 +96,17 @@ class Ds41BatchPlanTest(unittest.TestCase):
         self.assertTrue(any("gpu 3 is on more than one worker" in note for note in plan["gpu_warnings"]))
         self.assertEqual(edp_router._gpu_ids(["basalt", "--gpu", "0,1,2,3"]), ["0", "1", "2", "3"])
 
+    def test_deepseek_kv_accepts_fp8_and_fp16_only(self):
+        # DeepSeek EDP uses DS41_KV_ID; Qwen's nvfp4 is in KV_ID only.
+        self.assertEqual(set(fmt.DS41_KV_ID), {"fp8", "fp16"})
+        self.assertIn("nvfp4", fmt.KV_ID)
+        self.assertNotIn("nvfp4", fmt.DS41_KV_ID)
+        pre = "basalt --serve --edp-role prefill --model a.basalt --gpu 0,1,2,3 --kv fp8"
+        dec = "basalt --serve --edp-role decode --model a.basalt --gpu 4,5,6,7 --kv fp16"
+        plan = edp_router.plan(pre, dec, "127.0.0.1", 8090)
+        self.assertEqual(plan["prefill_workers"], 1)
+        self.assertEqual(plan["decode_workers"], 1)
+
     def test_prefill_group_take_respects_tokens_and_off(self):
         short = [[1] * 8, [2] * 8, [3] * 8]
         self.assertEqual(edp_router.prefill_group_take(short, 1), 1)

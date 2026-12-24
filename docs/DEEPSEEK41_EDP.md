@@ -3,11 +3,21 @@
 Opt-in. A normal `basalt --serve` (or `strata_dsv41.py` without EDP) is unchanged.
 Qwen4 EDP and `strata launch` are unchanged.
 
-This page covers steps 1–4 of the DeepSeek feature list: hand KV/running state from a
+This page covers steps 1–5 of the DeepSeek feature list: hand KV/running state from a
 prefill worker to a decode worker, optional batch prefill on the prefill role, streaming
 output plus CRC timing on the hand-off, optional concurrent decode on the decode role,
-and multi-P multi-D through the same router pool as Qwen4 EDP. nvfp4 KV, indexer work and
-prefix cache are later steps.
+multi-P multi-D through the same router pool as Qwen4 EDP, and the KV / long-context
+investigation. Indexer work and prefix cache are later steps.
+
+## KV formats
+
+`--kv` on a DeepSeek worker is `fp8` (default) or `fp16`. The EDP router and
+`basalt deepseek41` refuse any other value, including Qwen's `nvfp4`. Under
+`fp8`, window rows stay E4M3 and the compressed latent / index-key rows are
+already E2M1 (`kv=fp8+fp4`). That packing is DeepSeek's compressed MQA cache,
+not Qwen's full-attention `--kv nvfp4` pools. There is no narrower CLI format than
+`fp8` on this engine. `fp16` is wider (~3.5× the compressed row bytes in the
+unit-test constants). Keep `--kv fp8` unless a measured run says otherwise.
 
 ## Shape
 

@@ -745,6 +745,11 @@ public:
     }
     bool batch_on();
     bool try_next_line(std::string& out);
+    /// Single-engine packed prefill. Flow::proceed means the caller should run the ordinary one-prompt admission.
+    virtual Flow packed_prefill_admit(const std::string& first_bgen) {
+        (void) first_bgen;
+        return Flow::proceed;
+    }
 };
 
 }  // namespace basalt::program::serve

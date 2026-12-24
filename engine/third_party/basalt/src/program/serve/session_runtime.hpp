@@ -92,6 +92,7 @@ public:
     bool vram_command(const std::string& cmd, std::string& e, bool, std::string* reply) override;
     void sleep_command(bool down, std::string& e, std::string& reply) override;
     Flow run_request() override;
+    Flow packed_prefill_admit(const std::string& first_bgen) override;
     void enc_command(const std::string& cmd) override;
     MediaCache<Block> media_cache;
     // The conversations the engine holds go to the disk tier when no stored copy reaches them: the RAM tier's at exit,

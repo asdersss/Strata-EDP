@@ -42,8 +42,8 @@ The program prints the generated text. Token ids go to stderr.
 
 `--serve --edp-role prefill|decode` on the basalt binary hands KV/running state from a
 prefill process to a decode process over localhost TCP (DS41 snapshot). Prefill may add
-`--edp-prefill-batch N` (2–16) so one worker reads several prompts and samples their first
-tokens in one `decode_batch`. Decode may add `--edp-decode-batch N` (1–64) so one worker
+`--edp-prefill-batch N` (2–16) so one worker reads several prompt bodies through the
+layers together and samples their first tokens in one `decode_batch`. Decode may add `--edp-decode-batch N` (1–64) so one worker
 admits up to N imported snapshots. N>1 is a continuous pump: a free slot can join while
 others are still decoding. `--spec` stays 0 unless both workers pass the same `--spec N`
 (`N >= 2`); drafting then needs the pack's `dspark/gguf` section and a decode batch of at

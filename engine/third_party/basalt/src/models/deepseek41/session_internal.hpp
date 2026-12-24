@@ -160,6 +160,8 @@ public:
     model::Result decode_window(const model::DecodeRequest& r) override;
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+    model::Result prefill_bodies_batch(model::ModelSession* const* sessions, const int32_t* const* tokens, const int* n,
+                                       int nseq, int token_budget) override;
     model::Result prepare() override;
     size_t running_bytes() const override;
     // session_state.cpp

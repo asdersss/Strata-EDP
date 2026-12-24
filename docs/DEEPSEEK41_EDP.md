@@ -14,7 +14,7 @@ are later steps.
 | Role | Flag | Behaviour |
 | --- | --- | --- |
 | Prefill | `--serve --edp-role prefill` | Reads the prompt, samples one answer token, pushes a DS41 snapshot on localhost TCP, stops |
-| Prefill batch | add `--edp-prefill-batch N` (2–16) | One prefill worker reads up to N waiting prompts; each body uses that session’s `prefill_chunk`, then the first answer tokens are sampled in one `decode_batch` across the N sessions. One snapshot per prompt |
+| Prefill batch | add `--edp-prefill-batch N` (2–16) | One prefill worker reads up to N waiting prompts. Prompt bodies share one pass through the layers, split so a pass holds at most 8192 body tokens. Attention, Engram and KV stay inside each prompt. The first answer tokens are then sampled in one `decode_batch`. One snapshot per prompt. If the packed pass has no room, those prompts are read one at a time |
 | Decode | `--serve --edp-role decode` | Pulls the snapshot, arms the prompt ids, continues generation |
 | Decode batch | add `--edp-decode-batch N` (1–64) | N>1 is a continuous pump. One decode worker holds up to N imported snapshots. A free slot can take a new hand-off while other slots are still decoding (`BGEN` / `BT` / `BDONE`). A further `EDP_PULL` while every slot is held is refused with `EDP_FULL`. 1 (default) is one sequence with `GEN` / `T` / `DONE` |
 | Off | omit `--edp-role` or `off` | Single-engine serve |
@@ -73,7 +73,8 @@ python3 engine/dsv41/edp_cli.py serve \
 ```
 
 For batch prefill, add `--edp-prefill-batch 2` (or up to 16) on the **prefill** command only.
-`strata edp plan` / `edp_cli.py plan` then prints `prefill_batch`. A lone waiting request still uses the single-prompt path after `--prefill-batch-wait` (0.02 s unless you set it).
+`strata edp plan` / `edp_cli.py plan` then prints `prefill_batch`. A lone waiting request still uses the single-prompt path after `--prefill-batch-wait` (0.02 s unless you set it). Two or more waiting prompts start as soon as they are queued; the wait is only to catch a second arrival when one prompt is alone. Leave the flag off when first-token latency for a small concurrent wave matters more than packing: each packed prompt waits for the whole group, and attention still runs per prompt.
+A request that arrives while a packed prefill is running joins the next batch. The same flag on a single-engine `basalt --serve` (no `--edp-role`) packs waiting `BGEN` prompts the same way. `--spec` 2 or higher on that single engine keeps the ordinary one-prompt admission.
 
 For concurrent decode, add `--edp-decode-batch 2` (or up to 64) on the **decode** command only.
 The plan prints `decode_batch`. N=1 keeps the single-GEN path. N>1 does not wait to form a
@@ -187,7 +188,8 @@ one engine; that match has not been run on a GPU for this change.
 - DSpark GPU validation of this hand-off is not in this document yet
 - `--edp-prefill-batch` is refused on the decode role; `--edp-decode-batch` is refused on the prefill role
 - Without `--edp-decode-batch`, decode stays one sequence (same as Qwen4 EDP)
-- Prompt bodies still use each session’s `prefill_chunk` (same kernels as a solo GEN); the joint prefill step is the first-token `decode_batch`
+- `--edp-prefill-batch` 1, or the flag left off, still reads each prompt body with that session’s `prefill_chunk`
+- A packed pass that does not fit falls back to one prompt at a time
 - First token before the hand-off is the single-prompt path only; prefill batch prints after that prompt’s push
 - Loopback TCP only; no RDMA
 - No prefix cache on the prefill worker in this version

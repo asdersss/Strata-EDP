@@ -475,8 +475,81 @@ bool prefill_prompt(basalt::model::ModelSession& sess, const std::vector<int32_t
     return true;
 }
 
-/// Several prompts: each body on its own session (same kernels as a solo GEN), then one decode_batch for the
-/// first answer tokens. That is the DeepSeek form of Qwen4's joint EDP prefill.
+constexpr int kPrefillPackTokens = 8192;
+
+std::vector<std::vector<int>> pack_prompt_groups(const std::vector<int>& prompt_tokens, int cap, int token_budget) {
+    std::vector<std::vector<int>> groups;
+    const int n = static_cast<int>(prompt_tokens.size());
+    std::vector<char> done(static_cast<size_t>(n), 0);
+    while (true) {
+        std::vector<int> group;
+        int tokens = 0;
+        for (int i = 0; i < n && static_cast<int>(group.size()) < cap; ++i) {
+            if (done[static_cast<size_t>(i)]) continue;
+            const int body = prompt_tokens[static_cast<size_t>(i)] > 0 ? prompt_tokens[static_cast<size_t>(i)] - 1 : 0;
+            const int cost = std::max(1, body);
+            if (!group.empty() && tokens + cost > token_budget) break;
+            done[static_cast<size_t>(i)] = 1;
+            group.push_back(i);
+            tokens += cost;
+            if (cost > token_budget) break;
+        }
+        if (group.empty()) break;
+        groups.push_back(std::move(group));
+        if (cap <= 1) continue;
+    }
+    return groups;
+}
+
+bool prefill_bodies_serial(std::vector<basalt::model::ModelSession*>& sessions, const std::vector<GenReq>& qs,
+                           std::vector<int64_t>& pos, std::string& err) {
+    for (int i = 0; i < static_cast<int>(qs.size()); ++i) {
+        sessions[static_cast<size_t>(i)]->kv_trim(0);
+        if (!prefill_body(*sessions[static_cast<size_t>(i)], qs[static_cast<size_t>(i)].ids, pos[static_cast<size_t>(i)],
+                          err))
+            return false;
+    }
+    return true;
+}
+
+/// Packed bodies for one token-bounded group. On a refusal or a pack failure the same sessions read one at a time.
+bool prefill_bodies_group(std::vector<basalt::model::ModelSession*>& sessions, const std::vector<GenReq>& qs,
+                          const std::vector<int>& which, std::vector<int64_t>& pos, std::string& err) {
+    const int g = static_cast<int>(which.size());
+    if (g == 1) {
+        const int i = which[0];
+        sessions[static_cast<size_t>(i)]->kv_trim(0);
+        return prefill_body(*sessions[static_cast<size_t>(i)], qs[static_cast<size_t>(i)].ids, pos[static_cast<size_t>(i)],
+                            err);
+    }
+    std::vector<basalt::model::ModelSession*> group_s(static_cast<size_t>(g));
+    std::vector<const int32_t*> body(static_cast<size_t>(g));
+    std::vector<int> body_n(static_cast<size_t>(g));
+    for (int k = 0; k < g; ++k) {
+        const int i = which[static_cast<size_t>(k)];
+        const auto& ids = qs[static_cast<size_t>(i)].ids;
+        sessions[static_cast<size_t>(i)]->kv_trim(0);
+        group_s[static_cast<size_t>(k)] = sessions[static_cast<size_t>(i)];
+        body[static_cast<size_t>(k)] = ids.data();
+        body_n[static_cast<size_t>(k)] = static_cast<int>(ids.size() > 0 ? ids.size() - 1 : 0);
+        pos[static_cast<size_t>(i)] = static_cast<int64_t>(body_n[static_cast<size_t>(k)]);
+    }
+        const auto packed = sessions[static_cast<size_t>(which[0])]->prefill_bodies_batch(
+            group_s.data(), body.data(), body_n.data(), g, kPrefillPackTokens);
+    if (packed.ok()) return true;
+    basalt::log::info("basalt", "EDP packed prefill fell back to one prompt at a time: %s", packed.message.c_str());
+    for (int k = 0; k < g; ++k) {
+        const int i = which[static_cast<size_t>(k)];
+        sessions[static_cast<size_t>(i)]->kv_trim(0);
+        if (!prefill_body(*sessions[static_cast<size_t>(i)], qs[static_cast<size_t>(i)].ids, pos[static_cast<size_t>(i)],
+                          err))
+            return false;
+    }
+    return true;
+}
+
+/// Several prompts: packed bodies in token-bounded groups, then one decode_batch for the first answer tokens.
+/// Off or a single prompt stays the serial body path.
 bool prefill_prompts_batch(std::vector<basalt::model::ModelSession*>& sessions, const std::vector<GenReq>& qs,
                            const std::vector<basalt::kernels::SamplerParams>& sampling, std::vector<int32_t>& first,
                            std::vector<int64_t>& pos, double& prompt_ms, std::string& err) {
@@ -488,11 +561,16 @@ bool prefill_prompts_batch(std::vector<basalt::model::ModelSession*>& sessions, 
     first.assign(static_cast<size_t>(n), -1);
     pos.assign(static_cast<size_t>(n), 0);
     const auto t0 = Clock::now();
-    for (int i = 0; i < n; ++i) {
-        sessions[static_cast<size_t>(i)]->kv_trim(0);
-        if (!prefill_body(*sessions[static_cast<size_t>(i)], qs[static_cast<size_t>(i)].ids, pos[static_cast<size_t>(i)],
-                          err))
-            return false;
+    if (n == 1) {
+        if (!prefill_bodies_serial(sessions, qs, pos, err)) return false;
+    } else {
+        std::vector<int> lens(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) lens[static_cast<size_t>(i)] = static_cast<int>(qs[static_cast<size_t>(i)].ids.size());
+        const auto groups = pack_prompt_groups(lens, n, kPrefillPackTokens);
+        basalt::log::info("basalt", "EDP prefill batch %d: packed prompt bodies in %zu group(s)", n, groups.size());
+        for (const auto& group : groups) {
+            if (!prefill_bodies_group(sessions, qs, group, pos, err)) return false;
+        }
     }
     std::vector<basalt::model::DecodeRequest> reqs(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) {

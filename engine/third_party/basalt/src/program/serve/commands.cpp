@@ -348,6 +348,8 @@ Flow Runtime::dispatch() {
     park_prefault_idle_ = false;
     admit_slot = -1;
     solo_slot = -1;
+    std::string packed_bgen;
+    bool packed_ok = false;
     if (line.rfind("SGEN ", 0) == 0 || line.rfind("SGENI ", 0) == 0) {   // SGEN <slot> <max_new> ...: a GEN in that slot
         const bool simg = line.rfind("SGENI ", 0) == 0;
         char* e1 = nullptr;
@@ -380,11 +382,20 @@ Flow Runtime::dispatch() {
         admit_hold = more != std::string::npos;
         if (admit_hold) rest.erase(more, 7);
         line = std::string(bimg ? "GENI 1" : "GEN 1") + rest;
+        packed_bgen = std::string(bimg ? "BGENI " : "BGEN ") + std::to_string(b) + " " + std::to_string(mn) + rest;
+        packed_ok = !bimg && o.edp_role == 0 && o.edp_prefill_batch > 1;
     }
     if (line == "QUIT") return Flow::quit;
     // the watchdog watches a request from here until this iteration ends, whichever way it ends
     const BusyScope busy_scope("request");
     const BusyClock busy(busy_s, busy_on, busy_from);
+    if (packed_ok) {
+        const Flow packed = packed_prefill_admit(packed_bgen);
+        if (packed != Flow::proceed) {
+            if (packed == Flow::next && !batch_on()) slot_session(0).between_requests();
+            return packed;
+        }
+    }
     const Flow flow = run_request();
     if (flow == Flow::next && !batch_on()) slot_session(0).between_requests();
     return flow;

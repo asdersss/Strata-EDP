@@ -765,6 +765,9 @@ class Router(unittest.TestCase):
         self.assertEqual(rt.prefill_group_size(3, 4), 3)
         self.assertEqual(rt.prefill_group_size(5, 2), 2)
         self.assertEqual(rt.prefill_group_size(2, 0), 1)
+        self.assertEqual(rt.prefill_group_take([[1, 2, 3], [4, 5, 6]], 1), 1)
+        self.assertEqual(rt.prefill_group_take([[1, 2, 3], [4, 5, 6]], 4), 2)
+        self.assertEqual(rt.prefill_group_take([[1] * 5000, [2] * 5000], 8, 8192), 1)
         refused = [
             ("strata-q4-lite --serve --edp-role prefill --model a.strata --edp-prefill-batch 4 --mtp m.strata",
              "strata-q4-lite --serve --edp-role decode --model a.strata --mtp m.strata"),
@@ -840,6 +843,31 @@ class Router(unittest.TestCase):
             self.assertEqual(by_prompt[tuple(prompt)]["edp"]["pos"], len(prompt))
         arms = [line for line in dec_seen if line.startswith("EDP_ARM ")]
         self.assertEqual(sorted(arms), sorted("EDP_ARM " + ",".join(str(x) for x in prompt) for prompt in prompts))
+
+    def test_two_waiting_prompts_start_without_the_full_batch_wait(self):
+        # A long wait must not hold a concurrent wave once two prompts are already queued.
+        router, pre_seen, _dec_seen = self._batch_router(4, 5.0)
+        prompts = [[1, 2, 3], [4, 5, 6]]
+        barrier = threading.Barrier(2)
+        errors = []
+        t0 = time.monotonic()
+
+        def one(prompt):
+            barrier.wait(5)
+            try:
+                router.generate({"prompt": prompt, "max_tokens": 4, "temperature": 0})
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=one, args=(prompt,)) for prompt in prompts]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(8)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(errors, [])
+        self.assertEqual(pre_seen[0], "EBATCH 2")
+        self.assertLess(elapsed, 2.0, "two concurrent prompts must not wait out prefill-batch-wait")
 
     def test_three_prompts_fill_one_batch_and_leave_one_gen(self):
         router, pre_seen, _dec_seen = self._batch_router(2, 1.0)

@@ -169,8 +169,9 @@ struct CommonOptions {
     /// --edp-role off|prefill|decode (DeepSeek-V4.1 only): prefill/decode disaggregation. 0 off, 1 prefill, 2 decode.
     /// Needs --serve. Speculative decode stays off. The default path is unchanged when this is off.
     int edp_role = 0;
-    /// --edp-prefill-batch N (DeepSeek-V4.1 prefill role only): prompts one prefill worker reads together (2..16).
+    /// --edp-prefill-batch N (DeepSeek-V4.1): prompts one serve process reads together (2..16).
     /// 1 (default) is one prompt at a time. Sets --max-running to N so the start makes N sessions.
+    /// Allowed on --serve and on --serve --edp-role prefill. Refused on the decode role.
     int edp_prefill_batch = 1;
     /// --edp-decode-batch N (DeepSeek-V4.1 decode role only): imported snapshots one decode worker holds together (1..64).
     /// 1 (default) is one sequence. N>1 sets --max-running to N so the start makes N sessions and runs a continuous

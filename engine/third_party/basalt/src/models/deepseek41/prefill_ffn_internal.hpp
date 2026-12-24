@@ -56,6 +56,7 @@ constexpr int kCpuRows = 8;         // a RAM expert with this few rows in a shor
 constexpr int kNvfp4 = 40;          // ggml's NVFP4: its blob ends in the FP32 scale tail
 constexpr int kStqChunkRows = 2048; // row sub-chunk for STQ/EXL3 FP16 GEMM (fits inside xq1_/xq2_/gu_)
 constexpr int kStqFusedRows = 24;   // experts with <= this many rows run fused exl3_expert_grouped (avoids 70 MiB FP16 materialization)
+using prefillp::kStqDqSlots;        // FP16 dequant ring; matches kernels::kDqBatch
 
 struct CpuRows {
     std::vector<kernels::cpu::ExpertJobMulti> jobs;
@@ -275,8 +276,8 @@ private:
     bool has_stq_ = false, all_stq_ = false;
     cublasHandle_t blas_ = nullptr;
     cudaStream_t dq_st_ = nullptr;
-    uint16_t *dq_gu_[2] = {nullptr, nullptr}, *dq_dn_[2] = {nullptr, nullptr};
-    cudaEvent_t dq_done_[2] = {nullptr, nullptr}, dq_free_[2] = {nullptr, nullptr};
+    uint16_t *dq_gu_[kStqDqSlots] = {}, *dq_dn_[kStqDqSlots] = {};
+    cudaEvent_t dq_done_[kStqDqSlots] = {}, dq_free_[kStqDqSlots] = {};
     void* stq_fused_scr_ = nullptr;
     StqFusedPlan *stq_fused_plan_ = nullptr, *h_fused_plan_ = nullptr;
     uint32_t *stq_v8_plan_ = nullptr, *h_v8_plan_ = nullptr;

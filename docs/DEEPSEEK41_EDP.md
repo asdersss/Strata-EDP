@@ -445,9 +445,20 @@ Same-day unique 1024 in / 256 out, 1 warmup + 3 measured waves, 0 failures:
 | 32 | 373.67 | 7400.6 | 13447.9 |
 
 An 8191-token cold PP was 1723 ms (attention 341, ffn 814, engram 126). FFN is
-still the largest prefill slice. Keep `--edp-prefix-cache` off by default. A
-later FFN or multi-prefill change needs its own measurement. After these runs
-all 8 GPUs were idle at 2 MiB and 0% util.
+still the largest prefill slice. Keep `--edp-prefix-cache` off by default.
+After these runs all 8 GPUs were idle at 2 MiB and 0% util.
+
+### Prefill FFN multi-dequant (throughput pass)
+
+Yang Liu asked to raise prefill throughput (input tokens/s) before decode.
+The largest measured prefill cost is FFN. The STQ large-expert path used to
+dequantize one expert at a time; one expert's gate/up tiles leave SMs idle.
+The tree now batches up to four VRAM-resident large experts into
+`exl3_dequant_*_f16_multi` (same kernel Qwen4 uses), then runs the same FP16
+GEMMs. Peer-resident large experts on `--gpu-mode peer` do the same.
+`--edp-prefix-cache` stays off by default. Packed prefill stays off unless a
+later measure beats serial. Prefill tok/s before/after on pro6000 is recorded
+when that A/B lands; greedy first tokens must stay `19000, 19697, 20394, 271`.
 
 ## Validation (pro6000)
 

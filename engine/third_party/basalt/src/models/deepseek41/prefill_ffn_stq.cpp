@@ -40,8 +40,8 @@ bool PrefillFfnImpl::prime_files(int il, int rows, std::string& err) {
     return true;
 }
 
-// STQ / EXL3 routed experts over a prompt chunk: each active expert is dequantized to FP16 in a double-buffered
-// ring on `dq_st_` (overlapping H2D copy on `copy_` and cuBLAS FP16 GEMMs + clamped SwiGLU on `st`).
+// STQ / EXL3 routed experts over a prompt chunk: large experts are dequantized to FP16 in a kStqDqSlots ring on
+// `dq_st_` (VRAM-resident peers share one multi-dequant launch), then cuBLAS FP16 GEMMs + clamped SwiGLU on `st`.
 bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged, const float* w, float* out,
                                cudaStream_t st, std::string& err) {
     const int K = g_.n_used, NE = g_.n_expert, n = g_.n_embd, ff = g_.n_ff_exp;
@@ -438,9 +438,68 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         }
     }
 
-    // Phase 2: non-resident small experts (staged fused) and all large experts (double-buffered FP16 dequant + GEMM).
-    for (size_t i = 0; i < other.size(); ++i) {
+    // Phase 2: non-resident small experts (staged fused) and all large experts (FP16 dequant + GEMM).
+    // VRAM-resident large experts that share a layout are dequantized up to kStqDqSlots at a time so one launch
+    // fills the SMs (same idea as Qwen4's DQB path). GEMM math is unchanged.
+    auto gemm_dq_slot = [&](int d, int64_t pos, int64_t ne) -> bool {
+        cudaStreamWaitEvent(st, dq_done_[d], 0);
+        const int64_t chunk_rows = std::min<int64_t>(kStqChunkRows, max_rows_);
+        for (int64_t r0 = 0; r0 < ne; r0 += chunk_rows) {
+            const int nc = (int) std::min<int64_t>(chunk_rows, ne - r0);
+            if (x_f16_)
+                gather_f16(x_f16_, tok_all_ + pos + r0, x_f16, nc, n, st);
+            else
+                gather_f32_to_f16(x, tok_all_ + pos + r0, x_f16, nc, n, st);
+            if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, 2 * ff, nc, n, &one, dq_gu_[d], CUDA_R_16F, n, x_f16,
+                             CUDA_R_16F, n, &zero, gu_, CUDA_R_32F, 2 * ff, CUBLAS_COMPUTE_32F,
+                             CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                err = "deepseek41: STQ prefill gate/up GEMM failed";
+                return false;
+            }
+            swiglu_interleaved_clamped_f16(gu_, h_f16, nc, ff, limit, st);
+            if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, n, nc, ff, &one, dq_dn_[d], CUDA_R_16F, ff, h_f16,
+                             CUDA_R_16F, ff, &zero, rows_ + (size_t) (pos + r0) * (size_t) n, CUDA_R_32F, n,
+                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                err = "deepseek41: STQ prefill down GEMM failed";
+                return false;
+            }
+        }
+        cudaEventRecord(dq_free_[d], st);
+        return true;
+    };
+    for (size_t i = 0; i < other.size();) {
         const ActiveExp& ae = other[i];
+        // Consecutive VRAM-resident large experts: one multi-dequant, then one GEMM per slot.
+        if (ae.src.dev && ae.ne > kStqFusedRows) {
+            const kernels::NativeExpertLayout& L0 = ae.L;
+            const void* blobs[kStqDqSlots];
+            uint16_t* gus[kStqDqSlots];
+            uint16_t* dns[kStqDqSlots];
+            int slots[kStqDqSlots];
+            int64_t poss[kStqDqSlots], nes[kStqDqSlots];
+            int n_batch = 0;
+            while (n_batch < kStqDqSlots && i + (size_t) n_batch < other.size()) {
+                const ActiveExp& a2 = other[i + (size_t) n_batch];
+                if (!a2.src.dev || a2.ne <= kStqFusedRows) break;
+                if (a2.L.gu_type != L0.gu_type || a2.L.d_type != L0.d_type) break;
+                const int d = (int) (stq_dq_seq_++ % (uint64_t) kStqDqSlots);
+                slots[n_batch] = d;
+                blobs[n_batch] = a2.src.dev;
+                gus[n_batch] = dq_gu_[d];
+                dns[n_batch] = dq_dn_[d];
+                poss[n_batch] = a2.pos;
+                nes[n_batch] = a2.ne;
+                cudaStreamWaitEvent(dq_st_, dq_free_[d], 0);
+                ++n_batch;
+            }
+            kernels::exl3_dequant_gu_f16_multi(L0, blobs, gus, n_batch, dq_st_);
+            kernels::exl3_dequant_down_f16_multi(L0, blobs, dns, n_batch, dq_st_);
+            for (int b = 0; b < n_batch; ++b) cudaEventRecord(dq_done_[slots[b]], dq_st_);
+            for (int b = 0; b < n_batch; ++b)
+                if (!gemm_dq_slot(slots[b], poss[b], nes[b])) return false;
+            i += (size_t) n_batch;
+            continue;
+        }
         const int e = ae.e;
         const int64_t pos = ae.pos;
         const int64_t ne = ae.ne;
@@ -510,39 +569,18 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             kernels::exl3_expert_grouped(L, &dp->ptr, dp->start, &dp->ng, ident_ + pos, tok_all_ + pos, 1, ne, x,
                                          stq_fused_scr_, rows_, st, 1, limit);
             if (staged) cudaEventRecord(staged->done, st);
+            ++i;
             continue;
         }
-        const int d = (int) (stq_dq_seq_++ & 1);
+        const int d = (int) (stq_dq_seq_++ % (uint64_t) kStqDqSlots);
         if (staged) cudaStreamWaitEvent(dq_st_, staged->copied, 0);
         cudaStreamWaitEvent(dq_st_, dq_free_[d], 0);
         kernels::exl3_dequant_gu_f16(L, blob_dev, dq_gu_[d], dq_st_);
         kernels::exl3_dequant_down_f16(L, blob_dev, dq_dn_[d], dq_st_);
         cudaEventRecord(dq_done_[d], dq_st_);
         if (staged) cudaEventRecord(staged->done, dq_st_);
-
-        cudaStreamWaitEvent(st, dq_done_[d], 0);
-        const int64_t chunk_rows = std::min<int64_t>(kStqChunkRows, max_rows_);
-        for (int64_t r0 = 0; r0 < ne; r0 += chunk_rows) {
-            const int nc = (int) std::min<int64_t>(chunk_rows, ne - r0);
-            if (x_f16_)
-                gather_f16(x_f16_, tok_all_ + pos + r0, x_f16, nc, n, st);
-            else
-                gather_f32_to_f16(x, tok_all_ + pos + r0, x_f16, nc, n, st);
-            if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, 2 * ff, nc, n, &one, dq_gu_[d], CUDA_R_16F, n,
-                             x_f16, CUDA_R_16F, n, &zero, gu_, CUDA_R_32F, 2 * ff, CUBLAS_COMPUTE_32F,
-                             CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
-                err = "deepseek41: STQ prefill gate/up GEMM failed";
-                return false;
-            }
-            swiglu_interleaved_clamped_f16(gu_, h_f16, nc, ff, limit, st);
-            if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, n, nc, ff, &one, dq_dn_[d], CUDA_R_16F, ff,
-                             h_f16, CUDA_R_16F, ff, &zero, rows_ + (size_t) (pos + r0) * (size_t) n, CUDA_R_32F, n,
-                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
-                err = "deepseek41: STQ prefill down GEMM failed";
-                return false;
-            }
-        }
-        cudaEventRecord(dq_free_[d], st);
+        if (!gemm_dq_slot(d, pos, ne)) return false;
+        ++i;
     }
     if (pj.armed) {
         // the peer's rows must land before the weighted sum reads them

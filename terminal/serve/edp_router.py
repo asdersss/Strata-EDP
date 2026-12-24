@@ -1171,11 +1171,6 @@ def check_drafter(prefills: list[list[str]], decodes: list[list[str]]) -> str:
     specs = [_flag(item, "--spec") for item in argv]
     if any(spec != specs[0] for spec in specs):
         raise RouterError("every prefill and decode worker must use the same --spec")
-    spec_n = _spec_n(argv[0]) if argv else 0
-    if spec_n >= 2 and deepseek:
-        for item in decodes:
-            if decode_batch_n(item) > 8:
-                raise RouterError("--edp-decode-batch above 8 needs --spec 0 (DSpark drafts at most 8 slots)")
     return kinds[0][0]
 
 

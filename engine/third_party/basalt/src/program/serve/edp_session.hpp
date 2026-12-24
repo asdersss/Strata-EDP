@@ -2,8 +2,8 @@
 // Prefill may set --edp-prefill-batch N (2..16) for EBATCH of several prompts.
 // Decode may set --edp-decode-batch N (2..64) for several imported snapshots. N>1 is a continuous
 // decode pump: EDP_PULL / EDP_ARM / BGEN / BSTOP between decode_batch windows, BT / BDONE per slot.
-// --spec defaults to 0. The same --spec N (>=2) on both roles ships DSpark rings; decode batch then
-// must be at most 8.
+// --spec defaults to 0. The same --spec N (>=2) on both roles ships DSpark rings. Decode batch may
+// be up to 64; DSpark drafts in groups of kDsparkMaxBatchSlots (8).
 #pragma once
 
 #include "basalt/model/adapter.hpp"

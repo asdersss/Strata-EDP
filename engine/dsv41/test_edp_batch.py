@@ -57,12 +57,13 @@ class Ds41BatchPlanTest(unittest.TestCase):
         self.assertEqual(plan["spec"], 3)
         self.assertIn("DSpark", plan["wired"])
 
-    def test_plan_refuses_decode_batch_above_8_with_spec(self):
+    def test_plan_allows_decode_batch_above_8_with_spec(self):
         pre = "basalt --serve --edp-role prefill --model a.basalt --gpu 0 --spec 3"
-        dec = "basalt --serve --edp-role decode --edp-decode-batch 9 --model a.basalt --gpu 1 --spec 3"
-        with self.assertRaises(edp_router.RouterError) as ctx:
-            edp_router.plan(pre, dec, "127.0.0.1", 8090)
-        self.assertIn("8", str(ctx.exception))
+        dec = "basalt --serve --edp-role decode --edp-decode-batch 32 --model a.basalt --gpu 1 --spec 3"
+        plan = edp_router.plan(pre, dec, "127.0.0.1", 8090)
+        self.assertEqual(plan["decode_batch"], 32)
+        self.assertEqual(plan["drafter"], "dspark")
+        self.assertEqual(plan["spec"], 3)
 
     def test_prefill_group_take_respects_tokens_and_off(self):
         short = [[1] * 8, [2] * 8, [3] * 8]

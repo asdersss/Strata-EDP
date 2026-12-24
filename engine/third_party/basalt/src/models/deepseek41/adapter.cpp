@@ -164,10 +164,11 @@ public:
             }
             if (o.spec == 1) o.spec = 0;
             if (o.spec >= 2 && o.edp_decode_batch > kDsparkMaxBatchSlots) {
-                basalt::log::error("basalt deepseek41",
-                                   "--edp-decode-batch %d with --spec %d: drafting takes at most %d slots",
-                                   o.edp_decode_batch, o.spec, kDsparkMaxBatchSlots);
-                return 2;
+                // draft_batch already chunks past kDsparkMaxBatchSlots; allow the same decode
+                // batch width as --spec 0 so concurrent drafting is not capped at 8 slots.
+                basalt::log::info("basalt deepseek41",
+                                  "--edp-decode-batch %d with --spec %d: DSpark drafts in groups of %d",
+                                  o.edp_decode_batch, o.spec, kDsparkMaxBatchSlots);
             }
             o.prompt_cache = 0;
         }

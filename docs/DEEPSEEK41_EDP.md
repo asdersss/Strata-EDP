@@ -34,9 +34,9 @@ sections and still loads. The pack must contain `dspark/gguf`; if it does not, t
 worker refuses `--spec >= 2`. Native 1214 conversion is specified to include that
 section; whether a given file on disk has it is not assumed here.
 
-DSpark drafts at most 8 slots in one pass (`kDsparkMaxBatchSlots`). Continuous
-decode can hold 64 snapshots. This cut refuses `--edp-decode-batch` above 8 when
-`--spec >= 2`.
+DSpark drafts at most 8 slots in one GPU pass (`kDsparkMaxBatchSlots`). Continuous
+decode can hold 64 snapshots with or without `--spec`. When `--edp-decode-batch`
+is above 8 and `--spec >= 2`, each draft step runs in groups of 8.
 
 Transport and control lines match Qwen4 EDP (`edp_push=`, `EDP_PULL`, `EDP_ARM`,
 `EDP_KV`, `EBATCH`, `EITEM`, `T`, `DONE`, `READY`), so `terminal/serve/edp_router.py` can own the workers.
@@ -184,7 +184,7 @@ one engine; that match has not been run on a GPU for this change.
 ## Limits in this step
 
 - `--spec` defaults to 0 under `--edp-role`. `--spec >= 2` is opt-in and must match on every prefill and decode command. `--gpu-mode split` is refused under `--edp-role`
-- With `--spec >= 2`, `--edp-decode-batch` must be at most 8
+- With `--spec >= 2`, `--edp-decode-batch` may be up to 64; DSpark drafts in groups of 8
 - DSpark GPU validation of this hand-off is not in this document yet
 - `--edp-prefill-batch` is refused on the decode role; `--edp-decode-batch` is refused on the prefill role
 - Without `--edp-decode-batch`, decode stays one sequence (same as Qwen4 EDP)

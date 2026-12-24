@@ -69,10 +69,14 @@ indexer is a two-level top-512 sparse selector over compressed rows, not Qwen4
 QSA. On pro6000 the whole attention bucket, indexer included, was 12% of a
 1024-token prefill and 20% of an 8192-token prefill; no indexer change is kept.
 See the step 6 section in [DEEPSEEK41_EDP.md](DEEPSEEK41_EDP.md).
-`--edp-prefix-cache` can reuse an exact token prefix on one DeepSeek EDP prefill
-worker. It stays off by default. On pro6000 a repeated long prefix was faster,
-and a unique prompt stayed about as fast. Packed prefill refuses the flag. See
-the step 7 section on that page.
+`--edp-prefix-cache` can reuse an exact end-of-body token prefix on one DeepSeek
+EDP prefill worker. It stays off by default. A miss fills with prompt skip on.
+On pro6000 that fill of an 8192-token prompt was 1956.80 ms against a cold
+1886.18 ms; exact repeats hit near 191 ms. A shorter shared prefix than the
+previous prompt misses. Packed prefill refuses the flag. Unique-prompt
+high-concurrency TTFT is still one prefill worker queueing: export hold is only
+tens of milliseconds. See the step 7 section in
+[DEEPSEEK41_EDP.md](DEEPSEEK41_EDP.md).
 Multi-P multi-D uses the same router pool as Qwen4 EDP: repeat `--prefill-cmd`
 and `--decode-cmd`. On eight 96 GiB cards a 2-card or 3-card peer leaves experts
 on file, so the measured layout that keeps experts in VRAM is still one 4-card

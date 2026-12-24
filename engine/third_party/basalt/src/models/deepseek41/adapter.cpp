@@ -182,11 +182,11 @@ public:
                                    "--edp-prefix-cache is refused with --edp-prefill-batch above 1");
                 return 2;
             }
-            // A shared prefix shorter than the previous prompt is a legal resume only when every row ran
-            // through the last layers. Prompt skip leaves rows further back short of that.
-            o.no_prompt_skip = true;
+            // One body read with prompt skip on, then one checkpoint at the body end. Mid-prompt
+            // checkpoints need skip off and are not taken: a shorter shared prefix than the previous
+            // prompt misses and fills from token 0.
             basalt::log::info("basalt deepseek41",
-                              "--edp-prefix-cache: prompt skip off, checkpoints every 2048 body tokens");
+                              "--edp-prefix-cache: prompt skip on, checkpoint at the body end only");
         }
         if (o.ple_io != "direct" && o.ple_io != "ram") {
             basalt::log::error("basalt deepseek41", "--ple-io %s: direct (the default) or ram", o.ple_io.c_str());

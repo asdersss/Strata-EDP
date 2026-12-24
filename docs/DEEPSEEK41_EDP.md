@@ -352,72 +352,102 @@ whose last prompt shares a token prefix, but that worker had already dropped
 its KV.
 
 `--edp-prefix-cache` is off by default. It needs `--serve --edp-role prefill`.
-The decode role refuses it, and so does `--edp-prefill-batch` above 1. While it
-is on, the worker turns prompt skip off, because a shared prefix shorter than
-the previous prompt is otherwise outside the legal resume window. After a
-successful hand-off it keeps that worker's KV. It saves a checkpoint every 2048
-body tokens: window rings, the compressor, and DSpark rings when `--spec >= 2`.
-At most 32 checkpoints are kept. The next prompt resumes the longest saved
-position whose token ids match exactly, then reads only the tail.
-`GEN ... resume=0` forces a cold read. A miss, or a restore that fails, clears
-the held checkpoints and reads from token 0. With the flag off, the prefill
-worker still trims KV and reads each prompt from token 0.
+The decode role refuses it, and so does `--edp-prefill-batch` above 1. After a
+successful hand-off the worker keeps its KV. A miss (or `GEN ... resume=0`)
+reads the body once with prompt skip on, then saves one checkpoint at the body
+end: window rings, the compressor, and DSpark rings when `--spec >= 2`. At most
+32 end checkpoints are kept. The next prompt resumes only when its token ids
+match a saved end checkpoint exactly, then reads only a longer tail. A shorter
+shared prefix than the previous prompt misses and fills from token 0. With the
+flag off, the prefill worker still trims KV and reads each prompt from token 0.
 
-Measured on pro6000, commit `cebb4d399241599e8e77781f853dfc859e2c9ee0`, binary
-`v0.11.0 (cebb4d3992)`. 1P1D, prefill cards 0–3, decode cards 4–7, `--kv fp8`,
-`--spec 3`, `--edp-decode-batch 32`, packed prefill off, `--diag-tier-ram 0`,
-`--max-context 16384`, greedy. Cache off and cache on were separate serves.
-Artifacts: `/tmp/dsv41-bench/pr26-prefix/` on pro6000. The numbers below were
-copied from those files.
+#### First measurement (mid-grid checkpoints, skip off)
 
-Greedy 4 prompts × 256 in / 8 out, first tokens `19000, 19697, 20394, 271`.
-Cache on matched cache off for all 8 tokens of each prompt. A shared 8192-token
-prompt B, after a prompt that shares its first 6144 tokens, hit at 6144 and
-returned `45394, 1423, 1234, 28, 4961, 270, 16115, 32825`, the same as a cold
-read of B. Sending B again hit at 8191 and matched B. The unique 2048-token
-prompts shared no prefix. The shared prompts shared 6146 tokens.
+The first build (`cebb4d399241599e8e77781f853dfc859e2c9ee0`, binary
+`v0.11.0 (cebb4d3992)`) turned prompt skip off and saved every 2048 body tokens
+so a 6144-of-8192 hit was legal. 1P1D, `--kv fp8`, `--spec 3`, decode batch 32,
+packed prefill off, `--diag-tier-ram 0`, `--max-context 16384`, greedy.
+Artifacts: `/tmp/dsv41-bench/pr26-prefix/` on pro6000.
 
-Each concurrency-1 cell is 1 warmup and 4 measured requests, 64 output tokens.
-Decode tok/s is the median of `(n-1)/(e2e-ttft)`. Wall tok/s is completion
-tokens divided by the wall time of the 4 measured requests. Failures 0.
+Greedy 4×256 first tokens `19000, 19697, 20394, 271`; cache on matched cache
+off. Shared B after a 6144-token shared prefix hit at 6144 and matched a cold
+read of B (`45394, 1423, 1234, 28, 4961, 270, 16115, 32825`). B again hit at
+8191. Concurrency-1, 64 out, 4 measured:
 
-| cell | TTFT median ms | TTFT p95 ms | decode tok/s | wall tok/s |
-| --- | --- | --- | --- | --- |
-| unique 2048, cache off | 895.81 | 900.84 | 181.85 | 51.46 |
-| unique 2048, cache on | 892.76 | 937.02 | 175.85 | 50.52 |
-| shared 8192, cache off | 1853.79 | 1884.23 | 166.51 | 28.51 |
-| shared 8192, cache on, 4 requests | 1004.34 | 2587.42 | 167.86 | 34.89 |
+| cell | TTFT median ms | wall tok/s |
+| --- | --- | --- |
+| unique 2048, cache off | 895.81 | 51.46 |
+| unique 2048, cache on | 892.76 | 50.52 |
+| shared 8192, cache off | 1853.79 | 28.51 |
+| shared 8192, cache on (fill + hits) | 1004.34 | 34.89 |
 
-The cache-on shared cell includes the fill. That first request took 2863.62 ms.
-The next three hit, at 942.21, 1022.25 and 986.43 ms (hit median 986.43 ms).
-Unique prompts missed. Cache-on wall tok/s was 50.52, cache-off 51.46; p95 was
-937 ms and 901 ms. The fill took 2863.62 ms, and the cold read took 1853.79 ms.
-The body is checkpointed every 2048 tokens and prompt skip is off.
+The fill of that shared cell took 2863.62 ms; the three hits had median
+986.43 ms. Concurrency 8, shared 8192 in / 64 out: cache off TTFT median
+7637.12 ms, 37.46 tok/s, wall 13.67 s; cache on 5660.58 ms, 57.45 tok/s, wall
+8.91 s. After the fill: 13,361,484 checkpoint bytes in 4 snapshots; prefill
+GPU0 18626 → 18656 MiB.
 
-Concurrency 8, shared 8192 in / 64 out, one wave of 8. Failures 0. `n` is
-`n_ok + failed` from the cell files.
+That fill was slower than the cold 1853.79 ms read because skip was off and
+the body was split every 2048 tokens. Mid-grid checkpoints need skip off:
+`may_save` refuses a position left short by skip. Stopping the fill at each
+checkpoint with skip on still runs early short stops through every layer, so
+fill stays near the slow path. The tree now keeps skip on and saves only the
+body end so a miss matches a cold read. Exact repeats still hit. A 6144-of-8192
+cross-suffix hit misses and refills.
 
-| cell | TTFT median ms | TTFT p95 ms | output tok/s | wall s |
-| --- | --- | --- | --- | --- |
-| cache off | 7637.12 | 12717.09 | 37.46 | 13.67 |
-| cache on | 5660.58 | 8237.71 | 57.45 | 8.91 |
+#### End-only fill remeasure
 
-Cache-off TTFT rose with the queue: 1798.47, 3474.91, 5205.35, 6805.33,
-8468.91, 10043.32, 11672.29, 13279.68 ms. Cache on: fill 2756.27 ms, then
-3628.25, 4456.15, 5264.78, 6056.39, 6877.47, 7714.71, 8519.33 ms. The cell
-recorded 7 hits and 2 misses. One prefill worker still serves the wave in
-line, so a hit still waits. The hit shortens each wait, which is why c8
-median TTFT and wall time fell.
+On pro6000, commit `ed2f4ea3f185638b2b62277e5aebd45e04418bdb`, binary
+`v0.11.0 (ed2f4ea3f1)`. Same 1P1D layout, `--kv fp8`, `--spec 3`, decode batch
+32, packed prefill off, `--max-context 16384`, greedy. Artifacts:
+`/tmp/dsv41-bench/pr27-fill-fixix/` on pro6000. GPUs were idle before the
+rebuild and after cleanup. The pack was not changed.
 
-After an 8192-token fill the worker held 13,361,484 checkpoint bytes in 4
-snapshots. Prefill GPU memory, MiB, cache off then on: 18626 / 18656, 81864 /
-81864, 95226 / 95226, 95228 / 95228. GPU0 rose by 30 MiB. A 2048-token miss
-kept 3,328,080 checkpoint bytes in 1 snapshot.
+Greedy 4×256 first tokens `19000, 19697, 20394, 271`. Cache on matched cache
+off for all 8 tokens of each prompt. Failures 0.
 
-Keep `--edp-prefix-cache` off by default. Turn it on when requests share a long
-prefix and packed prefill is off. Unique prompts stayed about as fast with the
-flag on. The first fill of a long prompt cost more than a cold read. After the
-measurement all 8 GPUs were idle at 2 MiB and 0% util, with no compute process.
+| cell | TTFT ms |
+| --- | --- |
+| shared 8192, cache off, 4 measured median | 1886.18 |
+| shared 8192, cache on, first fill | 1956.80 |
+| shared 8192, cache on, exact-repeat hit median | 190.79 |
+| 6144-of-8192 cross-suffix, cache on | miss, refill 1812.64 |
+| unique 2048, cache off / on, c1 median | 903.74 / 894.50 |
+
+The fill (1956.80 ms) is near the same-day cold median (1886.18 ms), not the
+old 2863.62 ms. Hits landed at 205.01, 188.83 and 190.79 ms. After the fill
+the worker held one snapshot of 3,352,656 checkpoint bytes. The 6144
+cross-suffix missed (no resume at 6144); sending that prompt again hit.
+Unique 2048 was not slowed. Unique 1024 in / 256 out at concurrency 8, cache
+off: 273.88 tok/s, TTFT median 2104.16 ms.
+
+Keep `--edp-prefix-cache` off by default.
+
+#### Unique-prompt queue (no cheap win on this host)
+
+Unique-prompt high-concurrency TTFT is still one 4-card prefill worker in line.
+Packed prefill was slower than serial. Multi-P does not keep experts in VRAM on
+eight cards. Export hold after the first token is small: on pro6000, binary
+`v0.11.0 (cebb4d3992)`, cache off, ~1024-token prompts, median export 19.4 ms,
+crc 6.0 ms, transfer 1.9 ms (sum 27.3 ms) against median PP 386 ms. Overlapping
+CRC/TCP with the next prefill would cut only about 5–6% of c8–c32 queue TTFT
+and needs a pipelined `DONE` protocol. Artifacts:
+`/tmp/dsv41-bench/pr27-prefill-ttft/`.
+
+Same-day unique 1024 in / 256 out, 1 warmup + 3 measured waves, 0 failures:
+
+| conc | output tok/s | TTFT med ms | TTFT p95 ms |
+| --- | --- | --- | --- |
+| 1 | 132.89 | 544.8 | 544.8 |
+| 4 | 216.70 | 1227.7 | 1815.0 |
+| 8 | 266.23 | 2091.6 | 3479.1 |
+| 16 | 331.94 | 3897.6 | 6830.3 |
+| 32 | 373.67 | 7400.6 | 13447.9 |
+
+An 8191-token cold PP was 1723 ms (attention 341, ffn 814, engram 126). FFN is
+still the largest prefill slice. Keep `--edp-prefix-cache` off by default. A
+later FFN or multi-prefill change needs its own measurement. After these runs
+all 8 GPUs were idle at 2 MiB and 0% util.
 
 ## Validation (pro6000)
 
@@ -474,7 +504,7 @@ one engine; that match has not been run on a GPU for this change.
 - A packed pass that does not fit falls back to one prompt at a time
 - First token before the hand-off is the single-prompt path only; prefill batch prints after that prompt’s push
 - Loopback TCP only; no RDMA
-- `--edp-prefix-cache` is off unless the prefill command sets it. It is refused on decode and with `--edp-prefill-batch` above 1
+- `--edp-prefix-cache` is off unless the prefill command sets it. It is refused on decode and with `--edp-prefill-batch` above 1. A miss saves only the body end; a shorter shared prefix than the previous prompt misses
 - Decode-batch GPU validation on pro6000 is not in this document yet
 
 ## Benchmarks (pro6000, v2)

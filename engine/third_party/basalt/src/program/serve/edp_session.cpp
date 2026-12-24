@@ -418,7 +418,6 @@ bool parse_bgen(const std::string& line, int& slot, GenReq& r, std::string& err)
     return parse_gen(gen, r, err);
 }
 
-constexpr int64_t kPrefixEvery = 2048;
 constexpr int kPrefixKeep = 32;
 
 struct PrefixSnap {
@@ -570,43 +569,33 @@ bool prefill_body(basalt::model::ModelSession& sess, const std::vector<int32_t>&
         return false;
     }
     pos = start;
-    if (n_pre == 0 || start == static_cast<int64_t>(n_pre)) return true;
-    // Flag off: one body read from 0, same request shape as before this cache.
-    if (cache == nullptr) {
-        if (start != 0) {
-            err = "edp prefix: a cold read starts at token 0";
-            return false;
+    if (n_pre == 0 || start == static_cast<int64_t>(n_pre)) {
+        if (cache != nullptr && n_pre > 0 && start == static_cast<int64_t>(n_pre)) {
+            std::string save_err;
+            if (!save_prefix(sess, *cache, ids, pos, save_err))
+                basalt::log::info("basalt", "EDP prefix checkpoint at %lld skipped: %s", (long long) pos,
+                                  save_err.c_str());
         }
-        basalt::model::PrefillRequest pr;
-        pr.tokens = ids.data();
-        pr.n_tokens = static_cast<int>(n_pre);
-        pr.pos = 0;
-        pr.rows_after = 0;
-        pr.total_tokens = static_cast<int>(ids.size());
-        const auto r = sess.prefill_chunk(pr);
-        if (!r.ok()) {
-            err = r.message;
-            return false;
-        }
-        pos = static_cast<int64_t>(n_pre);
         return true;
     }
-    while (pos < static_cast<int64_t>(n_pre)) {
-        int64_t next = ((pos / kPrefixEvery) + 1) * kPrefixEvery;
-        if (next > static_cast<int64_t>(n_pre)) next = static_cast<int64_t>(n_pre);
-        basalt::model::PrefillRequest pr;
-        pr.tokens = ids.data() + pos;
-        pr.n_tokens = static_cast<int>(next - pos);
-        pr.pos = pos;
-        pr.more = next < static_cast<int64_t>(n_pre);
-        pr.rows_after = pr.more ? static_cast<int64_t>(n_pre) - next : 0;
-        pr.total_tokens = static_cast<int>(ids.size());
-        const auto r = sess.prefill_chunk(pr);
-        if (!r.ok()) {
-            err = r.message;
-            return false;
-        }
-        pos = next;
+    // One body (or tail) read with rows_after=0 so prompt skip stays legal. Flag off still starts at 0.
+    if (cache == nullptr && start != 0) {
+        err = "edp prefix: a cold read starts at token 0";
+        return false;
+    }
+    basalt::model::PrefillRequest pr;
+    pr.tokens = ids.data() + start;
+    pr.n_tokens = static_cast<int>(static_cast<int64_t>(n_pre) - start);
+    pr.pos = start;
+    pr.rows_after = 0;
+    pr.total_tokens = static_cast<int>(ids.size());
+    const auto r = sess.prefill_chunk(pr);
+    if (!r.ok()) {
+        err = r.message;
+        return false;
+    }
+    pos = static_cast<int64_t>(n_pre);
+    if (cache != nullptr) {
         std::string save_err;
         if (!save_prefix(sess, *cache, ids, pos, save_err))
             basalt::log::info("basalt", "EDP prefix checkpoint at %lld skipped: %s", (long long) pos,

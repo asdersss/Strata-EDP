@@ -11,6 +11,7 @@
 #include "basalt/protocol.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -310,6 +311,7 @@ struct GenReq {
     int top_k = 0;
     float top_p = 1.0f;
     uint64_t seed = 0;
+    bool force_cold = false;  // resume=0: read this prompt from token 0 even when a prefix is held
 };
 
 bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
@@ -361,6 +363,8 @@ bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
             r.top_p = static_cast<float>(std::strtod(val.c_str(), nullptr));
         } else if (key == "seed") {
             r.seed = static_cast<uint64_t>(std::strtoull(val.c_str(), nullptr, 10));
+        } else if (key == "resume") {
+            r.force_cold = val == "0";
         }
         // ignore other sampling keys the Qwen router may send
     }
@@ -414,27 +418,200 @@ bool parse_bgen(const std::string& line, int& slot, GenReq& r, std::string& err)
     return parse_gen(gen, r, err);
 }
 
+constexpr int64_t kPrefixEvery = 2048;
+constexpr int kPrefixKeep = 32;
+
+struct PrefixSnap {
+    int64_t pos = 0;
+    std::vector<int32_t> ids;
+    std::vector<uint8_t> running;
+    std::vector<uint8_t> drafter_meta;
+    std::vector<std::vector<uint8_t>> drafter_rings;
+};
+
+struct PrefixCache {
+    std::vector<PrefixSnap> snaps;
+
+    void clear() { snaps.clear(); }
+
+    size_t bytes() const {
+        size_t n = 0;
+        for (const PrefixSnap& s : snaps) {
+            n += s.running.size() + s.drafter_meta.size() + s.ids.size() * sizeof(int32_t);
+            for (const auto& ring : s.drafter_rings) n += ring.size();
+        }
+        return n;
+    }
+
+    void drop_after(int64_t pos) {
+        snaps.erase(std::remove_if(snaps.begin(), snaps.end(),
+                                   [pos](const PrefixSnap& s) { return s.pos > pos; }),
+                    snaps.end());
+    }
+
+    const PrefixSnap* find(int64_t pos) const {
+        for (const PrefixSnap& s : snaps)
+            if (s.pos == pos) return &s;
+        return nullptr;
+    }
+
+    // Longest saved body position that is an exact prefix of `ids` and still inside this prompt's body.
+    int64_t best(const std::vector<int32_t>& ids) const {
+        if (ids.size() < 2) return 0;
+        const int64_t body = static_cast<int64_t>(ids.size() - 1);
+        int64_t hit = 0;
+        for (const PrefixSnap& s : snaps) {
+            if (s.pos <= hit || s.pos > body || static_cast<int64_t>(s.ids.size()) != s.pos) continue;
+            bool same = true;
+            for (int64_t i = 0; i < s.pos; ++i) {
+                if (s.ids[static_cast<size_t>(i)] != ids[static_cast<size_t>(i)]) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) hit = s.pos;
+        }
+        return hit;
+    }
+};
+
+bool save_prefix(basalt::model::ModelSession& sess, PrefixCache& cache, const std::vector<int32_t>& ids,
+                 int64_t pos, std::string& err) {
+    if (pos <= 0 || pos > static_cast<int64_t>(ids.size())) {
+        err = "edp prefix: checkpoint position is outside the prompt";
+        return false;
+    }
+    basalt::core::RunningState rs;
+    if (const auto r = sess.running_state(pos, true, rs); !r.ok()) {
+        err = r.message;
+        return false;
+    }
+    PrefixSnap snap;
+    snap.pos = pos;
+    snap.ids.assign(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(pos));
+    snap.running.resize(rs.bytes());
+    if (!rs.head.empty()) std::memcpy(snap.running.data(), rs.head.data(), rs.head.size());
+    if (!basalt::core::running_copy_out(rs, snap.running.data(), err)) return false;
+    if (sess.edp_has_drafter()) {
+        if (const auto r = sess.edp_export_drafter(pos, snap.drafter_meta, snap.drafter_rings); !r.ok()) {
+            err = r.message;
+            return false;
+        }
+        if (snap.drafter_meta.empty() || snap.drafter_rings.empty()) {
+            err = "edp prefix: DSpark rings were empty at the checkpoint";
+            return false;
+        }
+    }
+    cache.snaps.erase(std::remove_if(cache.snaps.begin(), cache.snaps.end(),
+                                     [pos](const PrefixSnap& s) { return s.pos == pos; }),
+                      cache.snaps.end());
+    cache.snaps.push_back(std::move(snap));
+    if (static_cast<int>(cache.snaps.size()) > kPrefixKeep) {
+        auto oldest = cache.snaps.begin();
+        for (auto it = cache.snaps.begin(); it != cache.snaps.end(); ++it)
+            if (it->pos < oldest->pos) oldest = it;
+        cache.snaps.erase(oldest);
+    }
+    return true;
+}
+
+bool restore_prefix(basalt::model::ModelSession& sess, const PrefixSnap& snap, std::string& err) {
+    sess.kv_trim(snap.pos);
+    basalt::core::RunningState rs;
+    if (const auto r = sess.running_state(snap.pos, false, rs); !r.ok()) {
+        err = r.message;
+        return false;
+    }
+    if (rs.bytes() != snap.running.size()) {
+        err = "edp prefix: checkpoint running state has the wrong size";
+        return false;
+    }
+    if (!rs.head.empty()) std::memcpy(rs.head.data(), snap.running.data(), rs.head.size());
+    if (!basalt::core::running_copy_in(rs, snap.running.data(), err)) return false;
+    if (const auto r = sess.running_restored(snap.pos, snap.running.data()); !r.ok()) {
+        err = r.message;
+        return false;
+    }
+    if (sess.edp_has_drafter()) {
+        if (snap.drafter_rings.empty()) {
+            err = "edp prefix: checkpoint has no DSpark rings";
+            return false;
+        }
+        std::vector<const uint8_t*> ptrs(snap.drafter_rings.size());
+        std::vector<uint32_t> nbytes(snap.drafter_rings.size());
+        for (size_t i = 0; i < snap.drafter_rings.size(); ++i) {
+            ptrs[i] = snap.drafter_rings[i].data();
+            nbytes[i] = static_cast<uint32_t>(snap.drafter_rings[i].size());
+        }
+        if (const auto r = sess.edp_import_drafter(snap.pos, snap.drafter_meta.data(),
+                                                   static_cast<uint32_t>(snap.drafter_meta.size()), ptrs.data(),
+                                                   nbytes.data(), static_cast<int>(ptrs.size()));
+            !r.ok()) {
+            err = r.message;
+            return false;
+        }
+    }
+    if (const auto r = sess.set_history(snap.ids.data(), snap.pos); !r.ok()) {
+        err = r.message;
+        return false;
+    }
+    return true;
+}
+
 bool prefill_body(basalt::model::ModelSession& sess, const std::vector<int32_t>& ids, int64_t& pos,
-                  std::string& err) {
+                  std::string& err, int64_t start = 0, PrefixCache* cache = nullptr) {
     if (ids.empty()) {
         err = "empty prompt";
         return false;
     }
-    pos = 0;
     const size_t n_pre = ids.size() - 1;
-    if (n_pre == 0) return true;
-    basalt::model::PrefillRequest pr;
-    pr.tokens = ids.data();
-    pr.n_tokens = static_cast<int>(n_pre);
-    pr.pos = 0;
-    pr.rows_after = 0;
-    pr.total_tokens = static_cast<int>(ids.size());
-    const auto r = sess.prefill_chunk(pr);
-    if (!r.ok()) {
-        err = r.message;
+    if (start < 0 || start > static_cast<int64_t>(n_pre)) {
+        err = "edp prefix: resume position is outside the prompt body";
         return false;
     }
-    pos = static_cast<int64_t>(n_pre);
+    pos = start;
+    if (n_pre == 0 || start == static_cast<int64_t>(n_pre)) return true;
+    // Flag off: one body read from 0, same request shape as before this cache.
+    if (cache == nullptr) {
+        if (start != 0) {
+            err = "edp prefix: a cold read starts at token 0";
+            return false;
+        }
+        basalt::model::PrefillRequest pr;
+        pr.tokens = ids.data();
+        pr.n_tokens = static_cast<int>(n_pre);
+        pr.pos = 0;
+        pr.rows_after = 0;
+        pr.total_tokens = static_cast<int>(ids.size());
+        const auto r = sess.prefill_chunk(pr);
+        if (!r.ok()) {
+            err = r.message;
+            return false;
+        }
+        pos = static_cast<int64_t>(n_pre);
+        return true;
+    }
+    while (pos < static_cast<int64_t>(n_pre)) {
+        int64_t next = ((pos / kPrefixEvery) + 1) * kPrefixEvery;
+        if (next > static_cast<int64_t>(n_pre)) next = static_cast<int64_t>(n_pre);
+        basalt::model::PrefillRequest pr;
+        pr.tokens = ids.data() + pos;
+        pr.n_tokens = static_cast<int>(next - pos);
+        pr.pos = pos;
+        pr.more = next < static_cast<int64_t>(n_pre);
+        pr.rows_after = pr.more ? static_cast<int64_t>(n_pre) - next : 0;
+        pr.total_tokens = static_cast<int>(ids.size());
+        const auto r = sess.prefill_chunk(pr);
+        if (!r.ok()) {
+            err = r.message;
+            return false;
+        }
+        pos = next;
+        std::string save_err;
+        if (!save_prefix(sess, *cache, ids, pos, save_err))
+            basalt::log::info("basalt", "EDP prefix checkpoint at %lld skipped: %s", (long long) pos,
+                              save_err.c_str());
+    }
     return true;
 }
 
@@ -457,13 +634,13 @@ bool sample_last(basalt::model::ModelSession& sess, const std::vector<int32_t>& 
 
 bool prefill_prompt(basalt::model::ModelSession& sess, const std::vector<int32_t>& ids,
                     const basalt::kernels::SamplerParams* sampling, int32_t& first_token, int64_t& pos,
-                    double& prompt_ms, std::string& err) {
+                    double& prompt_ms, std::string& err, int64_t start = 0, PrefixCache* cache = nullptr) {
     if (ids.empty()) {
         err = "empty prompt";
         return false;
     }
     const auto t0 = Clock::now();
-    if (!prefill_body(sess, ids, pos, err)) return false;
+    if (!prefill_body(sess, ids, pos, err, start, cache)) return false;
     if (pos > 0) {
         basalt::protocol::emit("PP %lld %lld %.0f %.1f\n", (long long) pos, (long long) ids.size(),
                                std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), 0.0);
@@ -1428,12 +1605,14 @@ int run_edp_session(CommonOptions& o, basalt::model::Started& started) {
     else if (o.edp_role == 2 && decode_slots > 1)
         basalt::protocol::emit("INFO edp=decode engine=basalt-ds41 edp_decode_batch=%d\n", decode_slots);
     else
-        basalt::protocol::emit("INFO edp=%s engine=basalt-ds41\n", o.edp_role == 1 ? "prefill" : "decode");
+        basalt::protocol::emit("INFO edp=%s engine=basalt-ds41%s\n", o.edp_role == 1 ? "prefill" : "decode",
+                               o.edp_prefix_cache ? " edp_prefix_cache=1" : "");
     basalt::protocol::emit("READY %lld stop\n", (long long) max_ctx);
 
     if (o.edp_role == 2 && decode_slots > 1)
         return run_decode_pump(o, dec_slots, decode_slots, kv_fmt, n_layers, max_ctx, V, stop);
 
+    PrefixCache prefix;
     std::string line;
     while (read_line(line)) {
         if (line == "QUIT") break;
@@ -1572,6 +1751,31 @@ int run_edp_session(CommonOptions& o, basalt::model::Started& started) {
             }
             return true;
         };
+        auto begin_prompt = [&](basalt::model::ModelSession& s, const GenReq& q, int64_t& resume) {
+            resume = 0;
+            if (!o.edp_prefix_cache || q.force_cold) {
+                s.kv_trim(0);
+                prefix.clear();
+                return;
+            }
+            const int64_t hit = prefix.best(q.ids);
+            std::string why;
+            const PrefixSnap* snap = hit > 0 ? prefix.find(hit) : nullptr;
+            if (snap && restore_prefix(s, *snap, why)) {
+                prefix.drop_after(hit);
+                resume = hit;
+                basalt::log::info("basalt", "EDP prefix hit at %lld of %zu tokens (%zu checkpoint bytes)",
+                                  (long long) hit, q.ids.size(), prefix.bytes());
+                return;
+            }
+            if (hit > 0)
+                basalt::log::info("basalt", "EDP prefix restore at %lld failed: %s; reading from 0",
+                                  (long long) hit, why.c_str());
+            else
+                basalt::log::info("basalt", "EDP prefix miss, reading %zu tokens from 0", q.ids.size());
+            s.kv_trim(0);
+            prefix.clear();
+        };
         // Solo GEN: print T before export/push so `"stream": true` can leave the first token before the hand-off.
         // Batched EBATCH: print T after that prompt's push, matching Qwen4 `--edp-prefill-batch`.
         auto push_one = [&](basalt::model::ModelSession& s, const GenReq& q, int32_t first, double prompt_ms,
@@ -1592,6 +1796,7 @@ int run_edp_session(CommonOptions& o, basalt::model::Started& started) {
                              &crc_ms)) {
                 basalt::protocol::emit("ERR EDP push: %s\n", err.c_str());
                 s.kv_trim(0);
+                prefix.clear();
                 return false;
             }
             const double export_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_export0).count();
@@ -1599,6 +1804,7 @@ int run_edp_session(CommonOptions& o, basalt::model::Started& started) {
             if (!edp::tcp_send(q.edp_host, q.edp_port, blob, err)) {
                 basalt::protocol::emit("ERR EDP push: %s\n", err.c_str());
                 s.kv_trim(0);
+                prefix.clear();
                 return false;
             }
             const double xfer_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_xfer0).count();
@@ -1615,7 +1821,10 @@ int run_edp_session(CommonOptions& o, basalt::model::Started& started) {
             if (framed && made) basalt::protocol::emit("T %d\n", first);
             basalt::protocol::emit("EDP_KV %zu %zu %d\n", blob.size(), q.ids.size(), first);
             basalt::protocol::emit("DONE %d %zu %.1f 0.0 %s 0 0 0 0 0\n", made, q.ids.size(), prompt_ms, finish);
-            s.kv_trim(0);
+            if (!o.edp_prefix_cache) s.kv_trim(0);
+            else
+                basalt::log::info("basalt", "EDP prefix kept KV at position %zu, %zu checkpoint bytes in %zu snaps",
+                                  q.ids.size(), prefix.bytes(), prefix.snaps.size());
             return true;
         };
 
@@ -1662,14 +1871,17 @@ int run_edp_session(CommonOptions& o, basalt::model::Started& started) {
             if (n == 1) {
                 const GenReq& q = qs[0];
                 auto sampling = make_sampling(q);
-                sess.kv_trim(0);
+                int64_t resume = 0;
+                begin_prompt(sess, q, resume);
                 int32_t first = -1;
                 int64_t pos = 0;
                 double prompt_ms = 0;
                 std::string err;
-                if (!prefill_prompt(sess, q.ids, &sampling, first, pos, prompt_ms, err)) {
+                PrefixCache* cache = o.edp_prefix_cache ? &prefix : nullptr;
+                if (!prefill_prompt(sess, q.ids, &sampling, first, pos, prompt_ms, err, resume, cache)) {
                     basalt::protocol::emit("ERR forward: %s\n", err.c_str());
                     sess.kv_trim(0);
+                    prefix.clear();
                     continue;
                 }
                 if (push_one(sess, q, first, prompt_ms, false, 0))
@@ -1831,14 +2043,17 @@ int run_edp_session(CommonOptions& o, basalt::model::Started& started) {
             auto sampling = make_sampling(q);
 
             if (o.edp_role == 1) {
-                sess.kv_trim(0);
+                int64_t resume = 0;
+                begin_prompt(sess, q, resume);
                 int32_t first = -1;
                 int64_t pos = 0;
                 double prompt_ms = 0;
                 std::string err;
-                if (!prefill_prompt(sess, q.ids, &sampling, first, pos, prompt_ms, err)) {
+                PrefixCache* cache = o.edp_prefix_cache ? &prefix : nullptr;
+                if (!prefill_prompt(sess, q.ids, &sampling, first, pos, prompt_ms, err, resume, cache)) {
                     basalt::protocol::emit("ERR forward: %s\n", err.c_str());
                     sess.kv_trim(0);
+                    prefix.clear();
                     continue;
                 }
                 push_one(sess, q, first, prompt_ms, false, 0);

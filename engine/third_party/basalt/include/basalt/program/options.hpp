@@ -177,6 +177,9 @@ struct CommonOptions {
     /// 1 (default) is one sequence. N>1 sets --max-running to N so the start makes N sessions and runs a continuous
     /// decode pump (BGEN / BSTOP / BT / BDONE).
     int edp_decode_batch = 1;
+    /// --edp-prefix-cache (DeepSeek-V4.1 prefill role only): keep KV after a hand-off and resume an exact token prefix.
+    /// Off by default. The flag-off path still trims KV after every push and reads each prompt from token 0.
+    bool edp_prefix_cache = false;
     bool generates = true;             ///< false: this run produces no tokens (a model flag says so)
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests (--vision and
     /// --vision-external).

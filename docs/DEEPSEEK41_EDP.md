@@ -3,11 +3,12 @@
 Opt-in. A normal `basalt --serve` (or `strata_dsv41.py` without EDP) is unchanged.
 Qwen4 EDP and `strata launch` are unchanged.
 
-This page covers steps 1–6 of the DeepSeek feature list: hand KV/running state from a
+This page covers steps 1–7 of the DeepSeek feature list: hand KV/running state from a
 prefill worker to a decode worker, optional batch prefill on the prefill role, streaming
 output plus CRC timing on the hand-off, optional concurrent decode on the decode role,
 multi-P multi-D through the same router pool as Qwen4 EDP, the KV / long-context
-investigation, and the attention indexer investigation. Prefix cache is a later step.
+investigation, the attention indexer investigation, and an opt-in prefix cache on the
+prefill worker.
 
 ## KV formats
 
@@ -338,7 +339,85 @@ The high-concurrency TTFT is queueing on one prefill worker: c1 TTFT is about
 517 ms, c32 median 7.4 s and p95 13.4 s. Speeding the indexer would not remove
 that wait. An 8192-in / 256-out throughput sweep was not run: attention was
 already a minority of the 8192-token prefill. After the run all 8 GPUs were
-idle at 2 MiB and 0% util. Prefix cache stays out of scope.
+idle at 2 MiB and 0% util. The prefix cache is the next section.
+
+### Prefix cache (step 7)
+
+Before this flag, DeepSeek EDP did not reuse a prompt. Single-engine
+`basalt --serve` can keep a conversation with `--prompt-cache` (default 6).
+`--edp-role` forces `--prompt-cache 0`. Each prefill called `kv_trim(0)` and
+read the prompt from token 0, so compressed rows, indexer keys, Engram history
+and DSpark rings were rebuilt every request. The router can prefer a worker
+whose last prompt shares a token prefix, but that worker had already dropped
+its KV.
+
+`--edp-prefix-cache` is off by default. It needs `--serve --edp-role prefill`.
+The decode role refuses it, and so does `--edp-prefill-batch` above 1. While it
+is on, the worker turns prompt skip off, because a shared prefix shorter than
+the previous prompt is otherwise outside the legal resume window. After a
+successful hand-off it keeps that worker's KV. It saves a checkpoint every 2048
+body tokens: window rings, the compressor, and DSpark rings when `--spec >= 2`.
+At most 32 checkpoints are kept. The next prompt resumes the longest saved
+position whose token ids match exactly, then reads only the tail.
+`GEN ... resume=0` forces a cold read. A miss, or a restore that fails, clears
+the held checkpoints and reads from token 0. With the flag off, the prefill
+worker still trims KV and reads each prompt from token 0.
+
+Measured on pro6000, commit `cebb4d399241599e8e77781f853dfc859e2c9ee0`, binary
+`v0.11.0 (cebb4d3992)`. 1P1D, prefill cards 0–3, decode cards 4–7, `--kv fp8`,
+`--spec 3`, `--edp-decode-batch 32`, packed prefill off, `--diag-tier-ram 0`,
+`--max-context 16384`, greedy. Cache off and cache on were separate serves.
+Artifacts: `/tmp/dsv41-bench/pr26-prefix/` on pro6000. The numbers below were
+copied from those files.
+
+Greedy 4 prompts × 256 in / 8 out, first tokens `19000, 19697, 20394, 271`.
+Cache on matched cache off for all 8 tokens of each prompt. A shared 8192-token
+prompt B, after a prompt that shares its first 6144 tokens, hit at 6144 and
+returned `45394, 1423, 1234, 28, 4961, 270, 16115, 32825`, the same as a cold
+read of B. Sending B again hit at 8191 and matched B. The unique 2048-token
+prompts shared no prefix. The shared prompts shared 6146 tokens.
+
+Each concurrency-1 cell is 1 warmup and 4 measured requests, 64 output tokens.
+Decode tok/s is the median of `(n-1)/(e2e-ttft)`. Wall tok/s is completion
+tokens divided by the wall time of the 4 measured requests. Failures 0.
+
+| cell | TTFT median ms | TTFT p95 ms | decode tok/s | wall tok/s |
+| --- | --- | --- | --- | --- |
+| unique 2048, cache off | 895.81 | 900.84 | 181.85 | 51.46 |
+| unique 2048, cache on | 892.76 | 937.02 | 175.85 | 50.52 |
+| shared 8192, cache off | 1853.79 | 1884.23 | 166.51 | 28.51 |
+| shared 8192, cache on, 4 requests | 1004.34 | 2587.42 | 167.86 | 34.89 |
+
+The cache-on shared cell includes the fill. That first request took 2863.62 ms.
+The next three hit, at 942.21, 1022.25 and 986.43 ms (hit median 986.43 ms).
+Unique prompts missed. Cache-on wall tok/s was 50.52, cache-off 51.46; p95 was
+937 ms and 901 ms. The fill took 2863.62 ms, and the cold read took 1853.79 ms.
+The body is checkpointed every 2048 tokens and prompt skip is off.
+
+Concurrency 8, shared 8192 in / 64 out, one wave of 8. Failures 0. `n` is
+`n_ok + failed` from the cell files.
+
+| cell | TTFT median ms | TTFT p95 ms | output tok/s | wall s |
+| --- | --- | --- | --- | --- |
+| cache off | 7637.12 | 12717.09 | 37.46 | 13.67 |
+| cache on | 5660.58 | 8237.71 | 57.45 | 8.91 |
+
+Cache-off TTFT rose with the queue: 1798.47, 3474.91, 5205.35, 6805.33,
+8468.91, 10043.32, 11672.29, 13279.68 ms. Cache on: fill 2756.27 ms, then
+3628.25, 4456.15, 5264.78, 6056.39, 6877.47, 7714.71, 8519.33 ms. The cell
+recorded 7 hits and 2 misses. One prefill worker still serves the wave in
+line, so a hit still waits. The hit shortens each wait, which is why c8
+median TTFT and wall time fell.
+
+After an 8192-token fill the worker held 13,361,484 checkpoint bytes in 4
+snapshots. Prefill GPU memory, MiB, cache off then on: 18626 / 18656, 81864 /
+81864, 95226 / 95226, 95228 / 95228. GPU0 rose by 30 MiB. A 2048-token miss
+kept 3,328,080 checkpoint bytes in 1 snapshot.
+
+Keep `--edp-prefix-cache` off by default. Turn it on when requests share a long
+prefix and packed prefill is off. Unique prompts stayed about as fast with the
+flag on. The first fill of a long prompt cost more than a cold read. After the
+measurement all 8 GPUs were idle at 2 MiB and 0% util, with no compute process.
 
 ## Validation (pro6000)
 
@@ -395,7 +474,7 @@ one engine; that match has not been run on a GPU for this change.
 - A packed pass that does not fit falls back to one prompt at a time
 - First token before the hand-off is the single-prompt path only; prefill batch prints after that prompt’s push
 - Loopback TCP only; no RDMA
-- No prefix cache on the prefill worker in this version
+- `--edp-prefix-cache` is off unless the prefill command sets it. It is refused on decode and with `--edp-prefill-batch` above 1
 - Decode-batch GPU validation on pro6000 is not in this document yet
 
 ## Benchmarks (pro6000, v2)

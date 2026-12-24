@@ -77,6 +77,10 @@ previous prompt misses. Packed prefill refuses the flag. Unique-prompt
 high-concurrency TTFT is still one prefill worker queueing: export hold is only
 tens of milliseconds. See the step 7 section in
 [DEEPSEEK41_EDP.md](DEEPSEEK41_EDP.md).
+The STQ large-expert prefill path now dequantizes up to four VRAM-resident
+experts in one launch. On pro6000 that raised 1024-token c1 input tok/s from
+2447.4 to 2525.6 and 8192-token c1 from 5450.2 to 5490.8. Greedy first tokens
+stayed `19000, 19697, 20394, 271`. The before/after table is on the EDP page.
 Multi-P multi-D uses the same router pool as Qwen4 EDP: repeat `--prefill-cmd`
 and `--decode-cmd`. On eight 96 GiB cards a 2-card or 3-card peer leaves experts
 on file, so the measured layout that keeps experts in VRAM is still one 4-card

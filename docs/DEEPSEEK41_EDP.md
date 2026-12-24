@@ -457,8 +457,59 @@ The tree now batches up to four VRAM-resident large experts into
 `exl3_dequant_*_f16_multi` (same kernel Qwen4 uses), then runs the same FP16
 GEMMs. Peer-resident large experts on `--gpu-mode peer` do the same.
 `--edp-prefix-cache` stays off by default. Packed prefill stays off unless a
-later measure beats serial. Prefill tok/s before/after on pro6000 is recorded
-when that A/B lands; greedy first tokens must stay `19000, 19697, 20394, 271`.
+later measure beats serial.
+
+Same-day A/B on pro6000 (8× RTX PRO 6000), 1P1D 4+4, `--kv fp8`, `--spec 3`,
+decode batch 32, packed prefill off, prefix cache off, `--diag-tier-ram 0`,
+`--peer-reserve-mib 2048,2048,2048`, `--ple-io direct`, `--greedy --stop-eos
+--eos-ids 129279`, `--max-context 16384`. Before: engine
+`ed2f4ea3f185638b2b62277e5aebd45e04418bdb`, binary `v0.11.0 (ed2f4ea3f1)`.
+After: engine `198144b1a95e913810f730cbab596240fe3dd984`, binary
+`v0.11.0 (198144b1a9)`. Artifacts: `/tmp/dsv41-bench/pr28-prefill-ffn/` on
+pro6000. GPUs were idle before each serve and after cleanup. The pack was not
+changed.
+
+Greedy 4×256, 8 tokens out: both binaries first tokens `19000, 19697, 20394,
+271`. Failures 0. Full 8-token sequences matched.
+
+c1 input tok/s is the median of `1000 * prompt_tokens / prompt_ms`. Under
+concurrency it is the median wave of prompt tokens divided by wall seconds;
+the per-request PP tok/s median is in parentheses. 1024-token c1 used 6
+measured requests. 1024 concurrency used 2 measured waves. 8192 c1 used 4
+measured requests. 8192 c8 used 1 measured wave. 8192 c16 and c32 used 2
+measured waves. Chunk logs report 8191 tokens for the 8192 prompts.
+
+| binary | len | conc | input tok/s | PP ms | attn | ffn | engram | other | hold ms | TTFT ms | fail |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| before | 1024 | 1 | 2447.4 | 418.5 | 57.5 | 287.5 | 21.0 | 20.5 | 28.05 | 496.9 | 0 |
+| after | 1024 | 1 | 2525.6 | 405.5 | 57.0 | 273.5 | 29.0 | 28.5 | 27.15 | 483.1 | 0 |
+| before | 1024 | 8 | 2428.6 (2634.2) | 388.75 | 57.0 | 267.25 | 21.5 | 22.25 | 19.55 | 1890.9 | 0 |
+| after | 1024 | 8 | 2552.1 (2749.0) | 372.5 | 57.0 | 261.25 | 17.25 | 18.5 | 19.48 | 1811.4 | 0 |
+| before | 1024 | 16 | 2400.3 (2572.9) | 398.0 | 57.5 | 270.0 | 24.75 | 24.0 | 20.2 | 3668.2 | 0 |
+| after | 1024 | 16 | 2509.9 (2672.0) | 383.25 | 57.0 | 263.25 | 19.75 | 21.0 | 19.7 | 3465.6 | 0 |
+| before | 1024 | 32 | 2437.7 (2600.6) | 393.75 | 57.0 | 269.25 | 24.5 | 25.0 | 19.75 | 6930.5 | 0 |
+| after | 1024 | 32 | 2487.9 (2646.1) | 387.0 | 57.0 | 264.0 | 23.25 | 24.25 | 19.65 | 6759.9 | 0 |
+| before | 8192 | 1 | 5450.2 | 1503.5 | 341.0 | 824.5 | 114.5 | 133.0 | 63.7 | 1668.9 | 0 |
+| after | 8192 | 1 | 5490.8 | 1492.0 | 341.0 | 806.5 | 111.5 | 121.5 | 61.5 | 1664.1 | 0 |
+| before | 8192 | 8 | 5059.0 (5410.9) | 1514.0 | 342.0 | 814.5 | 124.0 | 138.0 | 62.8 | 7208.3 | 0 |
+| after | 8192 | 8 | 5058.1 (5412.6) | 1513.5 | 342.0 | 804.0 | 121.5 | 140.5 | 62.35 | 7350.7 | 0 |
+| before | 8192 | 16 | 5212.4 (5463.2) | 1499.5 | 342.0 | 815.0 | 115.5 | 126.5 | 53.4 | 13463.5 | 0 |
+| after | 8192 | 16 | 5272.8 (5527.8) | 1482.0 | 342.0 | 814.0 | 119.0 | 133.0 | 61.75 | 13281.9 | 0 |
+| before | 8192 | 32 | 5241.4 (5446.9) | 1504.0 | 342.0 | 818.0 | 117.0 | 129.0 | 52.7 | 25752.3 | 0 |
+| after | 8192 | 32 | 5269.8 (5525.2) | 1482.75 | 342.0 | 812.0 | 115.5 | 129.5 | 61.85 | 25654.3 | 0 |
+
+Hold is export + crc + transfer. At 1024 c1 that was 19.85 + 5.85 + 2.0 ms
+before and 19.0 + 6.0 + 1.9 ms after. At 8192 c1 it was 48.2 + 9.85 + 6.05 ms
+before and 46.25 + 9.95 + 6.25 ms after. Dequant inside FFN was 17.0 ms before
+and 18.5 ms after at 1024 c1, and 106.5 ms before and 93.0 ms after at 8192 c1.
+
+After is faster on 1024 input tok/s at c1 (+3.2%) and at c8/c16/c32. 8192 c1
+rose 0.7%. 8192 c8 wave input tok/s was a tie. 8192 c16 and c32 rose 1.2% and
+0.5%. At 1024 c1 the after run also spent more time in engram and other
+(21.0 to 29.0 ms, 20.5 to 28.5 ms); FFN still fell 14 ms and PP fell 13 ms. At
+8192 c16 and c32 the after hold was higher (53.4 to 61.75 ms, 52.7 to 61.85 ms)
+while PP still fell. Keep the FFN change. FFN remains the largest prefill
+slice. Decode throughput is the next pass.
 
 ## Validation (pro6000)
 

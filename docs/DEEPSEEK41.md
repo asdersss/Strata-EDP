@@ -55,7 +55,8 @@ as they are.
 
 nvfp4 KV, indexer changes and prefix cache are later work. Multi-P multi-D uses the same
 router pool as Qwen4 EDP: repeat `--prefill-cmd` and `--decode-cmd`. On eight 96 GiB cards
-the measured layout that keeps experts in VRAM is still one 4-card prefill and one 4-card
-decode; see [DEEPSEEK41_EDP.md](DEEPSEEK41_EDP.md). Streaming, CRC timing, batch prefill,
-concurrent decode and the pro6000 numbers are on that page. The old GGUF engine from Strata
-0.2.13 is not restored.
+a 2-card or 3-card peer leaves experts on file, so the measured layout that keeps experts
+in VRAM is still one 4-card prefill and one 4-card decode; see
+[DEEPSEEK41_EDP.md](DEEPSEEK41_EDP.md). Streaming, CRC timing, batch prefill, concurrent
+decode and the pro6000 numbers are on that page. The old GGUF engine from Strata 0.2.13
+is not restored.

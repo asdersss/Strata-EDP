@@ -1,5 +1,6 @@
 // src/program/serve/edp_session.cpp - DeepSeek-V4.1 prefill/decode disaggregation serve loop.
 #include "edp_session.hpp"
+#include "batch_plan.hpp"
 
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
@@ -894,10 +895,40 @@ bool spec_advance_slots(std::vector<DecodeSlot>& slots, const std::vector<int>& 
             reqs[static_cast<size_t>(j)].next_token = rows[static_cast<size_t>(j)].data();
         }
     }
-    const auto r = peers[0]->decode_batch(peers.data(), reqs.data(), n);
-    if (!r.ok()) {
-        err = r.message;
-        return false;
+    // One decode_batch accepts at most batch_rows() rows. A --spec 6 window is up to 6 rows, so 11 live
+    // slots are already 66 rows and the model refuses the call. Pack the windows the same way a normal
+    // batch round does: each group stays within that row cap. A lone window still runs as decode_window.
+    const int row_cap = peers[0]->batch_capacity();
+    std::vector<int> window_rows(static_cast<size_t>(n), 1);
+    for (int j = 0; j < n; ++j) window_rows[static_cast<size_t>(j)] = reqs[static_cast<size_t>(j)].n_tokens;
+    std::vector<std::vector<size_t>> groups;
+    if (row_cap <= 0) {
+        for (int j = 0; j < n; ++j) groups.push_back({static_cast<size_t>(j)});
+    } else {
+        groups = batch_groups(window_rows, row_cap);
+    }
+    for (const std::vector<size_t>& group : groups) {
+        if (group.size() == 1) {
+            const size_t j = group[0];
+            const auto r = peers[j]->decode_window(reqs[j]);
+            if (!r.ok()) {
+                err = r.message;
+                return false;
+            }
+            continue;
+        }
+        std::vector<basalt::model::ModelSession*> group_peers(group.size());
+        std::vector<basalt::model::DecodeRequest> group_reqs(group.size());
+        for (size_t k = 0; k < group.size(); ++k) {
+            group_peers[k] = peers[group[k]];
+            group_reqs[k] = reqs[group[k]];
+        }
+        const auto r = group_peers[0]->decode_batch(group_peers.data(), group_reqs.data(),
+                                                    static_cast<int>(group.size()));
+        if (!r.ok()) {
+            err = r.message;
+            return false;
+        }
     }
     for (int j = 0; j < n; ++j) {
         DecodeSlot& sl = slots[static_cast<size_t>(which[static_cast<size_t>(j)])];

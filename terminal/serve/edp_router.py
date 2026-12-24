@@ -1838,7 +1838,9 @@ class Router:
                     waiting = [job.ids for job in self._batch_q]
                     take = prefill_group_take(waiting, cap)
                     # A full request count, or a token budget that already left someone waiting, starts now.
-                    if take < len(waiting) or len(self._batch_q) >= cap:
+                    # Two or more waiting prompts also start now: packing them does not need another
+                    # arrival, and waiting only delays every TTFT in that group.
+                    if take < len(waiting) or len(self._batch_q) >= cap or take >= 2:
                         break
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -2415,7 +2417,8 @@ def _add_edp_arguments(item) -> None:
     item.add_argument("--queue-timeout", type=float, default=600,
                       help="seconds to wait for a free worker (0 fails at once when all of that role are busy)")
     item.add_argument("--prefill-batch-wait", type=float, default=0.02,
-                      help="seconds to wait for more prompts before a prefill worker with --edp-prefill-batch starts (0 starts with whatever is already queued)")
+                      help="seconds to wait for a second prompt when only one is queued with --edp-prefill-batch "
+                           "(0 starts at once; two or more already waiting start without this wait)")
     item.add_argument("--decode-batch-wait", type=float, default=0.02,
                       help="kept for compatibility; continuous decode admission does not wait to form a closed batch")
     item.add_argument("--kv", default="")

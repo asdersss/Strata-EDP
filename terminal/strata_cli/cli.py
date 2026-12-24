@@ -103,7 +103,8 @@ def parser() -> argparse.ArgumentParser:
         edp_item.add_argument("--queue-timeout", type=float, default=600,
                               help="seconds to wait for a free worker of the role a request needs (0 fails at once when all are busy)")
         edp_item.add_argument("--prefill-batch-wait", type=float, default=0.02,
-                              help="seconds to wait for more prompts before a prefill worker with --edp-prefill-batch starts (0 starts with whatever is already queued)")
+                              help="seconds to wait for a second prompt when only one is queued with --edp-prefill-batch "
+                                   "(0 starts at once; two or more already waiting start without this wait)")
         edp_item.add_argument("--decode-batch-wait", type=float, default=0.02,
                               help="seconds to wait for more answers before a decode worker with --edp-decode-batch starts (0 starts with whatever is already queued)")
         edp_item.add_argument("--kv", default="", help="optional check: Qwen4 formats, or with --family deepseek41: fp8|fp16")

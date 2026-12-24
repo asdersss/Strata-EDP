@@ -73,7 +73,7 @@ python3 engine/dsv41/edp_cli.py serve \
 ```
 
 For batch prefill, add `--edp-prefill-batch 2` (or up to 16) on the **prefill** command only.
-`strata edp plan` / `edp_cli.py plan` then prints `prefill_batch`. A lone waiting request still uses the single-prompt path after `--prefill-batch-wait` (0.02 s unless you set it).
+`strata edp plan` / `edp_cli.py plan` then prints `prefill_batch`. A lone waiting request still uses the single-prompt path after `--prefill-batch-wait` (0.02 s unless you set it). Two or more waiting prompts start as soon as they are queued; the wait is only to catch a second arrival when one prompt is alone. Leave the flag off when first-token latency for a small concurrent wave matters more than packing: each packed prompt waits for the whole group, and attention still runs per prompt.
 A request that arrives while a packed prefill is running joins the next batch. The same flag on a single-engine `basalt --serve` (no `--edp-role`) packs waiting `BGEN` prompts the same way. `--spec` 2 or higher on that single engine keeps the ordinary one-prompt admission.
 
 For concurrent decode, add `--edp-decode-batch 2` (or up to 64) on the **decode** command only.

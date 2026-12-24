@@ -302,6 +302,81 @@ class DecodeBatchFramingTest(unittest.TestCase):
         self.assertFalse(any(line.startswith("EBATCH_DECODE ") for line in seen))
         self.assertTrue(any(line.startswith("GEN ") for line in seen))
 
+    def test_err_decode_fails_the_round_and_the_pump_stays_up(self):
+        inbound: queue.Queue = queue.Queue()
+        outbound: queue.Queue = queue.Queue()
+        seen: list[str] = []
+        fail_once = {"left": 1}
+        slots: list = []
+        pending = {"i": -1}
+
+        def write(line: str) -> None:
+            inbound.put(line)
+
+        def readline(timeout: float):
+            try:
+                return outbound.get(timeout=timeout)
+            except queue.Empty as exc:
+                raise edp_router.RouterError("the worker did not answer in time") from exc
+
+        def lowest_free() -> int:
+            for index, slot in enumerate(slots):
+                if slot is None:
+                    return index
+            slots.append(None)
+            return len(slots) - 1
+
+        def worker() -> None:
+            outbound.put("INFO engine=edp-fake edp=decode")
+            outbound.put("READY 8192 stop")
+            while True:
+                line = inbound.get()
+                seen.append(line)
+                if line == "QUIT" or line is None:
+                    return
+                if line.startswith("EDP_PULL "):
+                    _verb, host, port_s = line.split()
+                    blob = wire.pull_blob(host, int(port_s), 5)
+                    info = fmt.snapshot_info(blob)
+                    index = lowest_free()
+                    slots[index] = {"info": info}
+                    pending["i"] = index
+                    outbound.put(f"EDP_NEED_ARM {index} {info['pos']} {info['first_token']}")
+                elif line.startswith("EDP_ARM "):
+                    info = slots[pending["i"]]["info"]
+                    outbound.put(f"EDP_OK {pending['i']} {info['pos']} {info['first_token']}")
+                    pending["i"] = -1
+                elif line.startswith("BGEN "):
+                    slot = int(line.split()[1])
+                    if fail_once["left"]:
+                        fail_once["left"] -= 1
+                        outbound.put("ERR decode: deepseek41: a batch of 66 rows (at most 64)")
+                        for index in range(len(slots)):
+                            slots[index] = None
+                    else:
+                        outbound.put(f"BT {slot} 11")
+                        outbound.put(f"BT {slot} 12")
+                        outbound.put(f"BDONE {slot} 2 length 1.0")
+                        if 0 <= slot < len(slots):
+                            slots[slot] = None
+                else:
+                    outbound.put("ERR unexpected " + line.split()[0])
+
+        threading.Thread(target=worker, daemon=True).start()
+        engine = edp_router.LineEngine(write, readline)
+        edp_router.wait_ready(engine, 5, "decode")
+        pump = edp_router.DecodePump(engine, 2, 5)
+        self.addCleanup(pump.stop)
+        ids = [1, 2, 3]
+        with self.assertRaises(edp_router.RouterError) as ctx:
+            pump.continue_one(ids, 4, {"temperature": 0}, 5, _pre(ids, 7))
+        self.assertIn("66 rows", str(ctx.exception))
+        self.assertIsNone(pump._dead)
+        self.assertEqual(pump.free_slots, 2)
+        result = pump.continue_one(ids, 4, {"temperature": 0}, 5, _pre(ids, 7))
+        self.assertEqual(result["token_ids"], [7, 11, 12])
+        self.assertTrue(any(line.startswith("BGEN ") for line in seen))
+
 
 def _spawn_worker(role: str, log_path: str, extra: list[str] | None = None):
     argv = [sys.executable, "-u", str(ROOT / "terminal" / "serve" / "edp_fake_worker.py"), role, log_path]

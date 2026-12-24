@@ -648,6 +648,19 @@ class DecodePump:
         self._fail_all(RouterError("the worker closed its output"))
         self._thread.join(1.0)
 
+    def _fail_decode_round(self, exc: BaseException) -> None:
+        """Fail the slots of one decode window and keep the pump. The worker is still running."""
+        with self._cv:
+            jobs = list(self._jobs.values())
+            self._jobs.clear()
+            self.free_slots = self.capacity
+            self._cv.notify_all()
+        err = exc if isinstance(exc, BaseException) else RouterError(str(exc))
+        for job in jobs:
+            if job.error is None:
+                job.error = err
+            job.done.set()
+
     def _fail_all(self, exc: BaseException) -> None:
         with self._cv:
             if self._dead is None:
@@ -722,6 +735,10 @@ class DecodePump:
                 if line.startswith("ERR "):
                     if self._admit_waiting:
                         self._admit.put(line)
+                    elif line.startswith("ERR decode:"):
+                        # The decode pump stays up after a window error and clears its own slots.
+                        # Failing the in-flight jobs is enough; restarting the worker reloads the model.
+                        self._fail_decode_round(RouterError(line[4:]))
                     else:
                         self._fail_all(RouterError(line[4:]))
                         return

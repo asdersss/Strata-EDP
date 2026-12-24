@@ -37,6 +37,8 @@ section; whether a given file on disk has it is not assumed here.
 DSpark drafts at most 8 slots in one GPU pass (`kDsparkMaxBatchSlots`). Continuous
 decode can hold 64 snapshots with or without `--spec`. When `--edp-decode-batch`
 is above 8 and `--spec >= 2`, each draft step runs in groups of 8.
+A verify step may hold at most 64 rows. `--spec 6` windows are up to 6 rows, so
+the decode pump splits a wide speculative batch into groups that fit.
 
 Transport and control lines match Qwen4 EDP (`edp_push=`, `EDP_PULL`, `EDP_ARM`,
 `EDP_KV`, `EBATCH`, `EITEM`, `T`, `DONE`, `READY`), so `terminal/serve/edp_router.py` can own the workers.

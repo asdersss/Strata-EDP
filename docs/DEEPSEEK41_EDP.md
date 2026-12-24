@@ -3,11 +3,11 @@
 Opt-in. A normal `basalt --serve` (or `strata_dsv41.py` without EDP) is unchanged.
 Qwen4 EDP and `strata launch` are unchanged.
 
-This page covers steps 1–5 of the DeepSeek feature list: hand KV/running state from a
+This page covers steps 1–6 of the DeepSeek feature list: hand KV/running state from a
 prefill worker to a decode worker, optional batch prefill on the prefill role, streaming
 output plus CRC timing on the hand-off, optional concurrent decode on the decode role,
-multi-P multi-D through the same router pool as Qwen4 EDP, and the KV / long-context
-investigation. Indexer work and prefix cache are later steps.
+multi-P multi-D through the same router pool as Qwen4 EDP, the KV / long-context
+investigation, and the attention indexer investigation. Prefix cache is a later step.
 
 ## KV formats
 
@@ -285,6 +285,24 @@ This step did not change the scheduler.
 Keep `--kv fp8` as the default. `fp16` fitted the same contexts here, reserved
 about 3.30× the KV bytes, and one of four greedy prompts diverged after the
 first tokens. After these runs all 8 GPUs were idle at 2 MiB and 0% util.
+
+### Attention indexer (step 6)
+
+DeepSeek-V4.1-Flash uses a sparse attention indexer. It is not Qwen4 QSA. Layers
+0–1 are window-only. Compressed layers attend a 128-token window plus up to 512
+selected compressed rows. Index-source layers are 2, 8, 14, 20, 24, 28, 32 and
+36. Layer 20 also picks 2048 candidate blocks of 8 rows for later layers
+(Level2). Other compressed layers reuse the latest source’s ids. The engine
+already scores with MXFP4 tensor cores under `--kv fp8`. There is no separate
+`indexer ms` log line: the live split is `prefill chunk of N tokens: attention
+… ms, ffn … ms, engram … ms`. Attention includes projections, compressor,
+indexer and sparse MQA.
+
+The measured TTFT growth at concurrency 32–64 is prefill queueing on one
+prefill worker (one 1024-token prefill about 401 ms; last request about 14 s).
+Whether the indexer itself is a real share of that 401 ms, or of an 8192-token
+prefill, is measured on pro6000 in this step before any code change. Prefix
+cache stays out of scope.
 
 ## Validation (pro6000)
 

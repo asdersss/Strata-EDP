@@ -77,7 +77,8 @@ struct StqPeerPrefill::Impl {
     uint16_t *d_xq1_ = nullptr, *d_xq2_ = nullptr;
     float *d_gu_ = nullptr, *d_out_[2] = {nullptr, nullptr};
     uint8_t* d_blob_[2] = {nullptr, nullptr};
-    uint16_t *dq_gu_[2] = {nullptr, nullptr}, *dq_dn_[2] = {nullptr, nullptr};
+    static constexpr int kDqSlots = prefillp::kStqDqSlots;
+    uint16_t *dq_gu_[kDqSlots] = {}, *dq_dn_[kDqSlots] = {};
     void* d_fused_scr_ = nullptr;
     FusedPlan* d_fused_plan_ = nullptr;
     FusedPlan* h_fused_plan_[2] = {nullptr, nullptr};   // pinned
@@ -89,7 +90,7 @@ struct StqPeerPrefill::Impl {
     cudaEvent_t tok_safe_ev_[2] = {nullptr, nullptr};
     cudaEvent_t plan_safe_ev_[2] = {nullptr, nullptr};
     cudaEvent_t blob_free_ev_[2] = {nullptr, nullptr}, blob_ready_ev_[2] = {nullptr, nullptr};
-    cudaEvent_t dq_free_ev_[2] = {nullptr, nullptr}, dq_ready_ev_[2] = {nullptr, nullptr};
+    cudaEvent_t dq_free_ev_[kDqSlots] = {}, dq_ready_ev_[kDqSlots] = {};
     cudaEvent_t out_free_ev_[2] = {nullptr, nullptr}, out_ready_ev_[2] = {nullptr, nullptr};
 
     // the persistent worker thread and the one layer in flight
@@ -211,8 +212,13 @@ struct StqPeerPrefill::Impl {
                   dv(d_xq1_, (size_t) cr * (size_t) n * 2) && dv(d_xq2_, (size_t) cr * (size_t) ff * 2) &&
                   dv(d_gu_, (size_t) cr * 2 * (size_t) ff * 4) &&
                   (d.max_blob_bytes == 0 || (dv(d_blob_[0], d.max_blob_bytes) && dv(d_blob_[1], d.max_blob_bytes))) &&
-                  dv(dq_gu_[0], 2 * (size_t) ff * (size_t) n * 2) && dv(dq_gu_[1], 2 * (size_t) ff * (size_t) n * 2) &&
-                  dv(dq_dn_[0], (size_t) n * (size_t) ff * 2) && dv(dq_dn_[1], (size_t) n * (size_t) ff * 2) &&
+                  [&] {
+                      bool dq_ok = true;
+                      for (int i = 0; i < kDqSlots && dq_ok; ++i)
+                          dq_ok = dv(dq_gu_[i], 2 * (size_t) ff * (size_t) n * 2) &&
+                                  dv(dq_dn_[i], (size_t) n * (size_t) ff * 2);
+                      return dq_ok;
+                  }() &&
                   dv(d_out_[0], (size_t) cr * (size_t) n * 4) && dv(d_out_[1], (size_t) cr * (size_t) n * 4) &&
                   pv(h_tok_[0], (size_t) d.max_rows * 4) && pv(h_tok_[1], (size_t) d.max_rows * 4);
         if (ok && !fp16_x_only_) {
@@ -243,10 +249,12 @@ struct StqPeerPrefill::Impl {
         if (ok) {
             cudaEvent_t* evs[] = {&x_free_ev_, &x_on_peer_ev_, &layer_done_ev_, &tok_safe_ev_[0], &tok_safe_ev_[1],
                                   &plan_safe_ev_[0], &plan_safe_ev_[1], &blob_free_ev_[0], &blob_free_ev_[1],
-                                  &blob_ready_ev_[0], &blob_ready_ev_[1], &dq_free_ev_[0], &dq_free_ev_[1],
-                                  &dq_ready_ev_[0], &dq_ready_ev_[1], &out_free_ev_[0], &out_free_ev_[1],
+                                  &blob_ready_ev_[0], &blob_ready_ev_[1], &out_free_ev_[0], &out_free_ev_[1],
                                   &out_ready_ev_[0], &out_ready_ev_[1]};
             for (cudaEvent_t* e : evs) ok = ok && cudaEventCreateWithFlags(e, cudaEventDisableTiming) == cudaSuccess;
+            for (int i = 0; i < kDqSlots && ok; ++i)
+                ok = cudaEventCreateWithFlags(&dq_free_ev_[i], cudaEventDisableTiming) == cudaSuccess &&
+                     cudaEventCreateWithFlags(&dq_ready_ev_[i], cudaEventDisableTiming) == cudaSuccess;
         }
         if (ok) {
             OnDevice main_od(main_device);
@@ -299,17 +307,19 @@ struct StqPeerPrefill::Impl {
         }
         cudaEvent_t evs[] = {x_free_ev_, x_on_peer_ev_, layer_done_ev_, acc_free_ev_, tok_safe_ev_[0], tok_safe_ev_[1],
                              plan_safe_ev_[0], plan_safe_ev_[1], blob_free_ev_[0], blob_free_ev_[1], blob_ready_ev_[0],
-                             blob_ready_ev_[1], dq_free_ev_[0], dq_free_ev_[1], dq_ready_ev_[0], dq_ready_ev_[1],
-                             out_free_ev_[0], out_free_ev_[1], out_ready_ev_[0], out_ready_ev_[1]};
+                             blob_ready_ev_[1], out_free_ev_[0], out_free_ev_[1], out_ready_ev_[0], out_ready_ev_[1]};
         for (cudaEvent_t e : evs)
             if (e) cudaEventDestroy(e);
+        for (int i = 0; i < kDqSlots; ++i) {
+            if (dq_free_ev_[i]) cudaEventDestroy(dq_free_ev_[i]);
+            if (dq_ready_ev_[i]) cudaEventDestroy(dq_ready_ev_[i]);
+            dq_free_ev_[i] = dq_ready_ev_[i] = nullptr;
+        }
         x_free_ev_ = x_on_peer_ev_ = layer_done_ev_ = acc_free_ev_ = nullptr;
         for (cudaEvent_t& e : tok_safe_ev_) e = nullptr;
         for (cudaEvent_t& e : plan_safe_ev_) e = nullptr;
         for (cudaEvent_t& e : blob_free_ev_) e = nullptr;
         for (cudaEvent_t& e : blob_ready_ev_) e = nullptr;
-        for (cudaEvent_t& e : dq_free_ev_) e = nullptr;
-        for (cudaEvent_t& e : dq_ready_ev_) e = nullptr;
         for (cudaEvent_t& e : out_free_ev_) e = nullptr;
         for (cudaEvent_t& e : out_ready_ev_) e = nullptr;
         if (copy_st_) cudaStreamDestroy(copy_st_);
@@ -329,8 +339,7 @@ struct StqPeerPrefill::Impl {
         d_gu_ = nullptr;
         d_out_[0] = d_out_[1] = nullptr;
         d_blob_[0] = d_blob_[1] = nullptr;
-        dq_gu_[0] = dq_gu_[1] = nullptr;
-        dq_dn_[0] = dq_dn_[1] = nullptr;
+        for (int i = 0; i < kDqSlots; ++i) dq_gu_[i] = dq_dn_[i] = nullptr;
         d_fused_scr_ = nullptr;
         d_fused_plan_ = nullptr;
         h_fused_plan_[0] = h_fused_plan_[1] = nullptr;
@@ -430,24 +439,10 @@ struct StqPeerPrefill::Impl {
         return true;
     }
 
-    // One expert with more than kFusedRows rows: FP16 dequant on dq_st_, clamped-SwiGLU GEMMs on comp_st_ in row
-    // chunks, each chunk's rows accumulated into d_acc_ (reduced) or copied back on out_st_ right behind its products.
-    bool queue_large(const StqPeerPrefill::Expert& e, const Job& job, int64_t tok_off) {
+    // GEMMs for one dequantized large-expert slot into d_acc_ or back to main.
+    bool gemm_large_slot(int dq, const StqPeerPrefill::Expert& e, const Job& job, int64_t tok_off) {
         const int n = d.n_embd, ff = d.n_ff;
         const float one = 1.0f, zero = 0.0f;
-        const void* blob_dev = nullptr;
-        int blob_slot = -1;
-        if (!stage_blob(e, blob_dev, blob_slot)) return false;
-        const int dq = (int) (dq_seq_++ & 1);
-        if (!ck(cudaStreamWaitEvent(dq_st_, dq_free_ev_[dq], 0), "wait dq_free")) return false;
-        if (blob_slot >= 0 && !ck(cudaStreamWaitEvent(dq_st_, blob_ready_ev_[blob_slot], 0), "dq wait blob"))
-            return false;
-        basalt::kernels::exl3_dequant_gu_f16(e.L, blob_dev, dq_gu_[dq], dq_st_);
-        basalt::kernels::exl3_dequant_down_f16(e.L, blob_dev, dq_dn_[dq], dq_st_);
-        if (!ck(cudaEventRecord(dq_ready_ev_[dq], dq_st_), "record dq_ready")) return false;
-        if (blob_slot >= 0 && !ck(cudaEventRecord(blob_free_ev_[blob_slot], dq_st_), "record blob_free"))
-            return false;
-
         if (!ck(cudaStreamWaitEvent(comp_st_, dq_ready_ev_[dq], 0), "comp wait dq")) return false;
         for (int64_t r0 = 0; r0 < e.n; r0 += chunk_rows_) {
             const int nc = (int) std::min<int64_t>(chunk_rows_, e.n - r0);
@@ -485,6 +480,50 @@ struct StqPeerPrefill::Impl {
             }
         }
         if (!ck(cudaEventRecord(dq_free_ev_[dq], comp_st_), "record dq_free")) return false;
+        return true;
+    }
+
+    // One expert with more than kFusedRows rows: FP16 dequant on dq_st_, then gemm_large_slot.
+    bool queue_large(const StqPeerPrefill::Expert& e, const Job& job, int64_t tok_off) {
+        const void* blob_dev = nullptr;
+        int blob_slot = -1;
+        if (!stage_blob(e, blob_dev, blob_slot)) return false;
+        const int dq = (int) (dq_seq_++ % (uint64_t) kDqSlots);
+        if (!ck(cudaStreamWaitEvent(dq_st_, dq_free_ev_[dq], 0), "wait dq_free")) return false;
+        if (blob_slot >= 0 && !ck(cudaStreamWaitEvent(dq_st_, blob_ready_ev_[blob_slot], 0), "dq wait blob"))
+            return false;
+        basalt::kernels::exl3_dequant_gu_f16(e.L, blob_dev, dq_gu_[dq], dq_st_);
+        basalt::kernels::exl3_dequant_down_f16(e.L, blob_dev, dq_dn_[dq], dq_st_);
+        if (!ck(cudaEventRecord(dq_ready_ev_[dq], dq_st_), "record dq_ready")) return false;
+        if (blob_slot >= 0 && !ck(cudaEventRecord(blob_free_ev_[blob_slot], dq_st_), "record blob_free"))
+            return false;
+        return gemm_large_slot(dq, e, job, tok_off);
+    }
+
+    // Up to kDqSlots consecutive on-peer large experts: one multi-dequant launch, then one GEMM per slot.
+    bool queue_large_batch(const StqPeerPrefill::Expert* exps, int n_batch, const Job& job, int64_t tok_off0) {
+        const void* blobs[kDqSlots];
+        uint16_t* gus[kDqSlots];
+        uint16_t* dns[kDqSlots];
+        int slots[kDqSlots];
+        int64_t offs[kDqSlots];
+        int64_t off = tok_off0;
+        for (int b = 0; b < n_batch; ++b) {
+            const int dq = (int) (dq_seq_++ % (uint64_t) kDqSlots);
+            slots[b] = dq;
+            blobs[b] = exps[b].blob;
+            gus[b] = dq_gu_[dq];
+            dns[b] = dq_dn_[dq];
+            offs[b] = off;
+            off += exps[b].n;
+            if (!ck(cudaStreamWaitEvent(dq_st_, dq_free_ev_[dq], 0), "wait dq_free")) return false;
+        }
+        basalt::kernels::exl3_dequant_gu_f16_multi(exps[0].L, blobs, gus, n_batch, dq_st_);
+        basalt::kernels::exl3_dequant_down_f16_multi(exps[0].L, blobs, dns, n_batch, dq_st_);
+        for (int b = 0; b < n_batch; ++b)
+            if (!ck(cudaEventRecord(dq_ready_ev_[slots[b]], dq_st_), "record dq_ready")) return false;
+        for (int b = 0; b < n_batch; ++b)
+            if (!gemm_large_slot(slots[b], exps[b], job, offs[b])) return false;
         return true;
     }
 
@@ -533,11 +572,34 @@ struct StqPeerPrefill::Impl {
             return;
         }
         int64_t tok_off = 0;
-        for (const StqPeerPrefill::Expert& e : job.experts) {
+        for (size_t ei = 0; ei < job.experts.size();) {
+            const StqPeerPrefill::Expert& e = job.experts[ei];
             const bool use_fused = !job.use_f16_x && !fp16_x_only_ && e.n <= kFusedRows;
-            const bool ok = use_fused ? queue_fused(e, job, tok_off) : queue_large(e, job, tok_off);
-            if (!ok) return;
+            if (use_fused) {
+                if (!queue_fused(e, job, tok_off)) return;
+                tok_off += e.n;
+                ++ei;
+                continue;
+            }
+            // Peer-resident large experts: batch dequant like the main card (fills SMs; same GEMM math).
+            if (e.on_peer && e.n > kFusedRows) {
+                int n_batch = 0;
+                while (ei + (size_t) n_batch < job.experts.size() && n_batch < kDqSlots) {
+                    const StqPeerPrefill::Expert& a2 = job.experts[ei + (size_t) n_batch];
+                    if (!a2.on_peer || a2.n <= kFusedRows) break;
+                    if (a2.L.gu_type != e.L.gu_type || a2.L.d_type != e.L.d_type) break;
+                    ++n_batch;
+                }
+                if (n_batch >= 1) {
+                    if (!queue_large_batch(job.experts.data() + ei, n_batch, job, tok_off)) return;
+                    for (int b = 0; b < n_batch; ++b) tok_off += job.experts[ei + (size_t) b].n;
+                    ei += (size_t) n_batch;
+                    continue;
+                }
+            }
+            if (!queue_large(e, job, tok_off)) return;
             tok_off += e.n;
+            ++ei;
         }
         // the activations are free once the products have run; the peer's row copy completes the layer
         if (!ck(cudaEventRecord(x_free_ev_, comp_st_), "record x_free")) return;

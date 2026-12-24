@@ -334,6 +334,8 @@ inline StqPeerSplit plan_stq_peer_split(double link0, double link1, double rows0
 }
 
 constexpr int kStqPeerFusedRows = 24;
+// FP16 dequant ring depth on the main and peer STQ paths (matches kernels::kDqBatch).
+constexpr int kStqDqSlots = 4;
 constexpr int64_t kStqPeerMinChunkRows = 512;
 constexpr int64_t kStqPeerChunkCandidates[3] = {2048, 1024, kStqPeerMinChunkRows};
 constexpr uint64_t kStqPeerSlackBytes = 64ull << 20;       // streams, events and driver headroom checked in open()
@@ -369,8 +371,8 @@ inline uint64_t stq_peer_footprint(const StqPeerDims& d, int64_t chunk_rows, boo
     b += (uint64_t) cr * ff * 2;                            // d_xq2_
     b += (uint64_t) cr * 2 * ff * 4;                        // d_gu_
     b += 2 * d.max_blob_bytes;                              // d_blob_[2]
-    b += 2 * 2 * ff * n * 2;                                // dq_gu_[2]
-    b += 2 * n * ff * 2;                                    // dq_dn_[2]
+    b += 4 * 2 * ff * n * 2;                                // dq_gu_[kStqDqSlots]
+    b += 4 * n * ff * 2;                                    // dq_dn_[kStqDqSlots]
     b += 2 * (uint64_t) cr * n * 4;                         // d_out_[2]
     if (!fp16_x) {
         b += d.fused_scratch_bytes;                         // d_fused_scr_

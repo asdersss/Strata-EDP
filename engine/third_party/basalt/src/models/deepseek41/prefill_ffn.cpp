@@ -15,7 +15,7 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     if (ids_st_) cudaStreamSynchronize(ids_st_);
     for (int i = 0; i < 2; ++i)
         if (h_done_[i]) cudaEventSynchronize(h_done_[i]);
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kStqDqSlots; ++i) {
         if (dq_done_[i]) cudaEventDestroy(dq_done_[i]);
         if (dq_free_[i]) cudaEventDestroy(dq_free_[i]);
     }
@@ -104,7 +104,7 @@ bool PrefillFfnImpl::init(std::string& err) {
              pin(h_fused_plan_, 2 * (size_t) g_.n_expert * sizeof(StqFusedPlan)) &&
              dev(stq_v8_plan_, 2 * stq_v8_plan_words_ * sizeof(uint32_t)) &&
              pin(h_v8_plan_, 2 * stq_v8_plan_words_ * sizeof(uint32_t));
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < kStqDqSlots; ++i) {
             ok = ok && dev(dq_gu_[i], 2 * ff * n * sizeof(uint16_t)) &&
                  dev(dq_dn_[i], n * ff * sizeof(uint16_t)) &&
                  cudaEventCreateWithFlags(&dq_done_[i], cudaEventDisableTiming) == cudaSuccess &&

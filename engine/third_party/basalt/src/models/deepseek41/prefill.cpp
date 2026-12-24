@@ -224,7 +224,6 @@ public:
         left_rows_ = cut_ > pos0;
         return run_rows(tokens, nullptr, n, pos0, hist, err, callbacks, next_tokens, next_n);
     }
-    bool run_packed(PackSeq* seqs, int nseq, std::string& err) override;
     bool run_embeddings(const float* rows, int n, int64_t pos0, std::vector<int32_t>& hist, std::string& err,
                         const model::PrefillCallbacks& callbacks) override {
         cancel_ahead();
@@ -534,6 +533,14 @@ public:
                 }
                 pack_take_[(size_t) i] += extra;
                 packed += extra;
+            }
+            // The second pass can give an earlier prompt more tokens after a later prompt already
+            // received its row. Packed rows follow the final takes, in prompt order, so recompute
+            // each prompt's row before the chunk reads those slices.
+            packed = 0;
+            for (int i = 0; i < nseq; ++i) {
+                pack_row0_[(size_t) i] = packed;
+                packed += pack_take_[(size_t) i];
             }
             if (packed <= 0) break;
             std::vector<int32_t> packed_tok((size_t) packed);

@@ -53,14 +53,14 @@ as they are.
 
 ## KV formats
 
-DeepSeek accepts only `--kv fp8` (default) and `--kv fp16`. The router and
-`basalt deepseek41` refuse every other name, including Qwen's `--kv nvfp4`.
+DeepSeek accepts only `--kv fp8` (default) and `--kv fp16`. `basalt deepseek41`
+and `edp_cli.py serve` refuse every other name, including Qwen's `--kv nvfp4`.
 Default `fp8` already stores the compressed latent and index-key rows as E2M1
 with E4M3 scales (`kv=fp8+fp4` in the load line). That is not the same layout as
 Qwen full-attention `--kv nvfp4`. Porting Qwen's nvfp4 path onto DeepSeek's
-compressed MQA caches is not a flag flip; the measured work on this host is
-`fp8` versus `fp16` and how large `--max-context` still keeps experts in VRAM.
-See [DEEPSEEK41_EDP.md](DEEPSEEK41_EDP.md).
+compressed MQA caches is not a flag flip. On 8× RTX PRO 6000, both `fp8` and
+`fp16` loaded `--max-context 1048576` with experts in VRAM; keep `fp8`. See
+[DEEPSEEK41_EDP.md](DEEPSEEK41_EDP.md).
 
 ## What this tree does not do yet
 

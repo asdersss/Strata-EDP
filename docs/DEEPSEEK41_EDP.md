@@ -11,13 +11,14 @@ investigation. Indexer work and prefix cache are later steps.
 
 ## KV formats
 
-`--kv` on a DeepSeek worker is `fp8` (default) or `fp16`. The EDP router and
-`basalt deepseek41` refuse any other value, including Qwen's `nvfp4`. Under
-`fp8`, window rows stay E4M3 and the compressed latent / index-key rows are
-already E2M1 (`kv=fp8+fp4`). That packing is DeepSeek's compressed MQA cache,
-not Qwen's full-attention `--kv nvfp4` pools. There is no narrower CLI format than
-`fp8` on this engine. `fp16` is wider (~3.5× the compressed row bytes in the
-unit-test constants). Keep `--kv fp8` unless a measured run says otherwise.
+`--kv` on a DeepSeek worker is `fp8` (default) or `fp16`. `basalt deepseek41` and
+`edp_cli.py serve` refuse any other value, including Qwen's `nvfp4`.
+`edp_cli.py plan` does not check `--kv`. Under `fp8`, window rows stay E4M3 and
+the compressed latent / index-key rows are already E2M1 (`kv=fp8+fp4`). That
+packing is DeepSeek's compressed MQA cache, not Qwen's full-attention
+`--kv nvfp4` pools. There is no narrower CLI format than `fp8` on this engine.
+On pro6000, `fp16` reserved about 3.30× the `fp8` KV room. Keep `--kv fp8`.
+Measured fit, memory, correctness and throughput are in the step 5 section below.
 
 ## Shape
 
@@ -202,6 +203,88 @@ Greedy `--spec 3`, 4 prompts of 256 tokens, 8 new tokens: decode batch 32 matche
 serial. First tokens `19000, 19697, 20394, 271`. Sweep peaks at concurrency 64,
 GPUs 0–7: 20884, 81858, 95242, 95236, 21056, 81844, 95202, 95202. After the run
 all 8 GPUs were idle at 2 MiB and 0% util.
+
+### KV formats and long context (step 5)
+
+Hardware: 8× RTX PRO 6000 Blackwell, 97887 MiB each. Pack:
+`DeepSeek-V4.1-Flash-1214-01.basalt` + part `02`. Binary `v0.11.0 (063cd8fdb4)`.
+Router `f266c20d46abf739737a87f14cd90cadc707cabe`. Flags on these loads:
+`--diag-tier-ram 0`, `--gpu-mode peer`, `--ple-io direct`, `--greedy`, `--spec 3`,
+`--peer-reserve-mib 2048,2048,2048`. Homes on every fit below: main 9 /
+second 375 / RAM 0 / file 0. Artifacts: `/tmp/dsv41-bench/pr25/` on pro6000.
+The numbers in this section were checked against those files.
+
+`basalt --kv nvfp4` exited 2: `--kv nvfp4: invalid value; accepted: fp8 (default), fp16`.
+`edp_cli.py serve --kv nvfp4` exited 2: `--family deepseek41 --kv must be fp8 or fp16`.
+`edp_cli.py plan --kv nvfp4` exited 0 and did not check `--kv`. Load lines:
+`fp8` → `kv=fp8+fp4`; `fp16` → `kv=fp16`. The engine refused `--max-context 1048577`:
+`--max-context 1048577 is past the model's maximum context of 1048576 tokens`.
+
+Single-engine 4-card `0–3`, short 32-in / 8-out. Caches are reserved at load.
+`kv_room` is the INFO byte count for that reservation. nvidia-smi peaks move
+little because expert weights dominate. Both formats fitted every context
+through the model maximum. GPUs 4–7 stayed at 2 MiB on the single-engine points.
+
+| `--max-context` | fp8 peak MiB GPU 0–3 | fp8 cache | fp8 `kv_room` B | fp16 peak MiB GPU 0–3 | fp16 cache | fp16 `kv_room` B |
+| --- | --- | --- | --- | --- | --- | --- |
+| 4096 | 20890, 81836, 95206, 95208 | 0.00 GiB | 4063232 | 20894, 81840, 95212, 95210 | 0.01 GiB | 13402112 |
+| 8192 | 20890, 81840, 95212, 95210 | 0.01 GiB | 8126464 | 20896, 81840, 95212, 95210 | 0.02 GiB | 26804224 |
+| 16384 | 20888, 81834, 95212, 95210 | 0.02 GiB | 16252928 | 20900, 81836, 95212, 95210 | 0.05 GiB | 53608448 |
+| 32768 | 20894, 81836, 95210, 95208 | 0.03 GiB | 32505856 | 20894, 81838, 95214, 95210 | 0.10 GiB | 107216896 |
+| 65536 | 20896, 81832, 95206, 95208 | 0.06 GiB | 65011712 | 20922, 81838, 95212, 95210 | 0.20 GiB | 214433792 |
+| 131072 | 20896, 81836, 95212, 95210 | 0.12 GiB | 130023424 | 20926, 81838, 95210, 95208 | 0.40 GiB | 428867584 |
+| 262144 | 20906, 81836, 95208, 95210 | 0.24 GiB | 260046848 | 20912, 81836, 95212, 95210 | 0.80 GiB | 857735168 |
+| 524288 | 20954, 81840, 95212, 95210 | 0.48 GiB | 520093696 | 20928, 81836, 95208, 95210 | 1.60 GiB | 1715470336 |
+| 1048576 | 20960, 81834, 95212, 95208 | 0.97 GiB | 1040187392 | 20972, 81836, 95214, 95214 | 3.20 GiB | 3430940672 |
+
+Longest load that fitted with experts in VRAM: **1048576** for `fp8` and for
+`fp16`. EDP 1P1D 4+4 `--kv fp8 --max-context 1048576`: both roles READY, homes
+RAM 0 file 0, short completion 8 tokens. Peaks GPU 0–7: 20906, 81836, 95210,
+95210, 18740, 81826, 95202, 95202. These fits used a short prompt. A prompt that
+fills 1M tokens was not run.
+
+Greedy serial 4-card, `--spec 3`, 4 prompts × 256 in / 8 out. `fp8` against a
+second `fp8` pass: all 4 sequences matched. `fp16` against `fp8`: first tokens
+`19000, 19697, 20394, 271` matched. Prompts 0–2 matched in full. Prompt 3
+diverged from index 4: `fp8` `[271, 372, 223, 3442, 9090, 10, 19, 1923]`,
+`fp16` `[271, 372, 223, 3442, 3036, 3303, 271, 15]`.
+
+1P1D 4+4, `--kv fp8`, `--spec 3`, decode batch 32, packed prefill off,
+`--max-context 8192`, about 1024 in / 256 out. Median of 3 measured waves after
+one warmup. Failures 0.
+
+| conc | output tok/s | TTFT med ms | TTFT p95 ms | failures |
+| --- | --- | --- | --- | --- |
+| 1 | 131.75 | 529.84 | 529.84 | 0 |
+| 4 | 217.57 | 1217.56 | 1871.31 | 0 |
+| 8 | 259.79 | 2128.00 | 3485.75 | 0 |
+| 16 | 329.25 | 3923.09 | 6810.28 | 0 |
+| 32 | 370.90 | 7411.42 | 13465.28 | 0 |
+
+Concurrency 32 peaks, GPUs 0–7: 20882, 81858, 95242, 95236, 20224, 81844,
+95202, 95202.
+
+Longer point, same layout, 8192 in / 256 out, `--max-context 16384`. Failures 0.
+
+| conc | output tok/s | TTFT med ms | TTFT p95 ms | failures |
+| --- | --- | --- | --- | --- |
+| 1 | 79.68 | 1750.81 | 1750.81 | 0 |
+| 4 | 129.36 | 4022.01 | 6176.10 | 0 |
+
+Peaks at that 8192/256 concurrency 4, GPUs 0–7: 23874, 82000, 95388, 95270,
+19030, 81842, 95200, 95200.
+
+The earlier concurrency-64 cell on this page is 398.17 tok/s with TTFT median
+14.6 s. On this step-5 concurrency-32 run, the three measured waves had first
+request TTFT 1028, 527 and 1057 ms and last request TTFT 13648, 14302 and
+14134 ms. Timed prefill `PP` for 1024 tokens: n=244, median 401 ms, min 364 ms,
+max 746 ms. Packed prefill was off and there was one prefill worker, so later
+requests waited in line. Prefill of one 1024-token prompt stayed about 0.4 s.
+This step did not change the scheduler.
+
+Keep `--kv fp8` as the default. `fp16` fitted the same contexts here, reserved
+about 3.30× the KV bytes, and one of four greedy prompts diverged after the
+first tokens. After these runs all 8 GPUs were idle at 2 MiB and 0% util.
 
 ## Validation (pro6000)
 

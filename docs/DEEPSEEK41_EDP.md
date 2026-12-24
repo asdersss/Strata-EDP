@@ -3,11 +3,11 @@
 Opt-in. A normal `basalt --serve` (or `strata_dsv41.py` without EDP) is unchanged.
 Qwen4 EDP and `strata launch` are unchanged.
 
-This page covers steps 1–5 of the DeepSeek feature list: hand KV/running state from a
+This page covers steps 1–6 of the DeepSeek feature list: hand KV/running state from a
 prefill worker to a decode worker, optional batch prefill on the prefill role, streaming
 output plus CRC timing on the hand-off, optional concurrent decode on the decode role,
-multi-P multi-D through the same router pool as Qwen4 EDP, and the KV / long-context
-investigation. Indexer work and prefix cache are later steps.
+multi-P multi-D through the same router pool as Qwen4 EDP, the KV / long-context
+investigation, and the attention indexer investigation. Prefix cache is a later step.
 
 ## KV formats
 
@@ -285,6 +285,60 @@ This step did not change the scheduler.
 Keep `--kv fp8` as the default. `fp16` fitted the same contexts here, reserved
 about 3.30× the KV bytes, and one of four greedy prompts diverged after the
 first tokens. After these runs all 8 GPUs were idle at 2 MiB and 0% util.
+
+### Attention indexer (step 6)
+
+DeepSeek-V4.1-Flash uses a sparse attention indexer. It is not Qwen4 QSA. Layers
+0–1 are window-only. Compressed layers attend a 128-token window plus up to 512
+selected compressed rows. Index-source layers are 2, 8, 14, 20, 24, 28, 32 and
+36. Layer 20 also picks 2048 candidate blocks of 8 rows for later layers
+(Level2). Other compressed layers reuse the latest source’s ids. The engine
+already scores with MXFP4 tensor cores under `--kv fp8`. There is no separate
+`indexer ms` log line: the live split is `prefill chunk of N tokens: attention
+… ms, ffn … ms, engram … ms`. Attention includes projections, compressor,
+indexer and sparse MQA.
+
+Measured on pro6000, binary `v0.11.0 (063cd8fdb4)`, single-engine 4-card `0–3`,
+`--kv fp8`, `--spec 3`, `--diag-tier-ram 0`, `--peer-reserve-mib 2048,2048,2048`,
+`--max-context 16384` (16384-token prompt used `--max-context 65536`). One
+warmup, then two measured prefills, `--max-new 8`. Artifacts:
+`/tmp/dsv41-bench/pr26/` on pro6000. The numbers below were checked against
+those files. Chunk times do not add up to `PP`; `PP` is the wall number.
+
+| prompt | PP ms | attention ms | ffn ms | engram ms | other ms | attention / PP |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1024 | 484 / 461 | 57 / 57 | 317 / 308 | 72 / 51 | 85 / 63 | 11.8% / 12.4% |
+| 8192 | 1697 / 1728 | 341 / 341 | 822 / 793 | 140 / 126 | 170 / 161 | 20.1% / 19.7% |
+| 16384 | 2890 / 2843 | 603 / 604 | 1453 / 1488 | 208 / 284 | 258 / 322 | 20.9% / 21.2% |
+
+Example 8192 line: `prefill chunk of 8191 tokens, 5523 of them to layer 20:
+attention 341 ms, ffn 822 ms, engram 140 ms`. At 1024, attention is 57 ms of a
+~470 ms prefill. At 8192 and 16384, FFN is still about 2.3–2.4× attention.
+Attention includes the indexer, so the indexer cannot be a larger share than
+that bucket. No indexer kernel change is kept: attention is a minority of
+prefill at the lengths we care about.
+
+Greedy 1P1D 4+4, `--kv fp8`, `--spec 3`, 4 prompts × 256 in / 8 out: first
+tokens `19000, 19697, 20394, 271`, matching the previous fp8 output. A second
+pass matched.
+
+1P1D 4+4, `--kv fp8`, `--spec 3`, decode batch 32, packed prefill off,
+`--max-context 8192`, about 1024 in / 256 out. Median of 3 measured waves after
+one warmup. Failures 0.
+
+| conc | output tok/s | TTFT med ms | TTFT p95 ms | failures |
+| --- | --- | --- | --- | --- |
+| 1 | 119.47 | 516.59 | 516.59 | 0 |
+| 4 | 221.21 | 1304.00 | 1909.12 | 0 |
+| 8 | 258.65 | 2037.18 | 3421.12 | 0 |
+| 16 | 333.85 | 3980.70 | 6934.06 | 0 |
+| 32 | 364.89 | 7350.26 | 13427.48 | 0 |
+
+The high-concurrency TTFT is queueing on one prefill worker: c1 TTFT is about
+517 ms, c32 median 7.4 s and p95 13.4 s. Speeding the indexer would not remove
+that wait. An 8192-in / 256-out throughput sweep was not run: attention was
+already a minority of the 8192-token prefill. After the run all 8 GPUs were
+idle at 2 MiB and 0% util. Prefix cache stays out of scope.
 
 ## Validation (pro6000)
 

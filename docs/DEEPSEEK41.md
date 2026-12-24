@@ -64,11 +64,14 @@ compressed MQA caches is not a flag flip. On 8× RTX PRO 6000, both `fp8` and
 
 ## What this tree does not do yet
 
-Qwen-style `--kv nvfp4` for DeepSeek, indexer changes and prefix cache are later
-work. Multi-P multi-D uses the same router pool as Qwen4 EDP: repeat
-`--prefill-cmd` and `--decode-cmd`. On eight 96 GiB cards a 2-card or 3-card peer
-leaves experts on file, so the measured layout that keeps experts in VRAM is
-still one 4-card prefill and one 4-card decode; see
-[DEEPSEEK41_EDP.md](DEEPSEEK41_EDP.md). Streaming, CRC timing, batch prefill,
-concurrent decode and the pro6000 numbers are on that page. The old GGUF engine
-from Strata 0.2.13 is not restored.
+Qwen-style `--kv nvfp4` for DeepSeek and the prefix cache are later work. The
+DeepSeek attention indexer is a two-level top-512 sparse selector over compressed
+rows, not Qwen4 QSA. On pro6000 the whole attention bucket, indexer included,
+was 12% of a 1024-token prefill and 20% of an 8192-token prefill; no indexer
+change is kept. See the step 6 section in [DEEPSEEK41_EDP.md](DEEPSEEK41_EDP.md).
+Multi-P multi-D uses the same router pool as Qwen4 EDP: repeat `--prefill-cmd`
+and `--decode-cmd`. On eight 96 GiB cards a 2-card or 3-card peer leaves experts
+on file, so the measured layout that keeps experts in VRAM is still one 4-card
+prefill and one 4-card decode. Streaming, CRC timing, batch prefill, concurrent
+decode and the pro6000 numbers are on that page. The old GGUF engine from Strata
+0.2.13 is not restored.

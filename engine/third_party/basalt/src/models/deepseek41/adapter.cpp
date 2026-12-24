@@ -172,6 +172,22 @@ public:
             }
             o.prompt_cache = 0;
         }
+        if (o.edp_prefix_cache) {
+            if (o.edp_role != 1) {
+                basalt::log::error("basalt deepseek41", "--edp-prefix-cache needs --serve --edp-role prefill");
+                return 2;
+            }
+            if (o.edp_prefill_batch > 1) {
+                basalt::log::error("basalt deepseek41",
+                                   "--edp-prefix-cache is refused with --edp-prefill-batch above 1");
+                return 2;
+            }
+            // A shared prefix shorter than the previous prompt is a legal resume only when every row ran
+            // through the last layers. Prompt skip leaves rows further back short of that.
+            o.no_prompt_skip = true;
+            basalt::log::info("basalt deepseek41",
+                              "--edp-prefix-cache: prompt skip off, checkpoints every 2048 body tokens");
+        }
         if (o.ple_io != "direct" && o.ple_io != "ram") {
             basalt::log::error("basalt deepseek41", "--ple-io %s: direct (the default) or ram", o.ple_io.c_str());
             return 2;

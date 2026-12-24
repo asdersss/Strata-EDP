@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 ab05b0f50b1975c0e56e0044e7c6f8af07af25032c71a4a59ce10849d328f24f
+// table sha256 1199696f25e93517c3ae78c73e3911b06f87081231f4a9209368d0ec92819dc3
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -63,6 +63,7 @@ BASALT_FLAG(dump_residual, "--dump-residual", String, false, false, 0x1, 0x0, 0,
 BASALT_FLAG(dump_routing, "--dump-routing", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(edp_decode_batch, "--edp-decode-batch", Int, false, false, 0x2, 0x0, 0, "", "--edp-decode-batch must be 1 to 64", "basalt")
 BASALT_FLAG(edp_prefill_batch, "--edp-prefill-batch", Int, false, false, 0x2, 0x0, 0, "", "--edp-prefill-batch must be 1 to 16", "basalt")
+BASALT_FLAG(edp_prefix_cache, "--edp-prefix-cache", Switch, false, false, 0x2, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(edp_role, "--edp-role", Choice, false, false, 0x2, 0x0, 0, "off|prefill|decode", "--edp-role: off, prefill or decode", "basalt")
 BASALT_FLAG(eos_ids, "--eos-ids", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(exp, "--exp", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
